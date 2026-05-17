@@ -22,7 +22,7 @@ Corrections applied:
   ``parameter_defaults_corrections.md`` Section 1.13.
 """
 
-DEFAULTS: dict[str, float | int | bool] = {
+GROUP_DEFAULTS: dict[str, float | int | bool] = {
     # BWd/BWc/BWn/BWp: raw stoichiometric weights "per stoichiometric
     # unit". Mass-fraction ratios are the *quotients* rdb = BWd/BWd = 1,
     # rcb = BWc/BWd, rnb = BWn/BWd, rpb = BWp/BWd (mg-X per mg-D);
@@ -49,4 +49,32 @@ DEFAULTS: dict[str, float | int | bool] = {
     'b_light_limitation_option': 1,     # selector: 1=Half-Saturation, 2=Smith, 3=Steele
     'Fw': 0.9,                          # unitless; fraction of benthic photosynthesis released as CO2 (1-Fw routed to DOC)
     'Fb': 0.9,                          # unitless; fraction of benthic biomass released in death (1-Fb routed to DOC)
+
+    # --- Reserved per-group hooks (Step 2 HAB / Step 4 NSM2) --------------
+    # Inert in Step-1 Phase 1 (no Process reads these yet -> bit-identical
+    # at nalb=1, plan Section 1.1). Benthic mats map to functional types:
+    # diatom biofilm (Si-limited, Step 4), green mats, cyano mats
+    # (N-fixing, Step 2). ``is_buoyant`` is intentionally omitted -- benthic
+    # algae are attached. Multi-group spec Section 3.4 / Appendix B.
+    'is_n_fixer': False,                # Step 2: cyano-mat N-fixation flag
+    'crit_tin': 0.0,                    # Step 2: mg-N/L; TIN threshold for N-fixation onset
+    'toxin_yield': 0.0,                 # Step 2: ug-toxin / ug-Chla
+    't_opt': 20.0,                      # Step 2: deg C; optimal temperature
+    'kt1': 0.0,                         # Step 2: 1/deg C^2; below-optimum slope
+    'kt2': 0.0,                         # Step 2: 1/deg C^2; above-optimum slope
+    'photoinhibit_option': 0,           # Step 2: 0=off, 1=Steele-style, 2=Platt-Jassby
+    'si_limitation_option': 1,          # Step 4: 1=unlimited (Step 4 enables 2=Monod)
+    'KsSi': 0.03,                       # Step 4: mg-Si/L; ignored when si_limitation_option=1
+    'BWsi': 0.0,                        # Step 4: mg-Si per stoichiometric unit; ignored when si_limitation_option=1
 }
+
+# Optional per-group display labels (purely cosmetic; no kinetic effect).
+GROUP_LABEL_DEFAULTS: dict[int, str] = {
+    0: "epiphyton",                     # used when nalb=1
+}
+
+# Back-compat alias. ``BenthicAlgae`` and consumers still import
+# ``DEFAULTS``; keep it pointing at the per-group template so Step-1
+# Phase 1 is a pure rename + additive reserved slots with zero behavioral
+# change at nalb=1.
+DEFAULTS = GROUP_DEFAULTS

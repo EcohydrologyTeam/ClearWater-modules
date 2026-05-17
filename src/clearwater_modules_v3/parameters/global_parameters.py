@@ -27,5 +27,7 @@ DEFAULTS: dict[str, float | int | bool] = {
     'use_Pathogen': True,       # bool; enable pathogen tracer
     'use_Alk': True,            # bool; enable alkalinity
     'use_POM': True,            # bool; enable particulate organic matter
+    'nal': 1,                   # int; number of floating-algae functional groups (Step-1 multi-group). 1 = legacy single-group, bit-identical. Read at scaffold time; inert until Phase 2.
+    'nalb': 1,                  # int; number of benthic-algae functional groups (Step-1 multi-group). 1 = legacy single-group, bit-identical. Read at scaffold time; inert until Phase 2.
     'pressure_mb': 1013.25,     # hPa; standard sea-level pressure (was 2026.5 in v1, see corrections doc Section 1)
 }
