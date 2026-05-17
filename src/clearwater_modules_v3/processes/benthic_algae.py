@@ -41,6 +41,7 @@ from clearwater_data.custom_types import ArrayLike
 from .floating_algae import FloatingAlgae
 
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_modules_v3.utils.numerics import clip_negative_state
 
 
@@ -779,8 +780,26 @@ class BenthicAlgae(FloatingAlgae):
         """Compute the limiting density for benthic algae.
 
         Matches v1 ``FSb(Ab, Ksb) = 1 - Ab / (Ab + Ksb)``.
+
+        Multi-group: benthic groups occupy the *same* bottom area, so
+        the space (density) limitation is a shared-per-cell resource and
+        uses the **total** benthic biomass across ``balgae_group``
+        (``collapse_groups``), not the per-group biomass. Using per-group
+        biomass would under-state crowding (each group would only "see"
+        its own biomass), breaking the group-additivity contract
+        (multi-group spec Tier 3; surfaced by the Phase-5 end-to-end
+        2-group-identical vs 1-group-doubled check). At ``nalb == 1``
+        there is no group dim and ``collapse_groups`` is the identity, so
+        this stays bit-identical to the single-group path (plan
+        Section 1.1). Independent per-group kinetics (growth/death/
+        respiration/light/nutrient) remain per-group; only this
+        shared-resource term is collapsed.
         """
-        limit_raw = 1.0 - (algae / (algae + self.density_michaelis_menton_constant))
+        total_algae = collapse_groups(algae)
+        limit_raw = 1.0 - (
+            total_algae
+            / (total_algae + self.density_michaelis_menton_constant)
+        )
         limit = xr.where(limit_raw > 1, 1, limit_raw)
         # Bug fix: x == np.nan is always False per IEEE 754. Use isnull.
         if isinstance(limit, xr.DataArray):

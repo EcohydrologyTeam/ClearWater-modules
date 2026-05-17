@@ -155,7 +155,11 @@ def _da(values: list[float], dim: str = "cell") -> xr.DataArray:
     return xr.DataArray(np.asarray(values, dtype=float), dims=dim)
 
 
-def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.DataArray]:
+def default_initial_conditions(
+    n_cells: int = N_CELLS_DEFAULT,
+    nal: int = 1,
+    nalb: int = 1,
+) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
     Values are physically reasonable for a mesotrophic stream and
@@ -168,6 +172,17 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
 
     def const(value: float) -> xr.DataArray:
         return _da([value] * n_cells)
+
+    def grouped(value: float, ngroups: int, group_dim: str) -> xr.DataArray:
+        """Per-group IC. ``ngroups == 1`` returns the exact ``(cell,)``
+        single-group array (bit-identical path); ``ngroups > 1`` returns
+        ``(cell, group_dim)`` with the value broadcast across groups."""
+        if ngroups == 1:
+            return const(value)
+        return xr.DataArray(
+            np.full((n_cells, ngroups), value, dtype=float),
+            dims=("cell", group_dim),
+        )
 
     return {
         # --- Nitrogen ---
@@ -193,8 +208,8 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
         # --- Alkalinity ---
         "alkalinity":         const(1.0),     # mg-CaCO3/L (small for visibility)
         # --- Algae ---
-        "algae_floating":     const(40.0),    # ug-Chla/L
-        "benthic_algae":      const(24.0),    # g-D/m^2
+        "algae_floating":     grouped(40.0, nal, "algae_group"),   # ug-Chla/L
+        "benthic_algae":      grouped(24.0, nalb, "balgae_group"), # g-D/m^2
         # --- Forcings ---
         "water_temperature":   const(20.0),    # deg C
         "depth":               const(1.5),     # m
@@ -334,6 +349,8 @@ class Nsm1Demo:
 def build_nsm1_demo(
     time_step: timedelta = timedelta(minutes=5),
     n_cells: int = N_CELLS_DEFAULT,
+    nal: int = 1,
+    nalb: int = 1,
     initial_conditions: dict[str, xr.DataArray] | None = None,
     process_parameters: dict[str, dict[str, Any]] | None = None,
 ) -> Nsm1Demo:
@@ -373,7 +390,7 @@ def build_nsm1_demo(
     ic = (
         dict(initial_conditions)
         if initial_conditions is not None
-        else default_initial_conditions(n_cells=n_cells)
+        else default_initial_conditions(n_cells=n_cells, nal=nal, nalb=nalb)
     )
     for name, da in ic.items():
         registry.register(name, da)
@@ -388,8 +405,8 @@ def build_nsm1_demo(
         base_params[k] = v
 
     # --- Processes ---
-    floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], time_step=time_step)
-    benthic_algae  = BenthicAlgae(parameters=base_params["BenthicAlgae"],   time_step=time_step)
+    floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], nal=nal, time_step=time_step)
+    benthic_algae  = BenthicAlgae(parameters=base_params["BenthicAlgae"],   nalb=nalb, time_step=time_step)
     nitrogen       = Nitrogen(parameters=base_params["Nitrogen"],           time_step=time_step)
     phosphorus     = Phosphorus(parameters=base_params["Phosphorus"],       time_step=time_step)
     carbon         = Carbon(parameters=base_params["Carbon"],               time_step=time_step)
