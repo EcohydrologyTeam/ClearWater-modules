@@ -105,6 +105,11 @@ class BenthicAlgae(FloatingAlgae):
     # on first instantiation to avoid the v2 <-> v3 circular import.
     DEFAULTS: dict[str, float | int | bool] = {}
 
+    # Step-1 multi-group: benthic per-group parameters live on the
+    # ``balgae_group`` dim (independent of FloatingAlgae's
+    # ``algae_group``). Reuses ``FloatingAlgae._resolve_group_params``.
+    _GROUP_DIM: str = "balgae_group"
+
     # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
     # surface BenthicAlgae exposes via the opportunistic-write loop in
     # ``run``. Each name maps to a ``self.<name>`` cache attribute set
@@ -157,7 +162,8 @@ class BenthicAlgae(FloatingAlgae):
 
     def __init__(
         self,
-        parameters: dict | None = None,
+        parameters: dict | list[dict] | None = None,
+        nalb: int = 1,
         *args,
         density_michaelis_menton_constant: float | None = None,
         **kwargs,
@@ -210,22 +216,23 @@ class BenthicAlgae(FloatingAlgae):
                 ]
             type(self).DEFAULTS = composed
 
-        user_params = parameters or {}
-        unknown_keys = set(user_params) - set(self.DEFAULTS)
-        for key in sorted(unknown_keys):
-            logger.warning(
-                "BenthicAlgae: unknown parameter %r in 'parameters' dict; "
-                "ignoring (not in BALGAE_DEFAULTS).",
-                key,
-            )
-        merged = {**self.DEFAULTS, **user_params}
-        for k, v in merged.items():
-            setattr(self, k, v)
+        # Step-1 Phase 4: resolve per-group benthic parameters via the
+        # shared FloatingAlgae resolver, using the ``balgae_group`` dim
+        # (``_GROUP_DIM``). nalb==1 is the exact scalar path -- the
+        # coupled demo includes BenthicAlgae, so this stays bit-identical
+        # to the terminal gold-standard baseline (plan Section 1.1).
+        # This also fixes a pre-existing latent bug: BenthicAlgae used to
+        # merge ``parameters`` overrides here and then
+        # ``FloatingAlgae.__init__(parameters=None)`` reset every attr to
+        # the benthic DEFAULTS, silently discarding the overrides.
+        # Routing through ``_resolve_group_params`` (plus the guard in
+        # ``FloatingAlgae.__init__``) honors them.
+        self._resolve_group_params(parameters, nalb)
 
         # Inline partitioning / routing defaults from non-balgae groups.
         for k, v in _BENTHIC_FDP_DEFAULTS.items():
             if not hasattr(self, k):
-                setattr(self, k, user_params.get(k, v))
+                setattr(self, k, self._group0_overrides.get(k, v))
 
         # FloatingAlgae.__init__ does NOT take a `parameters` kwarg here;
         # we already applied the BALGAE_DEFAULTS merge above. Pass

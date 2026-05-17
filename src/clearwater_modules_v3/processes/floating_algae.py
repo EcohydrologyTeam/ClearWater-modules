@@ -151,6 +151,11 @@ class FloatingAlgae(Process):
     # ALGAE_DEFAULTS dict every subsequent instance reads.
     DEFAULTS: dict[str, float | int | bool] = {}
 
+    # Step-1 multi-group: the xarray dim name a >1-group instance stores
+    # per-group numeric parameters on. BenthicAlgae overrides this with
+    # ``"balgae_group"`` and reuses the same resolver.
+    _GROUP_DIM: str = "algae_group"
+
     # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
     # surface FloatingAlgae exposes via the opportunistic-write loop in
     # ``run``. Each name maps to a ``self.<name>`` cache attribute set
@@ -271,77 +276,15 @@ class FloatingAlgae(Process):
             composed["h2"] = POM_DEFAULTS["h2"]
             type(self).DEFAULTS = composed
 
-        # --- Step-1 Phase 2: per-group parameter resolution ---
-        # ``parameters`` may be the legacy flat dict (single group, or
-        # broadcast to all groups) or a list of per-group override dicts.
-        # ``self.group_params`` is the length-``nal`` list of merged dicts.
-        #
-        # nal == 1 takes the *exact* pre-refactor scalar path -- the
-        # spec-sanctioned "exact-shape preservation when nal=1" mitigation
-        # (multi-group spec Section 7) -- so the single-group trajectory is
-        # bit-identical to the terminal gold-standard baseline (plan
-        # Section 1.1). nal > 1 stores each numeric parameter as an
-        # ``algae_group``-dimensioned DataArray that xarray broadcasts
-        # cell x group; the elementwise rate/limit/mortality math is
-        # unchanged and broadcasts naturally.
-        self.nal = int(nal)
-        if isinstance(parameters, list):
-            group_overrides = [dict(p or {}) for p in parameters]
-        else:
-            group_overrides = [dict(parameters or {}) for _ in range(self.nal)]
-        if len(group_overrides) != self.nal:
-            raise ValueError(
-                f"FloatingAlgae: parameters list length "
-                f"{len(group_overrides)} != nal {self.nal}"
-            )
-
-        all_override_keys = (
-            set().union(*group_overrides) if group_overrides else set()
-        )
-        for key in sorted(all_override_keys - set(self.DEFAULTS)):
-            logger.warning(
-                "FloatingAlgae: unknown parameter %r in 'parameters'; "
-                "ignoring (not in ALGAE_DEFAULTS).",
-                key,
-            )
-
-        self.group_params: list[dict] = [
-            {**self.DEFAULTS, **ov} for ov in group_overrides
-        ]
-        # ``user_params`` retained for the non-per-group _FDP fallback
-        # below; group-0 overrides reproduce the pre-refactor behavior
-        # exactly at nal=1.
-        user_params = group_overrides[0]
-
-        # Selectors stay scalar in Phase 2: the growth/light option
-        # ladders use ``if self.<option> == k`` branches that are not
-        # array-valued. Per-group selectors require restructuring those
-        # ladders into ``xr.where`` and are deferred (flagged in the
-        # Phase 2 report). With nal>1, a selector that differs across
-        # groups is warned and group 0's value is used.
-        _SELECTOR_KEYS = ("growth_rate_option", "light_limitation_option")
-
-        if self.nal == 1:
-            merged = self.group_params[0]
-            for k, v in merged.items():
-                setattr(self, k, v)
-        else:
-            for k in self.DEFAULTS:
-                values = [gp[k] for gp in self.group_params]
-                if k in _SELECTOR_KEYS:
-                    if any(v != values[0] for v in values):
-                        logger.warning(
-                            "FloatingAlgae: per-group %r differs across "
-                            "groups; Phase 2 keeps selectors uniform, "
-                            "using group 0's value %r.",
-                            k, values[0],
-                        )
-                    setattr(self, k, values[0])
-                else:
-                    setattr(
-                        self, k,
-                        xr.DataArray(np.asarray(values), dims="algae_group"),
-                    )
+        # --- Step-1 Phase 2/4: per-group parameter resolution ---
+        # Extracted to ``_resolve_group_params`` so BenthicAlgae can
+        # pre-resolve with its own group dim (``balgae_group``) before
+        # ``FloatingAlgae.__init__`` runs. The guard prevents this
+        # scalar/DataArray setattr from clobbering a subclass's already
+        # resolved per-group attributes.
+        if not hasattr(self, "group_params"):
+            self._resolve_group_params(parameters, nal)
+        user_params = self._group0_overrides
 
         # Inline partitioning defaults that come from non-algae v3 groups.
         for k, v in _FDP_DEFAULTS.items():
@@ -439,6 +382,78 @@ class FloatingAlgae(Process):
         self.diagnostics = Diagnostics()
 
         Process.__init__(self, time_step)
+
+    def _resolve_group_params(self, parameters, ngroups: int) -> None:
+        """Resolve per-group parameters onto the instance.
+
+        ``parameters`` is the legacy flat dict (single group, or broadcast
+        to all groups) or a list of per-group override dicts.
+        ``self.group_params`` is the length-``ngroups`` list of merged
+        dicts. ``ngroups == 1`` takes the *exact* pre-refactor scalar path
+        (the spec-sanctioned "exact-shape preservation when nal=1"
+        mitigation, multi-group spec Section 7), so the single-group
+        trajectory is bit-identical to the terminal gold-standard baseline
+        (plan Section 1.1). ``ngroups > 1`` stores each numeric parameter
+        as a ``self._GROUP_DIM``-dimensioned DataArray that xarray
+        broadcasts cell x group; the elementwise rate/limit/mortality math
+        is unchanged and broadcasts naturally. Selectors stay scalar (the
+        option ladders are not array-valued; per-group selectors are the
+        deferred xr.where follow-up).
+        """
+        self.nal = int(ngroups)
+        if isinstance(parameters, list):
+            group_overrides = [dict(p or {}) for p in parameters]
+        else:
+            group_overrides = [dict(parameters or {}) for _ in range(self.nal)]
+        if len(group_overrides) != self.nal:
+            raise ValueError(
+                f"{type(self).__name__}: parameters list length "
+                f"{len(group_overrides)} != group count {self.nal}"
+            )
+
+        all_override_keys = (
+            set().union(*group_overrides) if group_overrides else set()
+        )
+        for key in sorted(all_override_keys - set(self.DEFAULTS)):
+            logger.warning(
+                "%s: unknown parameter %r in 'parameters'; ignoring "
+                "(not in DEFAULTS).",
+                type(self).__name__, key,
+            )
+
+        self.group_params: list[dict] = [
+            {**self.DEFAULTS, **ov} for ov in group_overrides
+        ]
+        # group-0 overrides reproduce the pre-refactor behavior exactly
+        # at single-group; used by the _FDP fallback in __init__.
+        self._group0_overrides = group_overrides[0]
+
+        _SELECTOR_KEYS = ("growth_rate_option", "light_limitation_option")
+
+        if self.nal == 1:
+            merged = self.group_params[0]
+            for k, v in merged.items():
+                setattr(self, k, v)
+        else:
+            for k in self.DEFAULTS:
+                values = [gp[k] for gp in self.group_params]
+                if k in _SELECTOR_KEYS:
+                    if any(v != values[0] for v in values):
+                        logger.warning(
+                            "%s: per-group %r differs across groups; "
+                            "selectors are kept uniform (deferred "
+                            "xr.where follow-up), using group 0's value "
+                            "%r.",
+                            type(self).__name__, k, values[0],
+                        )
+                    setattr(self, k, values[0])
+                else:
+                    setattr(
+                        self, k,
+                        xr.DataArray(
+                            np.asarray(values), dims=self._GROUP_DIM
+                        ),
+                    )
 
     @ProcessFactory.register("floating_algae")
     @staticmethod
