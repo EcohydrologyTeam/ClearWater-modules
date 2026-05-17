@@ -103,6 +103,14 @@ class DiagenesisParameters:
     SedFlux_solution_option: int = 1   # 1 steady, 2 unsteady
     methane_solution_option: int = 1   # 1 analytical, 2 numerical
     CarbonDiagenesis_split_option: int = 1  # 1 half-sat, 2 SO4-depth
+    n_sed_substep: int = 1      # Decision #2: reserved internal G-pool
+                                # sub-cycle for the unsteady (opt 2)
+                                # transient; default 1 = single
+                                # backward-Euler step (exact no-op vs
+                                # S3-1; Tier-2 parity preserved). Only
+                                # the slow G-pools sub-cycle; the fast
+                                # porewater stays implicit on the full
+                                # coupling sub-step as Di Toro does (spec §5).
     fdp: float = 1.0            # dissolved-P fraction of overlying TIP (modGlobalParam)
 
 
@@ -280,18 +288,29 @@ def step(
     vno32_tc = _tc_standard(P.vno32, TsedC)
 
     # --- SedimentPOM: G-pool solve & diagenesis flux (ext §5; :993-1019) ---
-    for i in range(3):
-        if opt == 1:
+    if opt == 1:
+        for i in range(3):
             state.POC2[i] = JPOC[i] / (KPOC_tc[i] * h2 + vb)
             state.PON2[i] = JPON[i] / (KPON_tc[i] * h2 + vb)
             state.POP2[i] = JPOP[i] / (KPOP_tc[i] * h2 + vb)
-        else:
-            state.POC2[i] = (JPOC[i] + state.POC2[i] * h2 / dt_days) / (
-                h2 / dt_days + KPOC_tc[i] * h2 + vb)
-            state.PON2[i] = (JPON[i] + state.PON2[i] * h2 / dt_days) / (
-                h2 / dt_days + KPON_tc[i] * h2 + vb)
-            state.POP2[i] = (JPOP[i] + state.POP2[i] * h2 / dt_days) / (
-                h2 / dt_days + KPOP_tc[i] * h2 + vb)
+    else:
+        # Decision #2 / spec §5: advance the slow G-pools as genuine
+        # backward-Euler ODEs over the operator-split sub-step. Reserved
+        # internal sub-cycle ``n_sed_substep`` (default 1 -> a single
+        # step, bit-identical to S3-1). Forcing JPO* is the call-level
+        # deposition, held constant across sub-steps (correct under
+        # operator splitting). The fast porewater (below) stays implicit
+        # on the full coupling sub-step exactly as Di Toro does.
+        nsub = max(1, int(P.n_sed_substep))
+        dt_sub = dt_days / nsub
+        for _ in range(nsub):
+            for i in range(3):
+                state.POC2[i] = (JPOC[i] + state.POC2[i] * h2 / dt_sub) / (
+                    h2 / dt_sub + KPOC_tc[i] * h2 + vb)
+                state.PON2[i] = (JPON[i] + state.PON2[i] * h2 / dt_sub) / (
+                    h2 / dt_sub + KPON_tc[i] * h2 + vb)
+                state.POP2[i] = (JPOP[i] + state.POP2[i] * h2 / dt_sub) / (
+                    h2 / dt_sub + KPOP_tc[i] * h2 + vb)
     for arr in (state.POC2, state.PON2, state.POP2):
         np.nan_to_num(arr, copy=False)
         np.maximum(arr, 0.0, out=arr)
