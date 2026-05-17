@@ -113,6 +113,22 @@ wet_mask:                       # optional; if absent, no wet-mask gating
 
 `wet_mask` enables registry-level wet-mask gating. v3 `Model` reads `variable` from the registry on each substep, computes the boolean mask `(variable > threshold)`, and applies it to each process's `output_variables` after that process runs. Dry-cell outputs are written as NaN; dry-cell forcings are preserved.
 
+### Multi-group algae (Step 1; branch `multigroup-algae`, not yet merged)
+
+`FloatingAlgae`/`BenthicAlgae` support a configurable number of functional groups via global `nal`/`nalb` and a per-group `parameters:` list. **Single-group is unchanged and bit-identical** — a flat `parameters:` dict with absent `nal`/`nalb` (or `nal=nalb=1`) behaves exactly as before; no migration required.
+
+```yaml
+global: { nal: 3, nalb: 1 }
+processes:
+  - floating_algae:
+      parameters:                       # list; length must equal nal
+        - {label: cyano,   mu_max_20: 1.8, KsN: 0.02}
+        - {label: greens,  mu_max_20: 2.5}
+        - {label: diatoms, AWsi: 0.5}   # Step-4 hooks reserved, inert in Step 1
+```
+
+A length-1 list collapses to the flat dict (bit-identical). A length-`N>1` list is accepted and validated at config load but **deferred**: production config→registry→ClearWater-Riverine transported per-group state is Phase 5b (gated on ClearWater-Riverine coordination). Multi-group is runnable now through the headless demo (`build_nsm1_demo(nal=…, nalb=…)`). Per-group selectors (`growth_rate_option`/`light_limitation_option`) are uniform in Step 1 (tracked follow-up). See `design/clearwater_modules_v3_multigroup_algae_closeout.md` and `design/clearwater_modules_v3_multigroup_algae_design_specification.md`.
+
 ## Backward compatibility
 
 Every v2 YAML configuration that does not contain a `hotstart` or `wet_mask` top-level key runs unchanged on v3. The v3 `init_from_file` returns the same `Model` API surface as v2's. The process classes are **v3-native** (not v2 re-exports) but are registered under the same names with the same `ProcessFactory` and accept the v2 YAML schema unchanged, so the migration is import-path-only for any v2 user who is not opting into hotstart or wet-mask. (The v3 NSM1 processes additionally carry the gold-standard correctness fixes; these change kinetics relative to v1/v2 by design and are documented in `src/clearwater_modules_v3/parameter_defaults_corrections.md` and the per-domain audit docs.)
