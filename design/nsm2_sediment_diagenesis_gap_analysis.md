@@ -108,7 +108,7 @@ Per spec §4.1. Persistent, hotstart-bearing (§6). Diagenesis pools (layer-2/an
 1. **Fortran NSM2 source acquisition.** Every rate constant/stoichiometry/θ comes from the authoritative Fortran NSM2 at S3-1 implement time (spec §7.4 anti-transcription discipline) — locate and pin the HEC-RAS-WQ NSM2 diagenesis source before S3-1 coding.
 2. **R6 deposition mapping.** Concretize the particulate-pool→G1/G2/G3 split + the parameterized refractory-inert fraction parameter (S3-1).
 3. **`POM2` derived-diagnostic formula** and whether NSM1 `POM` Process is bypassed or co-exists-inert in mechanistic mode (S3-1; constrained by Decision #1).
-4. **Guard-lift coordination (R1).** `nitrogen.py`/`phosphorus.py` `NotImplementedError` removal + `JNH4`/`JNO3`/`JDIP` consumer rewiring is one coordinated S3-3 change with its own non-shared-path regression.
+4. **Guard-lift coordination (R1).** ~~one coordinated S3-3 change~~ **DONE in S3-3 (2026-05-17):** `nitrogen.py`/`phosphorus.py` `NotImplementedError` retired; `JNH4`/`JNO3`/`JDIP`/`SOD` wired gated-inside-primitive; `use_SedFlux=False` bit-identical to `6c10f36`; Fortran-equivalence gate green. **Live `SedFlux.run()` deposition-routing adapter + NSM2 coupled demo deferred to Step-4** (need §4.A multi-pool OM `LPOC/RPOC`; author decision — no lumped→class approximation baked).
 5. **Harness `parents[3]` note** — fold into the S3-3/S4 test-harness pass.
 
 ## 11. S3-0 exit criteria

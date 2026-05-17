@@ -336,6 +336,7 @@ class DOX(Process):
                 "use_Algae",
                 "use_Balgae",
                 "use_DOX",
+                "use_SedFlux",
             ):
                 composed[k] = GLOBAL_PARAM_DEFAULTS.get(k, True)
             # Hydraulic forcings (toy values; should be overridden per
@@ -664,6 +665,14 @@ class DOX(Process):
         attenuation drives the SOD sink to zero, reflecting that the
         sediment cannot deplete oxygen that is not present.
         """
+        if self.use_SedFlux:
+            # SedFlux mechanistic SOD (g-O2/m^2/d, positive sink
+            # magnitude). /depth -> mg-O2/L/d, same role as the
+            # parameterized term (subtracted in the rate). NO extra
+            # DOX-Monod: the Di Toro solve already closes SOD on the
+            # overlying DOX via KL01 = SOD/DOX, so re-applying the
+            # consumer Monod would double-count the O2 dependence.
+            return self._sed_sod / depth
         sod = sod_tc_util(self.SOD_20, self.SOD_theta, t_water_c)
         if self.use_DOX:
             sod = sod * dox / (dox + self.KsSOD)
@@ -700,6 +709,12 @@ class DOX(Process):
         dox = registry.get_at_time("oxygen_dissolved", time)
         t_water_c = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
+
+        # S3-3 SedFlux wiring: when enabled, consume the SedFlux
+        # mechanistic SOD (SedFlux runs first, spec §5). Skipped when
+        # use_SedFlux=False -> parameterized SOD path byte-identical.
+        if self.use_SedFlux:
+            self._sed_sod = registry.get_at_time("SOD", time)
 
         # Optional inputs.
         if "ammonium" in registry:
