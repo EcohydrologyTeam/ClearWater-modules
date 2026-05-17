@@ -111,8 +111,11 @@ def test_provider_is_subclass_contract():
     assert DiToroProvider().has_persistent_state is True
 
 
-def test_ditoro_provider_is_an_explicit_s3_1_stub():
-    with pytest.raises(NotImplementedError, match="S3-1"):
+def test_ditoro_provider_requires_routed_deposition():
+    """S3-1: DiToroProvider is implemented; the ext §4 deposition
+    routing is the S3-3 wiring boundary, so compute() without routed
+    JPOC/JPON/JPOP raises a clear contract error (not a crash)."""
+    with pytest.raises(ValueError, match="JPOC"):
         DiToroProvider().compute(overlying={}, water_temperature=20.0,
                                  depth=1.0, time_step=TS)
 
@@ -183,9 +186,12 @@ def test_sedflux_run_publishes_present_symbols_only():
     assert "JNO3" not in reg  # absent symbol left untouched
 
 
-def test_sedflux_run_is_inert_for_ditoro_until_s3_1():
+def test_sedflux_ditoro_run_requires_deposition_wiring():
+    """S3-1: SedFlux(ditoro).run with no deposition wired (S3-3
+    boundary) surfaces the contract ValueError, not a silent wrong
+    answer or crash. The demo path never runs SedFlux (still inert)."""
     reg = _FakeRegistry({"water_temperature": 20.0, "depth": 1.0,
                          "SOD": None})
-    with pytest.raises(NotImplementedError, match="S3-1"):
+    with pytest.raises(ValueError, match="JPOC"):
         SedFlux(parameters={"provider": "ditoro"},
                 time_step=TS).run(datetime(2026, 5, 17), reg)

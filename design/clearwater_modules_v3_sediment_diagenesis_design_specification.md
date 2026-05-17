@@ -144,8 +144,10 @@ SedimentFluxProvider  (abstract)
 | Nitrate flux | `JNO3` | g-N·m⁻²·d⁻¹ | `nitrogen.py` |
 | Phosphate flux | `JDIP` | g-P·m⁻²·d⁻¹ | `phosphorus.py` (replaces `DIPfromBed`/`rpo4_20`) |
 | Dissolved inorganic carbon flux | `JDIC` | g-C·m⁻²·d⁻¹ | `carbon.py` (replaces `JDIC` constant) |
-| Methane flux (escaping, aqueous) | `JCH4` | g-C·m⁻²·d⁻¹ | Step-4 `CH4` (re-oxidized by water-column kinetics) |
-| Sulfide flux (escaping) | `JH2S` | g-S·m⁻²·d⁻¹ | Step-4 `H2S` (re-oxidized by water-column kinetics) |
+| Methane flux (escaping, aqueous) | `JCH4` | **g-O₂·m⁻²·d⁻¹ (O₂-equiv)** — corrected per D-F1, see note | Step-4 `CH4` (re-oxidized by water-column kinetics) |
+| Sulfide flux (escaping) | `JH2S` | **g-O₂·m⁻²·d⁻¹ (O₂-equiv)** — corrected per D-F1, see note | Step-4 `H2S` (re-oxidized by water-column kinetics) |
+
+> **D-F1 units correction (S3-1, binding; `nsm2_sediment_diagenesis_fortran_extraction.md` §9.4).** The authoritative NSM2 Fortran emits `JCH4`/`JH2S` (and `JSO4`) in **g-O₂·m⁻²·d⁻¹ oxygen-equivalents**, with `JCH4 = CSODmax − CSOD_CH4` and a separate `JCH4g` gas/ebullition term — i.e., the Decision-#8 SOD-vs-escaping partition is NSM2's *own native structure*, not an imposed one. Per Decision #7 (Fortran is the port-fidelity baseline) the provider emits O₂-equivalents; Step-4 CH₄/H₂S consumers convert from O₂-equivalents as needed. The earlier "g-C/g-S" labelling in this table and the S3-0 `SedimentFluxes` dataclass was incorrect and is superseded here.
 | Silica flux *(extension)* | `JSi` | g-Si·m⁻²·d⁻¹ | Step-4 `DSi` |
 
 **Sign convention (corrected — review finding R2).** Solute fluxes (`JNH4`, `JNO3`, `JDIP`, `JDIC`, `JCH4`, `JH2S`, `JSi`) are positive = sediment → water column (a water-column source). **`SOD` is the exception: it is an oxygen *sink* on the water column** (oxygen consumed at/into the bed); the DO consumer subtracts it. Each consumer divides the areal flux by water depth to a volumetric rate (existing `JDIC / depth`, `SOD_tc / depth` pattern).
@@ -204,7 +206,11 @@ SOD = carbonaceous (CSOD, from CH₄/H₂S oxidation in layer 1) + nitrogenous (
 
 ### 4.5 CH₄ vs H₂S, and the oxic-P trap (shared limiting assumptions — recorded)
 
-- **Either/or CH₄/H₂S** on a single sulfate threshold (marine → sulfate reduction → H₂S; freshwater → methanogenesis → CH₄). Never co-resolved. This is a shared NSM2/W2 assumption; the core implements it; co-resolution is out of scope. The aqueous CH₄ flux ships in the core; the **CH₄ gas store + ebullition is a reserved extension** (Q8) — the directive default is aqueous flux first.
+> **S3-1 source-reconciliation note (binding; `nsm2_sediment_diagenesis_fortran_extraction.md` §9.3/§9.5).** Two narrative simplifications in this section are corrected against the authoritative Fortran:
+> - **D-F5 (CH₄/H₂S split):** NSM2 does **not** use a literal "either/or on a single threshold." It uses a *smooth half-saturation* partition `JCc_CH4 = JCc·KsSO4/(SO42+KsSO4)` (`CarbonDiagenesis_split_option=1`, the default) **or** a sulfate-reduction-depth method (`=2`). Both are ported; default = 1. The "either/or" wording below is a simplification, not the implemented mechanism.
+> - **D-F2 (benthic stress):** §1.5 lists benthic-stress as reserved/not-built. The authoritative NSM2 *unsteady* path (`SedFlux_solution_option=2`) carries an **active simplified benthic-stress `ST`** feeding the particle-mixing velocity `w12` (extraction §6.3). That simplified `ST` **is in the S3-1 core** (required for NSM2-unsteady regression fidelity, Decision #7); **only the fuller commented-out `ISWBEN` hysteresis is the reserved §1.5 extension.** §1.5's "benthic-stress … reserved, not built" is narrowed accordingly.
+
+- **Either/or CH₄/H₂S** on a single sulfate threshold (marine → sulfate reduction → H₂S; freshwater → methanogenesis → CH₄). Never co-resolved. This is a shared NSM2/W2 assumption; the core implements it (via the half-saturation split, see the note above); co-resolution is out of scope. The aqueous CH₄ flux ships in the core; the **CH₄ gas store + ebullition is a reserved extension** (Q8) — the directive default is aqueous flux first.
 - **Empirical oxygen-dependent phosphate trap:** oxic-layer P sorption enhancement (`Kdp1 = Kdp2·Δ^(O2/DOcr)`-type form, exact form from Fortran NSM2) standing in for Fe-redox. The core ships this (sufficient for rivers; W2's mainstay). The **mechanistic Fe/Mn/pH-coupled P path is a reserved extension** (Q7) — the directive default is the simple trap with the interface and slot reserved.
 
 ---

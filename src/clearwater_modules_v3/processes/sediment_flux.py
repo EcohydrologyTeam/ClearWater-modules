@@ -41,9 +41,12 @@ from datetime import datetime, timedelta
 import logging
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
 from clearwater_modules_v3.utils.sediment import SOD_tc
+from clearwater_modules_v3.utils import sediment_diagenesis as _sd
 from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
@@ -79,10 +82,18 @@ class SedimentFluxes:
 
     Oxygen-demand partition (spec §3.3, review finding R3 /
     Decision #8): ``SOD`` carries only the CH4/H2S oxidized **within
-    the sediment** (CSOD). ``JCH4`` (g-C) / ``JH2S`` (g-S) are the
-    **escaping** aqueous mass fluxes, re-oxidized by the Step-4
-    water-column kinetics; their demand is excluded from ``SOD``
-    (a Tier-1 O2-budget non-overlap test is required in S3-1+).
+    the sediment** (CSOD). ``JCH4``/``JH2S`` are the **escaping**
+    aqueous fluxes, re-oxidized by the Step-4 water-column kinetics;
+    their demand is excluded from ``SOD`` (Tier-1 O2-budget
+    non-overlap test, S3-1+).
+
+    **Units corrected per D-F1 (extraction §9.4):** NSM2 emits
+    ``JCH4``/``JH2S``/``JSO4`` in **g-O2/m^2/d (oxygen equivalents)**,
+    not g-C/g-S. The provider matches the Fortran (Decision #7
+    port-fidelity); Step-4 consumers convert from O2-equivalents as
+    needed. This is exactly NSM2's native ``JCH4 = CSODmax -
+    CSOD_CH4`` structure (extraction §7), so Decision #8 is the
+    source's own partition, not an imposed one.
     """
 
     SOD: ArrayLike = 0.0   # g-O2 / m^2 / d  — DO SINK (sign exception)
@@ -90,8 +101,8 @@ class SedimentFluxes:
     JNO3: ArrayLike = 0.0  # g-N  / m^2 / d
     JDIP: ArrayLike = 0.0  # g-P  / m^2 / d
     JDIC: ArrayLike = 0.0  # g-C  / m^2 / d
-    JCH4: ArrayLike = 0.0  # g-C  / m^2 / d  — escaping aqueous (Decision #8)
-    JH2S: ArrayLike = 0.0  # g-S  / m^2 / d  — escaping aqueous (Decision #8)
+    JCH4: ArrayLike = 0.0  # g-O2 / m^2 / d  — escaping aqueous, O2-equiv (D-F1)
+    JH2S: ArrayLike = 0.0  # g-O2 / m^2 / d  — escaping aqueous, O2-equiv (D-F1)
     JSi: ArrayLike = 0.0   # g-Si / m^2 / d  — extension (Step-4 silica)
 
     @classmethod
@@ -217,23 +228,107 @@ class ParameterizedProvider(SedimentFluxProvider):
 
 
 class DiToroProvider(SedimentFluxProvider):
-    """Mechanistic Di Toro two-layer multi-G provider — **S3-1**.
+    """Mechanistic Di Toro two-layer multi-G provider (S3-1).
 
-    Persistent two-layer (aerobic H1 / anaerobic H2) three-reactivity-
-    class bed state; transient G-pool integration on the model
-    operator-split sub-step (Decision #2); iterative SOD solve with
-    graceful failure; single total-sulfide (Decision #4); simple
-    oxic-P trap (Decision #5); aqueous CH4 first (Decision #6);
-    SOD = in-sediment CSOD only (Decision #8). Reserved extension
-    slots per spec §1.5/§4.1. Not implemented in S3-0.
+    Faithful port of NSM2 ``modSedFlux.f90`` via
+    :mod:`clearwater_modules_v3.utils.sediment_diagenesis` (extraction
+    doc is the constant source-of-record). Persistent two-layer
+    (aerobic H1 / anaerobic H2) three-reactivity-class bed state;
+    steady (opt 1, default — D-F3) or operator-split transient (opt 2,
+    Decision #2); iterative SOD with graceful failure (no Fortran
+    ``stop`` — extraction §9); active simplified benthic stress
+    (D-F2); single total-sulfide (Decision #4); simple oxic-P trap
+    (Decision #5); aqueous CH4 + surfaced ``JCH4g`` gas, not consumed
+    (Decision #6); SOD = in-sediment CSOD only (Decision #8 = NSM2
+    native).
+
+    **S3-1 contract:** the ext §4 deposition routing (settling x
+    split-fractions) is the S3-3 wiring boundary; in S3-1 the provider
+    consumes already-routed reactivity-class fluxes via
+    ``deposition={'JPOC','JPON','JPOP'[,'JBSi']}`` each shape ``(3,n)``
+    (JBSi shape ``(n,)``). Exercised in isolation only.
     """
 
     has_persistent_state = True
 
-    def compute(self, **kwargs) -> SedimentFluxes:  # noqa: D401
-        raise NotImplementedError(
-            "DiToroProvider lands in S3-1 (sediment-diagenesis spec §8). "
-            "S3-0 ships the abstraction + ParameterizedProvider only."
+    def __init__(self, **params) -> None:
+        # Split kernel-parameter overrides from defaults.
+        valid = set(_sd.DiagenesisParameters().__dict__)
+        unknown = set(params) - valid
+        if unknown:
+            raise ValueError(
+                f"DiToroProvider: unknown parameter(s) {sorted(unknown)}; "
+                f"expected a subset of {sorted(valid)}."
+            )
+        self.params = _sd.DiagenesisParameters(**params)
+        self._state: _sd.DiagenesisState | None = None
+        self.last_JCH4g = None
+        self.last_sod_not_converged = None
+        self.last_singular_fallback = None
+
+    # --- persistent-state hooks (spec §4.1/§6 hotstart contract) ---
+    def init_state(self, registry: VariableRegistry, n_cells_like) -> None:
+        n = int(np.asarray(n_cells_like).shape[0]) if np.ndim(n_cells_like) else 1
+        self._state = _sd.DiagenesisState.zeros(n)
+
+    def from_hotstart(self, attrs: dict) -> None:
+        sd = attrs.get("sediment_diagenesis_state")
+        if sd is not None:
+            self._state = _sd.DiagenesisState.from_attrs(sd)
+
+    def state_attrs(self) -> dict:
+        return {} if self._state is None else {
+            "sediment_diagenesis_state": self._state.to_attrs()
+        }
+
+    def compute(
+        self,
+        *,
+        overlying: dict,
+        water_temperature,
+        depth,
+        deposition: dict | None = None,
+        time_step,
+    ) -> SedimentFluxes:
+        if deposition is None or not {"JPOC", "JPON", "JPOP"} <= set(deposition):
+            raise ValueError(
+                "DiToroProvider requires deposition={'JPOC','JPON','JPOP'} "
+                "(each (3,n)); ext §4 routing is the S3-3 wiring boundary."
+            )
+        JPOC = np.asarray(deposition["JPOC"], dtype=np.float64)
+        JPON = np.asarray(deposition["JPON"], dtype=np.float64)
+        JPOP = np.asarray(deposition["JPOP"], dtype=np.float64)
+        n = JPOC.shape[1]
+        if self._state is None:
+            self._state = _sd.DiagenesisState.zeros(n)
+
+        def ov(key, default=0.0):
+            return _sd._arr(overlying.get(key, default), n)
+
+        Tsed = _sd._arr(overlying.get("tsed", water_temperature), n)
+        dt_days = time_step.total_seconds() / 86400.0
+        use_si = "dsi" in overlying or "JBSi" in (deposition or {})
+
+        fl = _sd.step(
+            params=self.params, state=self._state,
+            dt_days=dt_days, t_days=float(overlying.get("t_days", 1.0)),
+            TsedC=Tsed, depth=_sd._arr(depth, n),
+            Salinity=ov("salinity"), DOX=ov("do", 0.01),
+            NH4=ov("nh4"), NO3=ov("no3"), TIP=ov("dip"), DIC=ov("dic"),
+            CH4=ov("ch4"), H2S=ov("h2s"),
+            DSi=ov("dsi") if use_si else None,
+            JPOC=JPOC, JPON=JPON, JPOP=JPOP,
+            JBSi=np.asarray(deposition.get("JBSi", np.zeros(n)), dtype=np.float64),
+            use_Si=use_si,
+            use_CH4=bool(overlying.get("use_CH4", True)),
+            use_HxS=bool(overlying.get("use_HxS", True)),
+        )
+        self.last_JCH4g = fl.JCH4g
+        self.last_sod_not_converged = fl.sod_not_converged
+        self.last_singular_fallback = fl.singular_fallback
+        return SedimentFluxes(
+            SOD=fl.SOD, JNH4=fl.JNH4, JNO3=fl.JNO3, JDIP=fl.JDIP,
+            JDIC=fl.JDIC, JCH4=fl.JCH4, JH2S=fl.JH2S, JSi=fl.JDSi,
         )
 
 
