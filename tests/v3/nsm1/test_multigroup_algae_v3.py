@@ -35,8 +35,11 @@ def test_nal2_per_group_dataarrays():
     # legacy-mapped attr is per-group too (kdp_20 -> death_rate)
     assert isinstance(f.death_rate, xr.DataArray)
     npt.assert_array_equal(f.death_rate.values, [0.05, 0.10])
-    # selector stays scalar
-    assert isinstance(f.growth_rate_option, int)
+    # selectors are now per-group too (the xr.where-ladder follow-up):
+    # at nal>1 growth_rate_option/light_limitation_option are DataArrays
+    # on the algae_group dim; the option ladders xr.where-select on them.
+    assert isinstance(f.growth_rate_option, xr.DataArray)
+    npt.assert_array_equal(f.growth_rate_option.values, [1, 1])
 
 
 def test_nal2_rate_death_broadcasts_over_group():
@@ -71,3 +74,61 @@ def test_nal2_group0_equals_scalar_single_group():
 def test_parameters_list_length_must_match_nal():
     with pytest.raises(ValueError):
         FloatingAlgae(nal=3, parameters=[{"AWn": 1.0}, {"AWn": 2.0}])
+
+
+def test_nal1_selectors_stay_scalar_int():
+    """nal=1 keeps plain-int selectors -> verbatim scalar option ladder."""
+    f = FloatingAlgae()
+    assert isinstance(f.growth_rate_option, int)
+    assert isinstance(f.light_limitation_option, int)
+
+
+@pytest.mark.parametrize(
+    "attr,method,opts",
+    [
+        ("growth_rate_option", "rate_growth", (1, 3)),
+        ("light_limitation_option", "limit_light", (1, 3)),
+    ],
+)
+def test_per_group_selector_matches_single_group_runs(attr, method, opts):
+    """A 2-group run with per-group selectors {opts[0], opts[1]} produces,
+    for each group, exactly what a single-group run of that option gives."""
+    cell = ("cell", "algae_group")
+    algae = xr.DataArray(np.array([[10.0, 10.0], [5.0, 5.0]]), dims=cell)
+    T = xr.DataArray(np.array([20.0, 25.0]), dims=("cell",))
+    depth = xr.DataArray(np.array([2.0, 1.5]), dims=("cell",))
+    FP = xr.DataArray(np.array([[0.6, 0.6], [0.7, 0.7]]), dims=cell)
+    FN = xr.DataArray(np.array([[0.5, 0.5], [0.4, 0.4]]), dims=cell)
+    FL = xr.DataArray(np.array([[0.8, 0.8], [0.9, 0.9]]), dims=cell)
+    solar = xr.DataArray(np.array([[150.0, 150.0], [200.0, 200.0]]), dims=cell)
+
+    f2 = FloatingAlgae(nal=2, parameters=[{attr: opts[0]}, {attr: opts[1]}])
+    assert isinstance(getattr(f2, attr), xr.DataArray)
+
+    if method == "rate_growth":
+        r2 = f2.rate_growth(algae, T, FP, FN, FL)
+        call = lambda f, g: f.rate_growth(
+            algae.isel(algae_group=g), T,
+            FP.isel(algae_group=g), FN.isel(algae_group=g),
+            FL.isel(algae_group=g))
+    else:
+        r2 = f2.limit_light(algae, depth, solar)
+        call = lambda f, g: f.limit_light(
+            algae.isel(algae_group=g), depth, solar.isel(algae_group=g))
+
+    for g, opt in enumerate(opts):
+        f1 = FloatingAlgae(parameters={attr: opt})
+        npt.assert_allclose(
+            r2.isel(algae_group=g).values, call(f1, g).values, rtol=1e-12,
+            err_msg=f"group {g} ({attr}={opt}) != single-group scalar run")
+
+
+def test_invalid_per_group_selector_raises():
+    f = FloatingAlgae(nal=2,
+                      parameters=[{"growth_rate_option": 1},
+                                  {"growth_rate_option": 9}])
+    a = xr.DataArray(np.array([[1.0, 1.0]]), dims=("cell", "algae_group"))
+    T = xr.DataArray(np.array([20.0]), dims=("cell",))
+    one = xr.DataArray(np.array([[1.0, 1.0]]), dims=("cell", "algae_group"))
+    with pytest.raises(ValueError):
+        f.rate_growth(a, T, one, one, one)

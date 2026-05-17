@@ -428,32 +428,22 @@ class FloatingAlgae(Process):
         # at single-group; used by the _FDP fallback in __init__.
         self._group0_overrides = group_overrides[0]
 
-        _SELECTOR_KEYS = ("growth_rate_option", "light_limitation_option")
-
         if self.nal == 1:
             merged = self.group_params[0]
             for k, v in merged.items():
                 setattr(self, k, v)
         else:
+            # Per-group: every parameter -- including the growth/light
+            # selectors -- becomes a ``_GROUP_DIM``-dimensioned array.
+            # The rate_growth / limit_light option ladders handle a
+            # per-group selector via xr.where; the scalar nal=1 path
+            # above is byte-unchanged (bit-identical to the baseline).
             for k in self.DEFAULTS:
                 values = [gp[k] for gp in self.group_params]
-                if k in _SELECTOR_KEYS:
-                    if any(v != values[0] for v in values):
-                        logger.warning(
-                            "%s: per-group %r differs across groups; "
-                            "selectors are kept uniform (deferred "
-                            "xr.where follow-up), using group 0's value "
-                            "%r.",
-                            type(self).__name__, k, values[0],
-                        )
-                    setattr(self, k, values[0])
-                else:
-                    setattr(
-                        self, k,
-                        xr.DataArray(
-                            np.asarray(values), dims=self._GROUP_DIM
-                        ),
-                    )
+                setattr(
+                    self, k,
+                    xr.DataArray(np.asarray(values), dims=self._GROUP_DIM),
+                )
 
     @ProcessFactory.register("floating_algae")
     @staticmethod
@@ -762,8 +752,40 @@ class FloatingAlgae(Process):
             self.growth_rate_correction,
         )
 
+        # Per-group selector (nal>1): the option is a per-group array;
+        # compute every candidate and select per group. The scalar
+        # nal=1 branches below are byte-unchanged (bit-identical).
+        if isinstance(self.growth_rate_option, xr.DataArray):
+            _opt = self.growth_rate_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2, 3}
+            if _bad:
+                raise ValueError(
+                    f"Invalid growth rate option(s): {sorted(_bad)}"
+                )
+            _mult = growth_rate * limit_phosphorus * limit_nitrogen * limit_light
+            _lim = xr.where(
+                limit_phosphorus > limit_nitrogen,
+                growth_rate * limit_nitrogen * limit_light,
+                growth_rate * limit_phosphorus * limit_light,
+            )
+            _harm_raw = (
+                growth_rate
+                * limit_light
+                * 2.0
+                / (1.0 / limit_nitrogen + 1.0 / limit_phosphorus)
+            )
+            _harm = xr.where(
+                (limit_nitrogen == 0.0) | (limit_phosphorus == 0.0),
+                0,
+                _harm_raw,
+            )
+            rate = xr.where(
+                _opt == 1, _mult, xr.where(_opt == 2, _lim, _harm)
+            )
         # Multiplicative
-        if self.growth_rate_option == 1:
+        elif self.growth_rate_option == 1:
             rate = growth_rate * limit_phosphorus * limit_nitrogen * limit_light
         # Limiting Nutrient
         elif self.growth_rate_option == 2:
@@ -896,13 +918,98 @@ class FloatingAlgae(Process):
     ) -> ArrayLike:
         """Compute the limiting light for floating algae."""
 
+        # Per-group selector (nal>1): compute every light-model
+        # candidate and select per group. Scalar nal=1 branches below
+        # are byte-unchanged (bit-identical).
+        if isinstance(self.light_limitation_option, xr.DataArray):
+            _opt = self.light_limitation_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2, 3}
+            if _bad:
+                raise ValueError(
+                    f"Invalid light limitation option(s): {sorted(_bad)}"
+                )
+            _rr1 = (
+                (1.0 / (self.light_attenuation_coefficient * depth))
+                * np.log(
+                    (self.light_limitation_constant + surface_light_intensity)
+                    / (
+                        self.light_limitation_constant
+                        + surface_light_intensity
+                        * np.exp(-(self.light_attenuation_coefficient * depth))
+                    )
+                )
+            )
+            _rr2 = xr.where(
+                abs(self.light_limitation_constant) < 1e-10,
+                1,
+                (
+                    (1.0 / (self.light_attenuation_coefficient * depth))
+                    * np.log(
+                        (
+                            surface_light_intensity / self.light_limitation_constant
+                            + (
+                                (
+                                    1.0
+                                    + (
+                                        surface_light_intensity
+                                        / self.light_limitation_constant
+                                    )
+                                    ** 2.0
+                                )
+                                ** 0.5
+                            )
+                        )
+                        / (
+                            surface_light_intensity
+                            * np.exp(-self.light_attenuation_coefficient * depth)
+                            / self.light_limitation_constant
+                            + (
+                                (
+                                    1.0
+                                    + (
+                                        surface_light_intensity
+                                        * np.exp(
+                                            -self.light_attenuation_coefficient * depth
+                                        )
+                                        / self.light_limitation_constant
+                                    )
+                                    ** 2.0
+                                )
+                                ** 0.5
+                            )
+                        )
+                    )
+                ),
+            )
+            _rr3 = xr.where(
+                abs(self.light_limitation_constant) < 1e-10,
+                0,
+                (
+                    (2.718 / (self.light_attenuation_coefficient * depth))
+                    * (
+                        np.exp(
+                            -surface_light_intensity
+                            / self.light_limitation_constant
+                            * np.exp(-self.light_attenuation_coefficient * depth)
+                        )
+                        - np.exp(
+                            -surface_light_intensity / self.light_limitation_constant
+                        )
+                    )
+                ),
+            )
+            raw_rate = xr.where(
+                _opt == 1, _rr1, xr.where(_opt == 2, _rr2, _rr3)
+            )
         # Half-saturation light limitation
         # Phase 9.A.1 audit F5: the ``np.log`` argument must be the
         # ratio (KL+PAR) / (KL+PAR*exp(-Ld)). The previous form split
         # numerator and denominator across the *  /  operators so the
         # log received only (KL+PAR), and the divisor multiplied the
         # final result instead of forming the log argument.
-        if self.light_limitation_option == 1:
+        elif self.light_limitation_option == 1:
             raw_rate = (
                 (1.0 / (self.light_attenuation_coefficient * depth))
                 * np.log(

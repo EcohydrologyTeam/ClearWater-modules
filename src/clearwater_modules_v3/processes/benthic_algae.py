@@ -659,8 +659,33 @@ class BenthicAlgae(FloatingAlgae):
             self.growth_rate_correction,
         )
 
+        # Per-group selector (nalb>1): compute every candidate and
+        # select per group. Scalar nalb=1 branches below are
+        # byte-unchanged (bit-identical).
+        if isinstance(self.growth_rate_option, xr.DataArray):
+            _opt = self.growth_rate_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2}
+            if _bad:
+                raise ValueError(
+                    f"Invalid growth rate option(s): {sorted(_bad)}"
+                )
+            _mult = (
+                growth_rate
+                * limit_phosphorus
+                * limit_nitrogen
+                * limit_light
+                * limit_density
+            )
+            _lim = xr.where(
+                limit_phosphorus > limit_nitrogen,
+                growth_rate * limit_nitrogen * limit_light * limit_density,
+                growth_rate * limit_phosphorus * limit_light * limit_density,
+            )
+            rate = xr.where(_opt == 1, _mult, _lim)
         # Multiplicative
-        if self.growth_rate_option == 1:
+        elif self.growth_rate_option == 1:
             rate = (
                 growth_rate
                 * limit_phosphorus
@@ -720,8 +745,57 @@ class BenthicAlgae(FloatingAlgae):
 
         light_at_depth_coefficent = np.exp(-self.light_attenuation_coefficient * depth)
 
+        # Per-group selector (nalb>1): compute every light-model
+        # candidate and select per group. Scalar nalb=1 branches below
+        # are byte-unchanged (bit-identical).
+        if isinstance(self.light_limitation_option, xr.DataArray):
+            _opt = self.light_limitation_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2, 3}
+            if _bad:
+                raise ValueError(
+                    f"Invalid light limitation option(s): {sorted(_bad)}"
+                )
+            _rr1 = (
+                surface_light_intensity
+                * light_at_depth_coefficent
+                / (
+                    self.light_limitation_constant
+                    + surface_light_intensity * light_at_depth_coefficent
+                )
+            )
+            _rr2 = (
+                surface_light_intensity
+                * light_at_depth_coefficent
+                / (
+                    (
+                        self.light_limitation_constant**2
+                        + (surface_light_intensity * light_at_depth_coefficent) ** 2
+                    )
+                    ** 0.5
+                )
+            )
+            _rr3 = xr.where(
+                abs(self.light_limitation_constant) < 1e-10,
+                0,
+                (
+                    surface_light_intensity
+                    * light_at_depth_coefficent
+                    / self.light_limitation_constant
+                    * np.exp(
+                        1.0
+                        - surface_light_intensity
+                        * light_at_depth_coefficent
+                        / self.light_limitation_constant
+                    )
+                ),
+            )
+            raw_rate = xr.where(
+                _opt == 1, _rr1, xr.where(_opt == 2, _rr2, _rr3)
+            )
         # Half-saturation light limitation
-        if self.light_limitation_option == 1:
+        elif self.light_limitation_option == 1:
             raw_rate = (
                 surface_light_intensity
                 * light_at_depth_coefficent
