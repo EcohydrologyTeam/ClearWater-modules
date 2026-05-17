@@ -87,6 +87,7 @@ from clearwater_data.custom_types import ArrayLike
 from clearwater_data.variables import VariableRegistry
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
@@ -512,7 +513,7 @@ class Phosphorus(Process):
         algal_growth = getattr(
             self.floating_algae_process, "algal_growth_rate", 0.0
         )
-        return self._rpa() * algal_growth
+        return collapse_groups(self._rpa() * algal_growth)
 
     def _tip_release_floating_algae_respiration(self) -> ArrayLike:
         """Floating-algae respiration -> TIP (mg-P/L/d).
@@ -524,7 +525,7 @@ class Phosphorus(Process):
         algal_resp = getattr(
             self.floating_algae_process, "algal_respiration_rate", 0.0
         )
-        return self._rpa() * algal_resp
+        return collapse_groups(self._rpa() * algal_resp)
 
     def _tip_uptake_benthic_algae(self, depth: ArrayLike) -> ArrayLike:
         """TIP -> benthic-algae uptake (mg-P/L/d).
@@ -540,7 +541,7 @@ class Phosphorus(Process):
         balgae_growth = getattr(
             self.benthic_algae_process, "balgae_growth_rate", 0.0
         )
-        return self._rpb() * self.Fb * balgae_growth / depth
+        return collapse_groups(self._rpb() * self.Fb * balgae_growth / depth)
 
     def _tip_release_benthic_algae_respiration(
         self, depth: ArrayLike
@@ -554,7 +555,7 @@ class Phosphorus(Process):
         balgae_resp = getattr(
             self.benthic_algae_process, "balgae_respiration_rate", 0.0
         )
-        return self._rpb() * self.Fb * balgae_resp / depth
+        return collapse_groups(self._rpb() * self.Fb * balgae_resp / depth)
 
     def _orgp_from_floating_algae_mortality(self) -> ArrayLike:
         """Floating-algae mortality -> OrgP (mg-P/L/d).
@@ -564,11 +565,11 @@ class Phosphorus(Process):
         """
         if not self.use_floating_algae:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.floating_algae_process,
             "algal_orgp_from_mortality_rate",
             0.0,
-        )
+        ))
 
     def _orgp_from_benthic_algae_mortality(self) -> ArrayLike:
         """Benthic-algae mortality -> OrgP (mg-P/L/d).
@@ -580,9 +581,9 @@ class Phosphorus(Process):
         """
         if not self.use_benthic_algae:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.benthic_algae_process,
             "balgae_orgp_from_mortality_rate",
             0.0,
-        )
+        ))
 

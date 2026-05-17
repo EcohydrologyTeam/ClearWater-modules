@@ -108,6 +108,7 @@ from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
     clip_negative_state,
@@ -400,7 +401,7 @@ class Alkalinity(Process):
         # (raw weight, =40), a 1000x (=AWa) overstatement. Mirrors
         # carbon.py:495 and v1 processes.py:347.
         rca = self.AWc / self.AWa
-        return (
+        return collapse_groups(
             (self.r_alkaa * ap_uptake_fr_nh4
              - self.r_alkan * (1.0 - ap_uptake_fr_nh4))
             * ap_growth
@@ -426,7 +427,7 @@ class Alkalinity(Process):
         # NSM1-CA-1 fix (spec A1): intensive rca = AWc/AWa (mg-C/ug-Chla);
         # was raw ``self.AWc`` (=40), a 1000x overstatement.
         rca = self.AWc / self.AWa
-        return ap_resp * self.r_alkaa * rca * EQ_TO_MG_CACO3
+        return collapse_groups(ap_resp * self.r_alkaa * rca * EQ_TO_MG_CACO3)
 
     def _benthic_algae_growth_alk_flux(self, depth: ArrayLike) -> ArrayLike:
         """Benthic-algae growth coupling (mg-CaCO3/L/d). v1 ``Alk_benthic_algae_growth``.
@@ -455,7 +456,7 @@ class Alkalinity(Process):
         # was raw ``self.BWc`` (=40), a 100x (=BWd) overstatement.
         # Mirrors carbon.py:496 and v1 processes.py.
         rcb = self.BWc / self.BWd
-        return (
+        return collapse_groups(
             (1.0 / depth)
             * (self.r_alkba * ab_uptake_fr_nh4
                - self.r_alkbn * (1.0 - ab_uptake_fr_nh4))
@@ -483,7 +484,7 @@ class Alkalinity(Process):
         # NSM1-CA-1 fix (spec A1): intensive rcb = BWc/BWd (mg-C/mg-D);
         # was raw ``self.BWc`` (=40), a 100x overstatement.
         rcb = self.BWc / self.BWd
-        return (
+        return collapse_groups(
             (1.0 / depth)
             * self.r_alkba
             * ab_resp

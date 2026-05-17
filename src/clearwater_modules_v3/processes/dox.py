@@ -129,6 +129,7 @@ from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
     clip_negative_state,
@@ -503,7 +504,7 @@ class DOX(Process):
         # ratio (0.04 mg-C/ug-Chla); Fortran ``modDOX.f90:135`` and v1
         # ``processes.py:2942-2959`` derive the ratio.
         rca = self.AWc / self.AWa
-        return (
+        return collapse_groups(
             ap_growth
             * rca
             * self.roc
@@ -526,7 +527,7 @@ class DOX(Process):
         # rca = AWc / AWa per Phase 9.B audit (Fortran modDOX.f90:136 +
         # v1 processes.py:2962-2977). Prior v3 used ``self.AWc`` directly.
         rca = self.AWc / self.AWa
-        return ap_resp * rca * self.roc
+        return collapse_groups(ap_resp * rca * self.roc)
 
     def _benthic_algae_growth_flux(self, depth: ArrayLike) -> ArrayLike:
         """Benthic-algae photosynthesis O2 source (mg/L/d). v1 ``DOX_AbGrowth``.
@@ -552,7 +553,7 @@ class DOX(Process):
         # ``modDOX.f90:143`` and v1 ``processes.py:3032-3054`` derive
         # the ratio.
         rcb = self.BWc / self.BWd
-        return (
+        return collapse_groups(
             (138.0 / 106.0 - 32.0 / 106.0 * ab_uptake_fr_nh4)
             * self.roc
             * rcb
@@ -576,7 +577,7 @@ class DOX(Process):
         # rcb = BWc / BWd per Phase 9.B audit (Fortran modDOX.f90:144 +
         # v1 processes.py:3057-3078). Prior v3 used ``self.BWc`` directly.
         rcb = self.BWc / self.BWd
-        return self.roc * rcb * ab_resp * self.Fb / depth
+        return collapse_groups(self.roc * rcb * ab_resp * self.Fb / depth)
 
     def _nitrification_flux(
         self,

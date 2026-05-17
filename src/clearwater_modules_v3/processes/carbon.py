@@ -111,6 +111,7 @@ from clearwater_data.custom_types import ArrayLike
 from clearwater_data.variables import VariableRegistry
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
@@ -701,18 +702,18 @@ class Carbon(Process):
             return 0.0
         if self.floating_algae_process is None:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.floating_algae_process, "algal_growth_rate", 0.0
-        )
+        ))
 
     def _floating_algae_respiration_rate(self) -> ArrayLike:
         if not (self.use_floating_algae and self.use_Algae):
             return 0.0
         if self.floating_algae_process is None:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.floating_algae_process, "algal_respiration_rate", 0.0
-        )
+        ))
 
     def _poc_algal_mortality(self, poc: ArrayLike) -> ArrayLike:
         """Floating algal mortality routed to POC (mg-C/L/d).
@@ -724,11 +725,11 @@ class Carbon(Process):
             return _zeros_like(poc)
         if self.floating_algae_process is None:
             return _zeros_like(poc)
-        return getattr(
+        return collapse_groups(getattr(
             self.floating_algae_process,
             "algal_poc_from_mortality_rate",
             _zeros_like(poc),
-        )
+        ))
 
     def _doc_algal_mortality(self, doc: ArrayLike) -> ArrayLike:
         """Floating algal mortality routed to DOC (mg-C/L/d).
@@ -741,11 +742,11 @@ class Carbon(Process):
             return _zeros_like(doc)
         if self.floating_algae_process is None:
             return _zeros_like(doc)
-        return getattr(
+        return collapse_groups(getattr(
             self.floating_algae_process,
             "algal_doc_from_mortality_rate",
             _zeros_like(doc),
-        )
+        ))
 
     # --- Benthic algae coupling (rates cached on the BenthicAlgae Process) ---
 
@@ -754,18 +755,18 @@ class Carbon(Process):
             return 0.0
         if self.benthic_algae_process is None:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.benthic_algae_process, "balgae_growth_rate", 0.0
-        )
+        ))
 
     def _benthic_algae_respiration_rate(self) -> ArrayLike:
         if not (self.use_benthic_algae and self.use_Balgae):
             return 0.0
         if self.benthic_algae_process is None:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.benthic_algae_process, "balgae_respiration_rate", 0.0
-        )
+        ))
 
     def _poc_balgae_mortality(
         self, depth: ArrayLike, poc: ArrayLike
@@ -780,11 +781,11 @@ class Carbon(Process):
             return _zeros_like(poc)
         if self.benthic_algae_process is None:
             return _zeros_like(poc)
-        return getattr(
+        return collapse_groups(getattr(
             self.benthic_algae_process,
             "balgae_poc_from_mortality_rate",
             _zeros_like(poc),
-        )
+        ))
 
     def _doc_balgae_mortality(
         self, depth: ArrayLike, doc: ArrayLike
@@ -798,11 +799,11 @@ class Carbon(Process):
             return _zeros_like(doc)
         if self.benthic_algae_process is None:
             return _zeros_like(doc)
-        return getattr(
+        return collapse_groups(getattr(
             self.benthic_algae_process,
             "balgae_doc_from_mortality_rate",
             _zeros_like(doc),
-        )
+        ))
 
 
 # ---------------------------------------------------------------------------

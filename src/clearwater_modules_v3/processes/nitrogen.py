@@ -5,6 +5,7 @@ import numpy as np
 import xarray as xr
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
@@ -582,22 +583,22 @@ class Nitrogen(Process):
     def ammonium_floating_respiration(self) -> ArrayLike:
         if not self.use_floating_algae:
             return 0
-        return self.floating_algae_process.ammonium_respiration()
+        return collapse_groups(self.floating_algae_process.ammonium_respiration())
 
     def ammonium_benthic_respiration(self) -> ArrayLike:
         if not self.use_benthic_algae:
             return 0
-        return self.benthic_algae_process.ammonium_respiration()
+        return collapse_groups(self.benthic_algae_process.ammonium_respiration())
 
     def ammonium_floating_growth(self) -> ArrayLike:
         if not self.use_floating_algae:
             return 0
-        return self.floating_algae_process.ammonium_growth()
+        return collapse_groups(self.floating_algae_process.ammonium_growth())
 
     def ammonium_benthic_growth(self) -> ArrayLike:
         if not self.use_benthic_algae:
             return 0
-        return self.benthic_algae_process.ammonium_growth()
+        return collapse_groups(self.benthic_algae_process.ammonium_growth())
 
     def change_nitrate(
         self,
@@ -831,7 +832,7 @@ class Nitrogen(Process):
 
         # rna = AWn / AWa (mg-N/ug-Chla).
         rna = self.floating_algae_nitrogen_weight / self.algal_chlorophyll
-        return rna * algea_growth_rate * algal_no3_uptake_fraction
+        return collapse_groups(rna * algea_growth_rate * algal_no3_uptake_fraction)
 
     def nitrate_uptake_benthic_algae(
         self,
@@ -896,7 +897,9 @@ class Nitrogen(Process):
         # Fb from BenthicAlgae (default 0.9).
         fb = getattr(self.benthic_algae_process, "Fb", 0.9)
 
-        return balgae_no3_uptake_fraction * rnb * fb * algea_growth_rate / depth
+        return collapse_groups(
+            balgae_no3_uptake_fraction * rnb * fb * algea_growth_rate / depth
+        )
 
     def nitrification_inhibition(self, oxygen_dissolved: ArrayLike) -> ArrayLike:
         if not self.use_nitrate:
@@ -965,9 +968,9 @@ class Nitrogen(Process):
         """
         if not self.use_floating_algae:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.floating_algae_process, "algal_orgn_from_mortality_rate", 0.0
-        )
+        ))
 
     def organic_nitrogen_from_benthic_algae_mortality(self) -> ArrayLike:
         """Benthic-algal-mortality OrgN source (mg-N/L/d). v1 ``AbDeath_OrgN``.
@@ -977,9 +980,9 @@ class Nitrogen(Process):
         """
         if not self.use_benthic_algae:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.benthic_algae_process, "balgae_orgn_from_mortality_rate", 0.0
-        )
+        ))
 
     def change_organic_nitrogen(
         self,
