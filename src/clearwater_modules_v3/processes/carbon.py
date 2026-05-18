@@ -335,6 +335,8 @@ class Carbon(Process):
         self.pom_process = None
         self.dox_process = None
         self.cbod_process = None
+        self.use_methane_sulfide = False
+        self.methane_sulfide_process = None
 
     @ProcessFactory.register("carbon")
     @staticmethod
@@ -377,6 +379,16 @@ class Carbon(Process):
                 self.cbod_process = model.get_process("CBOD")
             if self.use_nitrogen:
                 self.nitrogen_process = model.get_process("Nitrogen")
+            # S4-4: CH4 oxidation -> DIC (lagged: Carbon fires BEFORE
+            # MethaneSulfide in the §5 order, so the cached
+            # ch4_oxidation_rate is the previous sub-step value -- the
+            # _co2_star / LDOC_Denit lagged-handle pattern). Absent /
+            # use_CH4=False -> 0 -> bit-identical to 9e3d157.
+            self.use_methane_sulfide = model.has_process("MethaneSulfide")
+            if self.use_methane_sulfide:
+                self.methane_sulfide_process = model.get_process(
+                    "MethaneSulfide"
+                )
 
     def _run_multipool(self, time: datetime, registry: VariableRegistry) -> None:
         """Step-4 NSM2 multi-pool organic carbon (RPOC/LPOC/RDOC/LDOC).
@@ -565,6 +577,7 @@ class Carbon(Process):
             - dic_balgae_photo
             + dic_cbod_oxidation
             + dic_sed_release
+            + self._ch4_dic_source()
         )
 
         # --- NaN guards on the rates (mirrors the lumped path) ---
@@ -894,6 +907,7 @@ class Carbon(Process):
             - dic_balgae_photo
             + dic_cbod_oxidation
             + dic_sed_release
+            + self._ch4_dic_source()
         )
 
         # --- NaN guards on the rates (mirrors Nitrogen) ---
@@ -940,6 +954,29 @@ class Carbon(Process):
         if getattr(self, "use_pH_solver", False) and lag is not None:
             return lag
         return self.FCO2 * dic
+
+    def _ch4_dic_source(self) -> ArrayLike:
+        """CH4 oxidation -> DIC source (mg-C/L/d). S4-4: the
+        MethaneSulfide-cached ``ch4_oxidation_rate`` is O2-equivalent
+        (mg-O2/L/d, D-MS-2); CH4 + 2 O2 -> CO2 gives 12 g-C / 64 g-O2,
+        so the DIC source is ``ch4_oxidation_rate * 12/64`` (mg-C/L/d,
+        the v3 Phase-9.E DIC convention). Lagged: Carbon fires before
+        MethaneSulfide in the §5 order, so the cached value is the
+        previous sub-step's (the _co2_star / LDOC_Denit pattern). 0
+        when MethaneSulfide is absent or use_CH4=False -> bit-identical
+        to 9e3d157.
+        """
+        if not (
+            getattr(self, "use_methane_sulfide", False)
+            and self.methane_sulfide_process is not None
+        ):
+            return 0.0
+        ch4_ox = getattr(
+            self.methane_sulfide_process, "ch4_oxidation_rate", 0.0
+        )
+        if ch4_ox is None:
+            return 0.0
+        return ch4_ox * (12.0 / 64.0)
 
     def _ka_tc(self, t_water_c: ArrayLike, depth: ArrayLike) -> ArrayLike:
         """Effective reaeration coefficient (1/d), temperature-corrected.

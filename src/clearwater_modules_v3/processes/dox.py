@@ -431,11 +431,13 @@ class DOX(Process):
         self.use_nitrogen: bool = False
         self.use_carbon: bool = False
         self.use_cbod: bool = False
+        self.use_methane_sulfide: bool = False
         self.floating_algae_process = None
         self.benthic_algae_process = None
         self.nitrogen_process = None
         self.carbon_process = None
         self.cbod_process = None
+        self.methane_sulfide_process = None
 
     @ProcessFactory.register("dox")
     @staticmethod
@@ -471,6 +473,17 @@ class DOX(Process):
         if model.has_process("CBOD"):
             self.use_cbod = True
             self.cbod_process = model.get_process("CBOD")
+        # S4-4: CH4/HS oxidation O2 demand. CH4/HxS are O2-equivalent
+        # (D-MS-2) so the cached oxidation rates ARE the O2 sink
+        # directly (no roc/ron-style stoichiometry). Absent process /
+        # use_CH4=use_HxS=False -> 0 -> bit-identical to 9e3d157.
+        self.use_methane_sulfide = False
+        self.methane_sulfide_process = None
+        if model.has_process("MethaneSulfide"):
+            self.use_methane_sulfide = True
+            self.methane_sulfide_process = model.get_process(
+                "MethaneSulfide"
+            )
 
     # ------------------------------------------------------------------
     # Per-source helpers (each returns mg-O2/L/d; missing siblings -> 0)
@@ -637,6 +650,29 @@ class DOX(Process):
             return 0
         doc_dic = getattr(self.carbon_process, "doc_dic_oxidation_rate", 0)
         return self.roc * doc_dic
+
+    def _methane_sulfide_o2_sink(self) -> ArrayLike:
+        """CH4 + HS oxidation O2 sink (mg-O2/L/d). S4-4: CH4/HxS are
+        O2-equivalent (D-MS-2), so the MethaneSulfide-cached
+        ``ch4_oxidation_rate`` / ``hs_oxidation_rate`` ARE the O2
+        demand directly (no stoichiometric factor). 0 when the
+        MethaneSulfide process is absent or use_CH4=use_HxS=False ->
+        bit-identical to 9e3d157.
+        """
+        if not (
+            self.use_methane_sulfide
+            and self.methane_sulfide_process is not None
+        ):
+            return 0
+        ch4_ox = getattr(
+            self.methane_sulfide_process, "ch4_oxidation_rate", 0
+        )
+        hs_ox = getattr(
+            self.methane_sulfide_process, "hs_oxidation_rate", 0
+        )
+        return (ch4_ox if ch4_ox is not None else 0) + (
+            hs_ox if hs_ox is not None else 0
+        )
 
     def _cbod_oxidation_flux(self) -> ArrayLike:
         """CBOD oxidation O2 sink (mg/L/d). v1 ``DOX_CBOD_oxidation``.
@@ -887,8 +923,12 @@ class DOX(Process):
         doc_sink   = sanitize_rate(self._doc_oxidation_flux())
         cbod_sink  = sanitize_rate(self._cbod_oxidation_flux())
         sod_sink   = sanitize_rate(self._sod_flux(t_water_c, depth, dox))
+        ms_sink    = sanitize_rate(self._methane_sulfide_o2_sink())
 
         # --- Net rate (mg/L/d). Mirrors v1 ``dDOXdt`` (line 3119) ---
+        # ``ms_sink`` (S4-4 CH4/HS oxidation) is 0 unless use_CH4/use_HxS
+        # and a MethaneSulfide process is wired -> the additional term
+        # is byte-0 at the default -> bit-identical to 9e3d157.
         rate = (
             atm_reaer
             + algal_grow
@@ -899,6 +939,7 @@ class DOX(Process):
             - doc_sink
             - cbod_sink
             - sod_sink
+            - ms_sink
         )
 
         # NaN/inf guard (final defense-in-depth, in addition to per-sub-flux

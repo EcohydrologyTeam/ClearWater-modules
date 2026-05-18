@@ -88,6 +88,7 @@ from clearwater_modules_v3.processes.pathogen import Pathogen
 from clearwater_modules_v3.processes.phosphorus import Phosphorus
 from clearwater_modules_v3.processes.pom import POM
 from clearwater_modules_v3.processes.silica import Silica
+from clearwater_modules_v3.processes.methane_sulfide import MethaneSulfide
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 # Default mesh dimension for the synthetic demo. Five cells matches the
@@ -163,6 +164,8 @@ def default_initial_conditions(
     multipool_om: bool = False,
     use_silica: bool = False,
     salinity: float = 0.0,
+    use_CH4: bool = False,
+    use_HxS: bool = False,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -280,6 +283,14 @@ def default_initial_conditions(
     # path byte-identical).
     if salinity != 0.0:
         ic["salinity"] = const(salinity)
+    # S4-4: CH4 / HxS registered ONLY when their flag is on (the
+    # feature-off-no-new-variable discipline -> bit-identical to
+    # 9e3d157 at the defaults). O2-equivalent mg-O2/L (D-MS-2);
+    # small mesotrophic-river values.
+    if use_CH4:
+        ic["CH4"] = const(0.1)    # mg-O2/L (O2-equivalent)
+    if use_HxS:
+        ic["HxS"] = const(0.05)   # mg-O2/L (O2-equivalent, total sulfide)
     return ic
 
 
@@ -423,6 +434,8 @@ def build_nsm1_demo(
     salinity: float | None = None,
     specific_conductance: float | None = None,
     use_pH_solver: bool = False,
+    use_CH4: bool = False,
+    use_HxS: bool = False,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -488,6 +501,7 @@ def build_nsm1_demo(
             n_cells=n_cells, nal=nal, nalb=nalb,
             multipool_om=multipool_om, use_silica=use_silica,
             salinity=resolved_salinity,
+            use_CH4=use_CH4, use_HxS=use_HxS,
         )
     )
     for name, da in ic.items():
@@ -521,6 +535,15 @@ def build_nsm1_demo(
         base_params["Alkalinity"] = {
             "use_pH_solver": True,
             **base_params.get("Alkalinity", {}),
+        }
+
+    # S4-4: thread the independent CH4/HxS flags into the
+    # MethaneSulfide process params (merged, caller wins).
+    if use_CH4 or use_HxS:
+        base_params["MethaneSulfide"] = {
+            "use_CH4": use_CH4,
+            "use_HxS": use_HxS,
+            **base_params.get("MethaneSulfide", {}),
         }
 
     # --- Processes ---
@@ -563,6 +586,19 @@ def build_nsm1_demo(
         )
         process_order.insert(
             process_order.index(phosphorus) + 1, silica
+        )
+
+    # S4-4: MethaneSulfide fires AFTER Carbon, BEFORE DOX (§5 order):
+    # DOX consumes its O2-sink caches same-step; Carbon reads its
+    # ch4_oxidation_rate lagged (Carbon is earlier in the list). Only
+    # when use_CH4/use_HxS -> default off -> bit-identical to 9e3d157.
+    if use_CH4 or use_HxS:
+        methane_sulfide = MethaneSulfide(
+            parameters=base_params.get("MethaneSulfide", {}),
+            time_step=time_step,
+        )
+        process_order.insert(
+            process_order.index(carbon) + 1, methane_sulfide
         )
 
     # --- Model stand-in + init_process wiring ---
