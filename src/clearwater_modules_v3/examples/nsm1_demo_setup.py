@@ -162,6 +162,7 @@ def default_initial_conditions(
     nalb: int = 1,
     multipool_om: bool = False,
     use_silica: bool = False,
+    salinity: float = 0.0,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -270,6 +271,15 @@ def default_initial_conditions(
             "DSi":  const(2.0),    # mg-Si/L
             "PBSi": const(0.5),    # mg-Si/L
         })
+    # S4-2.5: the model-wide salinity forcing (practical salinity, PSU)
+    # is registered ONLY for a brackish/estuary run (salinity != 0).
+    # Freshwater (the default) registers no `salinity` variable -> the
+    # trajectory variable set is unchanged -> bit-identical to 6c10f36
+    # (the use_silica / multipool_om feature-off discipline; DOX's
+    # ``"salinity" in registry`` else-0.0 fallback keeps the freshwater
+    # path byte-identical).
+    if salinity != 0.0:
+        ic["salinity"] = const(salinity)
     return ic
 
 
@@ -410,6 +420,8 @@ def build_nsm1_demo(
     process_parameters: dict[str, dict[str, Any]] | None = None,
     multipool_om: bool = False,
     use_silica: bool = False,
+    salinity: float | None = None,
+    specific_conductance: float | None = None,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -461,12 +473,20 @@ def build_nsm1_demo(
     """
     # --- Registry ---
     registry = InMemoryRegistry()
+    # S4-2.5 both-configurable salinity (D-SAL-2): practical salinity
+    # (PSU) takes precedence; else convert specific conductance; else
+    # 0.0 (freshwater -> bit-identical).
+    from clearwater_modules_v3.utils.salinity import resolve_salinity
+    resolved_salinity = float(
+        resolve_salinity(salinity, specific_conductance)
+    )
     ic = (
         dict(initial_conditions)
         if initial_conditions is not None
         else default_initial_conditions(
             n_cells=n_cells, nal=nal, nalb=nalb,
             multipool_om=multipool_om, use_silica=use_silica,
+            salinity=resolved_salinity,
         )
     )
     for name, da in ic.items():
