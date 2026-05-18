@@ -215,15 +215,14 @@ class Phosphorus(Process):
         # implemented in v3 1.0.0. Refuse explicitly rather than
         # silently producing partial behavior. See corrections doc
         # Section 2.1.
-        if user_params.get("use_SedFlux", False):
-            raise NotImplementedError(
-                "Phosphorus: use_SedFlux=True is not implemented in v3 1.0.0. "
-                "The full sediment-flux feature requires the NSM2 diagenesis "
-                "path. Set rpo4_20 directly to specify a constant sediment "
-                "release rate for site-specific calibration (without "
-                "use_SedFlux). See parameter_defaults_corrections.md "
-                "Section 2.1."
-            )
+        # S3-3: the NSM2 SedFlux diagenesis path now exists (Step-3).
+        # When ``use_SedFlux=True`` the phosphate bed term is sourced
+        # from the SedFlux-provided ``JDIP`` registry flux; when False
+        # the parameterized path runs byte-unchanged — Decision #1
+        # "parallel" / the Tier-2 bit-identical contract. The
+        # Phase-9.F.C ``NotImplementedError`` guard is retired here.
+        self.use_SedFlux = bool(user_params.get("use_SedFlux", False))
+        self._sed_jdip = None
 
         # Allowed key universe = phosphorus DEFAULTS U partitioning fallbacks.
         allowed_keys = set(self.DEFAULTS) | set(_PARTITIONING_DEFAULTS) | {"use_SedFlux"}
@@ -491,6 +490,12 @@ class Phosphorus(Process):
         water_temperature = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
 
+        # S3-3 SedFlux wiring: when enabled, read the SedFlux-provided
+        # phosphate flux (SedFlux runs first, spec §5). Skipped when
+        # use_SedFlux=False -> parameterized path byte-identical.
+        if self.use_SedFlux:
+            self._sed_jdip = registry.get_at_time("JDIP", time)
+
         # --- Fused rate composition (pattern B) ---
         dtip_dt, dorgp_dt, components = self._change_with_components(
             tip=tip,
@@ -598,7 +603,14 @@ class Phosphorus(Process):
         # rpo4_tc has units g-P/m^2/d; dividing by depth (m) gives
         # mg-P/L/d (1 g/m^3 == 1 mg/L). At the v3 default ``rpo4_20=0``
         # this term is silently zero.
-        if self.use_TIP:
+        if self.use_SedFlux:
+            # SedFlux net sediment-water phosphate flux JDIP
+            # (g-P/m^2/d, +=sediment->water). /depth -> mg-P/L/d, the
+            # same source convention as the parameterized term it
+            # replaces (this is ADDED in the change eq). Takes
+            # precedence over the parameterized rpo4_20 path.
+            dip_from_bed = self._sed_jdip / depth
+        elif self.use_TIP:
             dip_from_bed = rpo4_tc / depth
         else:
             dip_from_bed = 0.0

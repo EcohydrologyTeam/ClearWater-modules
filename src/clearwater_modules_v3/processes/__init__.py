@@ -26,6 +26,7 @@ from clearwater_modules_v3.processes.phosphorus import Phosphorus
 from clearwater_modules_v3.processes.carbon import Carbon
 from clearwater_modules_v3.processes.dox import DOX
 from clearwater_modules_v3.processes.alkalinity import Alkalinity
+from clearwater_modules_v3.processes.sediment_flux import SedFlux
 
 __all__ = [
     "Process",
@@ -43,4 +44,5 @@ __all__ = [
     "Carbon",
     "DOX",
     "Alkalinity",
+    "SedFlux",
 ]

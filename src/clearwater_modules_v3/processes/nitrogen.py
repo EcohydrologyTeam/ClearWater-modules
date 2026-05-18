@@ -134,15 +134,16 @@ class Nitrogen(Process):
         # diagenesis path that is not implemented in v3 1.0.0. Refuse
         # explicitly rather than silently producing partial behavior.
         # See corrections doc Section 2.1.
-        if user_params.get("use_SedFlux", False):
-            raise NotImplementedError(
-                "Nitrogen: use_SedFlux=True is not implemented in v3 1.0.0. "
-                "The full sediment-flux feature requires the NSM2 diagenesis "
-                "path. Set rnh4_20 / vno3_20 directly to specify constant "
-                "sediment release rates for site-specific calibration "
-                "(without use_SedFlux). See parameter_defaults_corrections.md "
-                "Section 2.1."
-            )
+        # S3-3: the NSM2 SedFlux diagenesis path now exists (Step-3).
+        # When ``use_SedFlux=True`` the ammonium/nitrate bed terms are
+        # sourced from the SedFlux-provided registry fluxes (read in
+        # ``run``, consumed in the gated primitives). When False the
+        # parameterized path runs byte-unchanged — Decision #1
+        # "parallel" / the Tier-2 bit-identical contract. The
+        # Phase-9.F.C ``NotImplementedError`` guard is retired here.
+        self.use_SedFlux = bool(user_params.get("use_SedFlux", False))
+        self._sed_jnh4 = None
+        self._sed_jno3 = None
 
         unknown_keys = set(user_params) - set(self.DEFAULTS) - {"use_SedFlux"}
         for key in sorted(unknown_keys):
@@ -530,6 +531,14 @@ class Nitrogen(Process):
         depth = registry.get_at_time("depth", time)
         oxygen_dissolved = registry.get_at_time("oxygen_dissolved", time)
 
+        # S3-3 SedFlux wiring: when enabled, read the SedFlux-provided
+        # sediment-water fluxes (SedFlux runs first in the NSM2 order,
+        # spec §5). Skipped entirely when use_SedFlux=False -> the
+        # parameterized path is byte-identical (Tier-2 contract).
+        if self.use_SedFlux:
+            self._sed_jnh4 = registry.get_at_time("JNH4", time)
+            self._sed_jno3 = registry.get_at_time("JNO3", time)
+
         # OrgN may not be present in legacy v2 registries; fall back to
         # zeros-like(ammonium) so the integrator and rate calculations
         # still execute (with ``use_OrgN`` gating the source/sink terms).
@@ -865,6 +874,13 @@ class Nitrogen(Process):
         return rate
 
     def ammonium_from_bed(self, depth: ArrayLike, temperature: ArrayLike) -> ArrayLike:
+        if self.use_SedFlux:
+            # SedFlux net sediment-water NH4 flux (g-N/m^2/d,
+            # +=sediment->water). /depth -> mg-N/L/d, the same source
+            # convention as the parameterized term it replaces
+            # (change_ammonium ADDS this). Signed: a negative JNH4
+            # (bed uptake) correctly becomes a net sink.
+            return self._sed_jnh4 / depth
         # Phase 9.A.2 audit finding N4: read NITROGEN_DEFAULTS attributes
         # (``rnh4_20=0`` v1/Fortran default) instead of the legacy v2 kwarg
         # (was 1.0/d). Legacy kwarg, when supplied, syncs onto ``rnh4_20``
@@ -979,6 +995,12 @@ class Nitrogen(Process):
         nitrate: ArrayLike,
         temperature: ArrayLike,
     ) -> ArrayLike:
+        if self.use_SedFlux:
+            # change_nitrate SUBTRACTS this term. The SedFlux net NO3
+            # flux JNO3 is +=sediment->water, so negate it: subtracting
+            # (-JNO3/depth) injects +JNO3/depth as the signed net
+            # sediment NO3 exchange (typically a sink, JNO3<0).
+            return -self._sed_jno3 / depth
         # Phase 9.A.2 audit finding N11: read NITROGEN_DEFAULTS attributes
         # (``vno3_20=0`` v1/Fortran default). Legacy
         # ``sediment_denitrification_rate``/``sediment_denitrification_theta``
