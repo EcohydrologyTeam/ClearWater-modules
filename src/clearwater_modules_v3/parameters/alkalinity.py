@@ -31,6 +31,22 @@ DEFAULTS: dict[str, float | int | bool] = {
     'r_alkan': 18.0 / 106.0 / 12.0 / 1000.0,    # eq/mg-C; alk stoich for algal N uptake (Alk sink)
     'r_alkn': 2.0 / 14.0 / 1000.0,              # eq/mg-N; alk stoich for nitrification (Alk sink)
     'r_alkden': 1.0 / 14.0 / 1000.0,            # eq/mg-N; alk stoich for denitrification (Alk source). 1 eq/mol-N (NO3- -> 1/2 N2); CE-QUAL-W2 water-quality.f90:3157 + Stumm & Morgan. NSM1-SCI-N1: deliberate divergence from upstream Fortran modAlkalinity.f90:54 (=4/14/1000, 4x too high; Fortran=v1=v3).
-    'r_alkba': 14.0 / 106.0 / 12.0 / 1000.0,    # eq/mg-C; alk stoich for benthic algae photosynthesis
-    'r_alkbn': 18.0 / 106.0 / 12.0 / 1000.0,    # eq/mg-C; alk stoich for benthic algae N uptake
+    'r_alkba': 14.0 / 106.0 / 12.0 / 1000.0,    # eq/mg-C; SUPERSEDED by SCI-A1 (N-flux basis below); retained for back-compat, no longer read by the algal/benthic Alk term.
+    'r_alkbn': 18.0 / 106.0 / 12.0 / 1000.0,    # eq/mg-C; SUPERSEDED by SCI-A1 (see r_alkba note).
+
+    # --- NSM1-SCI-A1 (S4-3): algal/benthic alkalinity on the N-FLUX
+    # basis (W2 water-quality.f90:3150-3171 + Stumm & Morgan 1996
+    # Table 4.5), replacing the carbon-routed r_alkaa/r_alkan/r_alkba/
+    # r_alkbn. Unconditional kinetics correction (D-A-1): perturbs only
+    # the `alkalinity` trajectory -> documented alkalinity-only
+    # re-baseline (NSM1-CA-1 / SCI-N1 precedent). ---
+    'r_alkn_nh4': 14.0 / 16.0,   # eq-alk per mol-N: NH4 photosynthetic uptake (Alk sink) / NH4 production by respiration (Alk source). Stumm & Morgan Table 4.5; W2.
+    'r_alkn_no3': 18.0 / 16.0,   # eq-alk per mol-N: NO3 photosynthetic uptake (Alk source). Stumm & Morgan Table 4.5; W2.
+    'caco3_per_eq_n': 50.044 / 14.00674,  # (mg-CaCO3/eq)/(mg-N/mol-N): W2 factor; 50.044 = MW_CaCO3/2 (100.088/2), 14.00674 = mg-N/mol-N. mg-CaCO3/L/d = caco3_per_eq_n * (eq/mol-N stoich) * N-flux(mg-N/L/d).
+
+    # --- S4-3 NSM2 carbonate equilibrium solver (gated by the global
+    # use_pH_solver flag; inert/unused when False -> non-alkalinity
+    # state bit-identical to 6c10f36). pCO2 (atmospheric) is reused
+    # from carbon.DEFAULTS. ---
+    'pH_solution_option': 1,    # 1=Newton-Raphson, 2=Bisection (NSM2 modGlobalParam pH_solution_option / modAlkalinity). v3 adds graceful fallback NR->Bisection->hold (D-A-4); never aborts.
 }

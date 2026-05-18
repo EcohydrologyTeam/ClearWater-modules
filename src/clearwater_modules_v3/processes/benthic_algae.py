@@ -341,6 +341,14 @@ class BenthicAlgae(FloatingAlgae):
         self._lagged_dsi = (
             registry.get_at_time("DSi", time) if "DSi" in registry else None
         )
+        # S4-3 lagged CO2 coupling: previous sub-step [CO2*] from the
+        # Alkalinity carbonate solver. Absent when use_pH_solver=false
+        # -> None -> f_CO2 unused (co2_limitation_option=1 default also
+        # skips it) -> bit-identical.
+        self._lagged_co2star = (
+            registry.get_at_time("CO2_star", time)
+            if "CO2_star" in registry else None
+        )
         # ``solar_radiation`` is total broadband shortwave (W/m^2);
         # benthic photosynthesis responds to PAR and ``KLb`` is PAR-scale.
         # Convert at the process boundary (mirrors NSM1 v1 PAR = q_solar *
@@ -668,6 +676,62 @@ class BenthicAlgae(FloatingAlgae):
             - self.rate_respiration(algae, water_temperature)
         )
 
+    def _fold_extra_limiters(
+        self,
+        rate: ArrayLike,
+        growth_rate: ArrayLike,
+        lp: ArrayLike,
+        ln: ArrayLike,
+        ll: ArrayLike,
+        limit_density: ArrayLike,
+    ) -> ArrayLike:
+        """Benthic override of the Step-4 extra-limiter fold (Si:
+        D-Si-1; CO2: D-A-5). Benthic has 2 ``growth_rate_option``s
+        (1 multiplicative, 2 limiting-nutrient), the ``limit_density``
+        space factor, and no harmonic. A group's factor binds only
+        where its ``*_limitation_option == 2`` (neutral 1.0 elsewhere
+        -- the exact no-op for x / min). No active extra -> ``rate``
+        returned unchanged (bit-identical to 6c10f36); reproduces the
+        S4-2 benthic Si-only behavior exactly. Inherits
+        ``_compute_f_si`` / ``_compute_f_co2`` from FloatingAlgae.
+        """
+        si_opt = getattr(self, "si_limitation_option", 1)
+        co2_opt = getattr(self, "co2_limitation_option", 1)
+        si_on = isinstance(si_opt, xr.DataArray) or si_opt != 1
+        co2_on = isinstance(co2_opt, xr.DataArray) or co2_opt != 1
+        if not (si_on or co2_on):
+            return rate
+
+        si_b = (si_opt == 2)
+        co2_b = (co2_opt == 2)
+        f_si = (
+            xr.where(si_b, self._compute_f_si(), 1.0) if si_on else 1.0
+        )
+        f_co2 = (
+            xr.where(co2_b, self._compute_f_co2(), 1.0) if co2_on else 1.0
+        )
+
+        mult = (
+            growth_rate * lp * ln * ll * limit_density * f_si * f_co2
+        )
+        m = xr.where(lp > ln, ln, lp)
+        m = xr.where(f_si < m, f_si, m)
+        m = xr.where(f_co2 < m, f_co2, m)
+        lim = growth_rate * m * ll * limit_density
+
+        opt = self.growth_rate_option
+        if isinstance(opt, xr.DataArray):
+            rate_x = xr.where(opt == 1, mult, lim)
+        elif opt == 1:
+            rate_x = mult
+        elif opt == 2:
+            rate_x = lim
+        else:
+            raise ValueError("Invalid growth rate option")
+
+        any_extra = si_b | co2_b
+        return xr.where(any_extra, rate_x, rate)
+
     def rate_growth(
         self,
         algae: ArrayLike,
@@ -729,51 +793,18 @@ class BenthicAlgae(FloatingAlgae):
         else:
             raise ValueError("Invalid growth rate option")
 
-        # --- S4-2 silica growth limitation (D-Si-1; benthic: 2 options,
-        # the limit_density factor, no harmonic). si_limitation_option
-        # scalar 1 (default) -> branch skipped -> ``rate`` byte-unchanged
-        # -> bit-identical to 6c10f36. ---
-        _si_opt = getattr(self, "si_limitation_option", 1)
-        if isinstance(_si_opt, xr.DataArray) or _si_opt != 1:
-            _f_si = self._compute_f_si()
-            if isinstance(self.growth_rate_option, xr.DataArray):
-                _o = self.growth_rate_option
-                _ms = (
-                    growth_rate
-                    * limit_phosphorus
-                    * limit_nitrogen
-                    * limit_light
-                    * limit_density
-                    * _f_si
-                )
-                _mn = xr.where(
-                    limit_phosphorus > limit_nitrogen,
-                    limit_nitrogen,
-                    limit_phosphorus,
-                )
-                _mn = xr.where(_f_si < _mn, _f_si, _mn)
-                _ls = growth_rate * _mn * limit_light * limit_density
-                rate_si = xr.where(_o == 1, _ms, _ls)
-            elif self.growth_rate_option == 1:
-                rate_si = (
-                    growth_rate
-                    * limit_phosphorus
-                    * limit_nitrogen
-                    * limit_light
-                    * limit_density
-                    * _f_si
-                )
-            elif self.growth_rate_option == 2:
-                _mn = xr.where(
-                    limit_phosphorus > limit_nitrogen,
-                    limit_nitrogen,
-                    limit_phosphorus,
-                )
-                _mn = xr.where(_f_si < _mn, _f_si, _mn)
-                rate_si = growth_rate * _mn * limit_light * limit_density
-            else:
-                raise ValueError("Invalid growth rate option")
-            rate = xr.where(_si_opt == 1, rate, rate_si)
+        # --- S4-2/S4-3 extra growth limiters (Si: D-Si-1; CO2: D-A-5),
+        # folded symmetric with N/P per growth_rate_option (benthic:
+        # 2 options + limit_density, no harmonic). Skipped when no
+        # group activates option 2 -> bit-identical to 6c10f36. ---
+        rate = self._fold_extra_limiters(
+            rate,
+            growth_rate,
+            limit_phosphorus,
+            limit_nitrogen,
+            limit_light,
+            limit_density,
+        )
 
         result = rate * algae
         # Cache for downstream consumers (Q10 GS-rates pattern).

@@ -275,6 +275,7 @@ class Carbon(Process):
                 "use_POM",
                 "use_SedFlux",
                 "multipool_om",   # Step-4: default False -> legacy lumped path
+                "use_pH_solver",  # S4-3: default False -> FCO2 placeholder
             ):
                 composed[k] = GLOBAL_PARAM_DEFAULTS.get(k, True)
             # Algal stoichiometric ratios for DIC photosynthesis /
@@ -532,7 +533,7 @@ class Carbon(Process):
         co2_reaeration = (
             0.923 * ka_tc_value
             * (kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C
-               - self.FCO2 * dic)
+               - self._co2_star(dic))
         )
         algae_growth = self._floating_algae_growth_rate()
         algae_respiration = self._floating_algae_respiration_rate()
@@ -631,6 +632,18 @@ class Carbon(Process):
         the helper refactor was settled; the coupled-demo bit-identical
         baseline parity test is the standing regression guard.)
         """
+        # S4-3 (incr-4): lagged real [CO2*] from the carbonate solver.
+        # The Alkalinity solver writes ``CO2_star`` (mg-C/L); it fires
+        # AFTER Carbon, so this is the previous sub-step value (lagged,
+        # the f_Si/DSi pattern). Used only when use_pH_solver is on AND
+        # the variable is present; otherwise the FCO2 placeholder is
+        # kept -> bit-identical to 6c10f36 at the default. Set before
+        # the multipool guard so both run() and _run_multipool see it.
+        if getattr(self, "use_pH_solver", False) and "CO2_star" in registry:
+            self._lagged_co2star = registry.get_at_time("CO2_star", time)
+        else:
+            self._lagged_co2star = None
+
         # Step-4 multi-pool OM seam: when ``multipool_om`` is enabled the
         # carbon pools are RPOC/LPOC/RDOC/LDOC (+DIC) and the legacy
         # lumped poc/doc/dic body below does not run. At the default
@@ -825,7 +838,7 @@ class Carbon(Process):
         kh_co2 = henrys_k_co2(t_water_c)
         co2_reaeration = (
             0.923 * ka_tc_value
-            * (kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C - self.FCO2 * dic)
+            * (kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C - self._co2_star(dic))
         )
 
         # Algal photosynthesis / respiration -> DIC source/sink.
@@ -915,6 +928,18 @@ class Carbon(Process):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _co2_star(self, dic: ArrayLike) -> ArrayLike:
+        """[CO2*] for the CO2-reaeration term (mg-C/L). S4-3 incr-4:
+        with ``use_pH_solver`` on, use the carbonate solver's real
+        lagged [CO2*] (registry ``CO2_star``, previous sub-step);
+        otherwise the ``FCO2 * DIC`` placeholder -- byte-identical to
+        6c10f36 at the default (use_pH_solver False / CO2_star absent).
+        """
+        lag = getattr(self, "_lagged_co2star", None)
+        if getattr(self, "use_pH_solver", False) and lag is not None:
+            return lag
+        return self.FCO2 * dic
 
     def _ka_tc(self, t_water_c: ArrayLike, depth: ArrayLike) -> ArrayLike:
         """Effective reaeration coefficient (1/d), temperature-corrected.

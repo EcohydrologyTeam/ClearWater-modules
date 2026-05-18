@@ -422,6 +422,7 @@ def build_nsm1_demo(
     use_silica: bool = False,
     salinity: float | None = None,
     specific_conductance: float | None = None,
+    use_pH_solver: bool = False,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -511,6 +512,16 @@ def build_nsm1_demo(
                 "multipool_om": True,
                 **base_params.get(proc, {}),
             }
+
+    # S4-3: thread the carbonate-solver flag. OFF (default) -> solver
+    # inert, no pH/[CO2*]/... variables -> non-`alkalinity` state
+    # bit-identical (the SCI-A1 `alkalinity` change is unconditional).
+    # ON -> Alkalinity runs the pH/speciation solver.
+    if use_pH_solver:
+        base_params["Alkalinity"] = {
+            "use_pH_solver": True,
+            **base_params.get("Alkalinity", {}),
+        }
 
     # --- Processes ---
     floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], nal=nal, time_step=time_step)

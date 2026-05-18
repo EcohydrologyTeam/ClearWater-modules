@@ -66,6 +66,8 @@ GROUP_DEFAULTS: dict[str, float | int | bool] = {
     'si_limitation_option': 1,          # Step 4: 1=unlimited (Step 4 enables 2=Monod)
     'KsSi': 0.03,                       # Step 4: mg-Si/L; ignored when si_limitation_option=1
     'BWsi': 0.0,                        # Step 4: mg-Si per stoichiometric unit; ignored when si_limitation_option=1
+    'co2_limitation_option': 1,         # S4-3: 1=unlimited (f_CO2=1, bit-identical); 2=Monod f_CO2=[CO2*]/(KsCO2+[CO2*]). Requires use_pH_solver=True.
+    'KsCO2': 0.0,                       # S4-3: mg-C/L; CO2 half-saturation for f_CO2. Default 0.0 -> f_CO2=1 even at option=2 (inert until calibrated). FIXME(s4-3-review): source a literature default before enabling option=2.
 }
 
 # Optional per-group display labels (purely cosmetic; no kinetic effect).

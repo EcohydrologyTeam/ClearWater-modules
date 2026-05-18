@@ -114,6 +114,10 @@ from clearwater_modules_v3.utils.numerics import (
     clip_negative_state,
     sanitize_rate,
 )
+from clearwater_modules_v3.utils.salinity import (
+    ionic_strength_from_salinity,
+)
+from clearwater_modules_v3.utils import carbonate
 
 if TYPE_CHECKING:
     from clearwater_modules_v3.model import Model
@@ -226,6 +230,12 @@ class Alkalinity(Process):
                 "use_Balgae",
             ):
                 composed[k] = GLOBAL_PARAM_DEFAULTS.get(k, True)
+            # S4-3 carbonate solver gate (default False -> solver
+            # inert, no pH/[CO2*]/... diagnostics, no new trajectory
+            # variables -> non-`alkalinity` state bit-identical).
+            composed["use_pH_solver"] = GLOBAL_PARAM_DEFAULTS.get(
+                "use_pH_solver", False
+            )
             # Algal stoichiometry: carry the raw weights AWc/AWa; the
             # intensive ratio rca = AWc/AWa (mg-C/ug-Chla) is formed at
             # point of use (mirrors carbon.py:495-496, v1
@@ -235,6 +245,11 @@ class Alkalinity(Process):
             # alkalinity flux by AWa = 1000x.
             composed["AWc"] = ALGAE_DEFAULTS["AWc"]
             composed["AWa"] = ALGAE_DEFAULTS["AWa"]
+            # SCI-A1 (S4-3): the algal/benthic Alk term is now on the
+            # N-flux basis -> carry the raw N weight too; the intensive
+            # ratio rna = AWn/AWa (mg-N/ug-Chla) is formed at point of
+            # use (mirrors rca). rnb = BWn/BWd likewise.
+            composed["AWn"] = ALGAE_DEFAULTS["AWn"]
             # Benthic algae stoichiometry: carry raw BWc/BWd; the
             # intensive ratio rcb = BWc/BWd (mg-C/mg-D) is formed at
             # point of use. Pre-CA-1-fix v3 bound rcb = BWc (raw, =40),
@@ -242,6 +257,7 @@ class Alkalinity(Process):
             # bottom-area fraction.
             composed["BWc"] = BALGAE_DEFAULTS["BWc"]
             composed["BWd"] = BALGAE_DEFAULTS["BWd"]
+            composed["BWn"] = BALGAE_DEFAULTS["BWn"]
             composed["Fb"] = BALGAE_DEFAULTS.get("Fb", 0.9)
 
             type(self).DEFAULTS = composed
@@ -281,6 +297,9 @@ class Alkalinity(Process):
         self.floating_algae_process = None
         self.benthic_algae_process = None
         self.nitrogen_process = None
+        # S4-3 carbonate solver: lagged previous-substep pH for the
+        # D-A-4 graceful hold-fallback (None -> 7.0 on first step).
+        self._prev_ph = None
 
     @ProcessFactory.register("alkalinity")
     @staticmethod
@@ -394,19 +413,23 @@ class Alkalinity(Process):
         ap_uptake_fr_nh4 = getattr(
             self.floating_algae_process, "algal_nh4_uptake_fraction", 0.5
         )
-        # rca: intensive algal C:Chla ratio = AWc/AWa (mg-C/ug-Chla).
-        # ApGrowth (ug-Chla/L/d) * rca (mg-C/ug-Chla) = mg-C/L/d;
-        # * stoich (eq/mg-C) * 50000 (mg-CaCO3/eq) -> mg-CaCO3/L/d.
-        # NSM1-CA-1 fix (gold-standard spec A1): was ``rca = self.AWc``
-        # (raw weight, =40), a 1000x (=AWa) overstatement. Mirrors
-        # carbon.py:495 and v1 processes.py:347.
-        rca = self.AWc / self.AWa
+        # NSM1-SCI-A1 (S4-3): N-FLUX basis (W2 water-quality.f90 /
+        # Stumm & Morgan Tbl 4.5), replacing the carbon-routed
+        # r_alkaa/r_alkan*rca. Algal N uptake = rna*ApGrowth
+        # (rna=AWn/AWa, mg-N/ug-Chla); NH4-sourced fraction PN consumes
+        # alk at r_alkn_nh4 eq/mol-N, NO3-sourced (1-PN) produces alk at
+        # r_alkn_no3 eq/mol-N; caco3_per_eq_n converts to mg-CaCO3/L/d.
+        # Returns the net Alk SINK (subtracted in dAlk/dt): PN=1 ->
+        # +sink (NH4 uptake consumes alk); PN=0 -> -value -> +source
+        # (NO3 uptake produces alk). Deliberate kinetics correction:
+        # perturbs `alkalinity` only -> documented re-baseline (D-A-1).
+        rna = self.AWn / self.AWa  # mg-N/ug-Chla
         return collapse_groups(
-            (self.r_alkaa * ap_uptake_fr_nh4
-             - self.r_alkan * (1.0 - ap_uptake_fr_nh4))
+            self.caco3_per_eq_n
+            * (self.r_alkn_nh4 * ap_uptake_fr_nh4
+               - self.r_alkn_no3 * (1.0 - ap_uptake_fr_nh4))
+            * rna
             * ap_growth
-            * rca
-            * EQ_TO_MG_CACO3
         )
 
     def _floating_algae_respiration_alk_source(self) -> ArrayLike:
@@ -424,10 +447,13 @@ class Alkalinity(Process):
         ap_resp = getattr(
             self.floating_algae_process, "algal_respiration_rate", 0
         )
-        # NSM1-CA-1 fix (spec A1): intensive rca = AWc/AWa (mg-C/ug-Chla);
-        # was raw ``self.AWc`` (=40), a 1000x overstatement.
-        rca = self.AWc / self.AWa
-        return collapse_groups(ap_resp * self.r_alkaa * rca * EQ_TO_MG_CACO3)
+        # NSM1-SCI-A1 (S4-3): N-flux basis. Respiration releases N as
+        # NH4 -> Alk SOURCE at r_alkn_nh4 eq/mol-N. N flux = rna*ApResp
+        # (rna=AWn/AWa). caco3_per_eq_n -> mg-CaCO3/L/d.
+        rna = self.AWn / self.AWa  # mg-N/ug-Chla
+        return collapse_groups(
+            self.caco3_per_eq_n * self.r_alkn_nh4 * rna * ap_resp
+        )
 
     def _benthic_algae_growth_alk_flux(self, depth: ArrayLike) -> ArrayLike:
         """Benthic-algae growth coupling (mg-CaCO3/L/d). v1 ``Alk_benthic_algae_growth``.
@@ -452,18 +478,20 @@ class Alkalinity(Process):
         ab_uptake_fr_nh4 = getattr(
             self.benthic_algae_process, "balgae_nh4_uptake_fraction", 0.5
         )
-        # NSM1-CA-1 fix (spec A1): intensive rcb = BWc/BWd (mg-C/mg-D);
-        # was raw ``self.BWc`` (=40), a 100x (=BWd) overstatement.
-        # Mirrors carbon.py:496 and v1 processes.py.
-        rcb = self.BWc / self.BWd
+        # NSM1-SCI-A1 (S4-3): N-flux basis (W2 / Stumm & Morgan),
+        # benthic analogue of the floating term. rnb = BWn/BWd
+        # (mg-N/mg-D); AbGrowth (g-D/m^2/d) * rnb -> mg-N/m^2/d;
+        # * Fb / depth -> mg-N/L/d; caco3_per_eq_n * stoich ->
+        # mg-CaCO3/L/d. Net Alk SINK (sign as floating).
+        rnb = self.BWn / self.BWd  # mg-N/mg-D
         return collapse_groups(
             (1.0 / depth)
-            * (self.r_alkba * ab_uptake_fr_nh4
-               - self.r_alkbn * (1.0 - ab_uptake_fr_nh4))
+            * self.caco3_per_eq_n
+            * (self.r_alkn_nh4 * ab_uptake_fr_nh4
+               - self.r_alkn_no3 * (1.0 - ab_uptake_fr_nh4))
+            * rnb
             * ab_growth
             * self.Fb
-            * rcb
-            * EQ_TO_MG_CACO3
         )
 
     def _benthic_algae_respiration_alk_source(
@@ -481,16 +509,17 @@ class Alkalinity(Process):
         ab_resp = getattr(
             self.benthic_algae_process, "balgae_respiration_rate", 0
         )
-        # NSM1-CA-1 fix (spec A1): intensive rcb = BWc/BWd (mg-C/mg-D);
-        # was raw ``self.BWc`` (=40), a 100x overstatement.
-        rcb = self.BWc / self.BWd
+        # NSM1-SCI-A1 (S4-3): N-flux basis. Benthic respiration ->
+        # NH4 -> Alk SOURCE at r_alkn_nh4 eq/mol-N. N flux =
+        # rnb*AbResp*Fb/depth (rnb=BWn/BWd).
+        rnb = self.BWn / self.BWd  # mg-N/mg-D
         return collapse_groups(
             (1.0 / depth)
-            * self.r_alkba
+            * self.caco3_per_eq_n
+            * self.r_alkn_nh4
+            * rnb
             * ab_resp
-            * rcb
             * self.Fb
-            * EQ_TO_MG_CACO3
         )
 
     # ------------------------------------------------------------------
@@ -557,6 +586,48 @@ class Alkalinity(Process):
         for name in self.REGISTRY_DIAGNOSTICS:
             if name in registry:
                 registry.set_at_time(name, time, components[name])
+
+        # --- S4-3 carbonate equilibrium solver (gated; D-A-2). With
+        # use_pH_solver False this block is skipped: no pH/[CO2*]/...
+        # variables -> non-`alkalinity` state bit-identical to 6c10f36
+        # (the SCI-A1 `alkalinity` change is the separate unconditional
+        # piece). Runs on the updated Alk + current-substep DIC
+        # (Carbon fires before Alkalinity in the §5 order). I from the
+        # S4-2.5 salinity forcing -> I(0)=0 -> byte-exact NSM2 at
+        # freshwater (Tier-5). Never raises (D-A-4). ---
+        if getattr(self, "use_pH_solver", False) and "dic" in registry:
+            dic = registry.get_at_time("dic", time)
+            t_c = registry.get_at_time("water_temperature", time)
+            sal = (
+                registry.get_at_time("salinity", time)
+                if "salinity" in registry else 0.0
+            )
+            ionic = ionic_strength_from_salinity(sal)
+            kw, k1, k2 = carbonate.apparent_constants(t_c, ionic)
+            ph, fb = carbonate.solve_ph(
+                alk_new, dic, kw, k1, k2, prev_ph=self._prev_ph
+            )
+            self._prev_ph = ph
+            co2s, hco3, co3 = carbonate.speciation(ph, dic, k1, k2)
+            pco2 = carbonate.pco2_uatm(co2s, t_c)
+            fnh3 = carbonate.f_nh3(ph, t_c)
+            nh3 = fnh3 * (
+                registry.get_at_time("ammonium", time)
+                if "ammonium" in registry else 0.0
+            )
+            for _nm, _val in (
+                ("pH", ph), ("CO2_star", co2s), ("HCO3", hco3),
+                ("CO3", co3), ("pCO2", pco2), ("f_NH3", fnh3),
+                ("NH3", nh3),
+            ):
+                registry.set_at_time(_nm, time, _val)
+            n_fb = int(np.count_nonzero(np.asarray(fb)))
+            if n_fb:
+                logger.warning(
+                    "Alkalinity pH solver: %d cell(s) did not converge; "
+                    "held previous pH (graceful fallback, D-A-4).",
+                    n_fb,
+                )
 
     # ------------------------------------------------------------------
     # Rate-composition helpers
