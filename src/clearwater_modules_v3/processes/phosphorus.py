@@ -291,6 +291,181 @@ class Phosphorus(Process):
         if self.use_benthic_algae:
             self.benthic_algae_process = model.get_process("BenthicAlgae")
 
+    def _run_multipool(self, time: datetime, registry: VariableRegistry) -> None:
+        """Step-4 NSM2 multi-pool organic phosphorus (RPOP/LPOP/DOP).
+
+        Reached only when ``multipool_om=true`` (the ``run`` guard). The
+        legacy lumped TIP/OrgP body is byte-unchanged and never runs
+        here, so ``multipool_om=false`` stays bit-identical to 6c10f36.
+
+        TIP is computed exactly as the lumped path with one substitution:
+        the single-pool OrgP->TIP hydrolysis source (``orgp_to_tip``) is
+        replaced by DO-limited DOP->TIP mineralization (``dop_min``). The
+        non-organic TIP terms (settling, sediment release, algal
+        uptake/release) are byte-for-byte the lumped composition and
+        reuse the same helpers. OrgP is replaced by RPOP/LPOP/DOP. There
+        is no D2-style defect for P: a single dissolved pool means no
+        refractory/labile crossover is possible. Constants come only from
+        ``parameters/phosphorus.py`` (verbatim from
+        ``design/nsm2_multipool_om_fortran_extraction.md``; multipool P
+        thetas krpop/klpop=1.07, kdop=1.08, distinct from the lumped
+        ``kop_theta=1.047``). Unlike the lumped OrgP->TIP hydrolysis
+        (no DO limit), the multipool DOP->TIP mineralization is DO-Monod
+        limited (``KsOxmp``), per the NSM2 Fortran.
+        """
+        tip = registry.get_at_time("tip", time)
+        water_temperature = registry.get_at_time("water_temperature", time)
+        depth = registry.get_at_time("depth", time)
+        oxygen_dissolved = registry.get_at_time("oxygen_dissolved", time)
+        rpop = registry.get_at_time("RPOP", time)
+        lpop = registry.get_at_time("LPOP", time)
+        dop = registry.get_at_time("DOP", time)
+
+        rpo4_tc = arrhenius_correction(
+            water_temperature, self.rpo4_20, self.rpo4_theta
+        )
+        fdp = fdp_partition(
+            use_TIP=self.use_TIP,
+            Solid=self.Solid,
+            kdpo4=self.kdpo4,
+        )
+
+        # --- Multi-pool organic-P kinetics (mg-P/L/d) ---
+        krpop_tc = arrhenius_correction(
+            water_temperature, self.krpop_20, self.krpop_theta
+        )
+        klpop_tc = arrhenius_correction(
+            water_temperature, self.klpop_20, self.klpop_theta
+        )
+        kdop_tc = arrhenius_correction(
+            water_temperature, self.kdop_20, self.kdop_theta
+        )
+        f_oxmp = oxygen_dissolved / (self.KsOxmp + oxygen_dissolved)
+
+        if self.use_OrgP:
+            rpop_hyd = krpop_tc * rpop          # -> DOP
+            lpop_hyd = klpop_tc * lpop          # -> DOP
+            dop_min = f_oxmp * kdop_tc * dop    # -> TIP (DO-limited)
+            rpop_settling = self.vsr / depth * rpop
+            lpop_settling = self.vsl / depth * lpop
+        else:
+            rpop_hyd = 0.0
+            lpop_hyd = 0.0
+            dop_min = 0.0
+            rpop_settling = 0.0
+            lpop_settling = 0.0
+
+        # TIP non-organic terms: identical to the lumped composition.
+        if self.use_TIP:
+            tip_settling = self.vs / depth * (1.0 - fdp) * tip
+        else:
+            tip_settling = 0.0
+        self.tip_settling_rate = tip_settling
+        if self.use_TIP:
+            dip_from_bed = rpo4_tc / depth
+        else:
+            dip_from_bed = 0.0
+
+        ap_tip_uptake = self._tip_uptake_floating_algae()
+        ap_tip_release = self._tip_release_floating_algae_respiration()
+        ab_tip_uptake = self._tip_uptake_benthic_algae(depth=depth)
+        ab_tip_release = self._tip_release_benthic_algae_respiration(
+            depth=depth
+        )
+
+        # Algal / benthic P death -> pool fan-out (the helpers already
+        # collapse_groups the total algal/benthic P death).
+        ap_orgp_mortality = self._orgp_from_floating_algae_mortality()
+        ab_orgp_mortality = self._orgp_from_benthic_algae_mortality()
+        algae_dop_res = 1.0 - self.Frpopp - self.Flpopp
+        benth_dop_res = 1.0 - self.Frpopb - self.Flpopb
+        algae_rpop = self.Frpopp * ap_orgp_mortality
+        algae_lpop = self.Flpopp * ap_orgp_mortality
+        algae_dop = algae_dop_res * ap_orgp_mortality     # residual -> DOP
+        benth_rpop = self.Frpopb * ab_orgp_mortality
+        benth_lpop = self.Flpopb * ab_orgp_mortality
+        benth_dop = benth_dop_res * ab_orgp_mortality     # residual -> DOP
+
+        # --- State rates (mg-P/L/d) ---
+        if self.use_TIP:
+            dtip_dt = (
+                dop_min                       # replaces lumped orgp_to_tip
+                - tip_settling
+                + dip_from_bed
+                - ap_tip_uptake
+                + ap_tip_release
+                - ab_tip_uptake
+                + ab_tip_release
+            )
+        else:
+            dtip_dt = xr.zeros_like(tip) if hasattr(tip, "dims") else 0.0
+
+        if self.use_OrgP:
+            d_rpop = (
+                algae_rpop + benth_rpop - rpop_hyd - rpop_settling
+            )
+            d_lpop = (
+                algae_lpop + benth_lpop - lpop_hyd - lpop_settling
+            )
+            d_dop = (
+                algae_dop + benth_dop + rpop_hyd + lpop_hyd - dop_min
+            )
+        else:
+            zero = xr.zeros_like(tip) if hasattr(tip, "dims") else 0.0
+            d_rpop = zero
+            d_lpop = zero
+            d_dop = zero
+
+        dtip_dt = sanitize_rate(dtip_dt)
+        d_rpop = sanitize_rate(d_rpop)
+        d_lpop = sanitize_rate(d_lpop)
+        d_dop = sanitize_rate(d_dop)
+
+        # --- Diagnostic caches. orgp_hydrolysis/settling carry their
+        # multi-pool analogues (DOP mineralization / particulate
+        # settling); tip_* and dip_from_bed are bit-identical. ---
+        self.orgp_to_tip_hydrolysis_rate = dop_min
+        self.orgp_settling_rate = sanitize_rate(
+            rpop_settling + lpop_settling
+        )
+        components = {
+            "orgp_hydrolysis_rate": dop_min,
+            "orgp_settling_rate": sanitize_rate(
+                rpop_settling + lpop_settling
+            ),
+            "tip_settling_rate": tip_settling,
+            "dip_from_bed": dip_from_bed,
+            "orgp_algal_mortality_rate": (
+                ap_orgp_mortality + ab_orgp_mortality
+            ),
+            "tip_algal_growth_rate": ap_tip_uptake,
+            "tip_balgae_growth_rate": ab_tip_uptake,
+        }
+        for name in self.REGISTRY_DIAGNOSTICS:
+            setattr(self, name, components[name])
+
+        # --- Forward Euler, clip-with-log, persist ---
+        dt_days = self.time_step.total_seconds() / 86400.0
+        tip_new = clip_negative_state(
+            tip + dtip_dt * dt_days, "tip", self.diagnostics
+        )
+        rpop_new = clip_negative_state(
+            rpop + d_rpop * dt_days, "RPOP", self.diagnostics
+        )
+        lpop_new = clip_negative_state(
+            lpop + d_lpop * dt_days, "LPOP", self.diagnostics
+        )
+        dop_new = clip_negative_state(
+            dop + d_dop * dt_days, "DOP", self.diagnostics
+        )
+        registry.set_at_time("tip", time, tip_new)
+        registry.set_at_time("RPOP", time, rpop_new)
+        registry.set_at_time("LPOP", time, lpop_new)
+        registry.set_at_time("DOP", time, dop_new)
+        for name in self.REGISTRY_DIAGNOSTICS:
+            if name in registry:
+                registry.set_at_time(name, time, components[name])
+
     def run(self, time: datetime, registry: VariableRegistry) -> None:
         """Advance TIP and OrgP by one substep using Forward Euler.
 
@@ -302,6 +477,14 @@ class Phosphorus(Process):
         (G).
 
         """
+        # Step-4 multi-pool OM seam: when ``multipool_om`` is enabled the
+        # organic-P state is RPOP/LPOP/DOP (TIP unchanged) and the legacy
+        # lumped TIP/OrgP body below does not run. At the default
+        # ``multipool_om=false`` this guard is False and the existing
+        # body executes verbatim -> bit-identical to 6c10f36 (Tier-2
+        # gate, structural; same discipline as carbon 2a).
+        if getattr(self, "multipool_om", False):
+            return self._run_multipool(time, registry)
         # --- State and forcing reads (pattern A) ---
         tip = registry.get_at_time("tip", time)
         orgp = registry.get_at_time("organic_phosphorus", time)

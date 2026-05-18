@@ -159,6 +159,7 @@ def default_initial_conditions(
     n_cells: int = N_CELLS_DEFAULT,
     nal: int = 1,
     nalb: int = 1,
+    multipool_om: bool = False,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -168,6 +169,22 @@ def default_initial_conditions(
     cross-comparable. Forcings are encoded as cell-aligned constants so
     the demo can reuse the same registry plumbing as the state
     variables.
+
+    When ``multipool_om`` is True (Step-4 NSM2 multi-pool organic
+    matter), the four lumped organic states (``poc``, ``doc``,
+    ``organic_nitrogen``, ``organic_phosphorus``) are replaced by the
+    ten multi-pool states (RPOC/LPOC/RDOC/LDOC, RPON/LPON/DON,
+    RPOP/LPOP/DOP). The inorganic states (``dic``, ``tip``,
+    ``ammonium``, ``nitrate``) and every non-OM state/forcing are
+    unchanged. Per-pool ICs sum to the same totals as the lumped values
+    they replace, so the multipool demo is mass-comparable to the
+    lumped demo. ``poc`` is intentionally absent in multipool mode:
+    POM's ``if "poc" in registry`` POC->sediment source then degrades
+    to zero, which is the conservative (non-double-counting) behavior
+    given that RPOC/LPOC water-column settling is handled inside
+    ``Carbon._run_multipool`` and the Step-3<->Step-4 deposition
+    reconciliation is a deferred post-both adapter (S4-0 plan §5), not
+    S4-1 scope.
     """
 
     def const(value: float) -> xr.DataArray:
@@ -184,18 +201,14 @@ def default_initial_conditions(
             dims=("cell", group_dim),
         )
 
-    return {
+    ic: dict[str, xr.DataArray] = {
         # --- Nitrogen ---
         "ammonium":           const(0.05),    # mg-N/L
         "nitrate":            const(5.0),     # mg-N/L
-        "organic_nitrogen":   const(1.726),   # mg-N/L
         "n2":                 const(1.0),     # mg-N/L
         # --- Phosphorus (canonical v3 name "tip") ---
         "tip":                const(0.07),    # mg-P/L
-        "organic_phosphorus": const(0.24),    # mg-P/L
         # --- Carbon ---
-        "poc":                const(4.0),     # mg-C/L
-        "doc":                const(1.0),     # mg-C/L
         "dic":                const(1.0),     # mg-C/L
         # --- Particulate organic matter ---
         "pom":                const(10.0),    # mg/L
@@ -216,6 +229,36 @@ def default_initial_conditions(
         "solar_radiation":     const(250.0),   # W/m^2
         "atmospheric_pressure": const(1013.25), # mb
     }
+    if multipool_om:
+        # Step-4: ten multi-pool organic states replace the four lumped
+        # organics. Per-pool ICs sum to the lumped totals (organic-N
+        # 1.726 mg-N/L; organic-P 0.24 mg-P/L; POC 4.0 + DOC 1.0
+        # mg-C/L) so the multipool demo is mass-comparable to the
+        # lumped demo. Refractory-heavy splits reflect a mesotrophic
+        # stream's slowly-cycling organic pool.
+        ic.update({
+            # Carbon: RPOC+LPOC = 4.0; RDOC+LDOC = 1.0 (mg-C/L)
+            "RPOC": const(3.0),
+            "LPOC": const(1.0),
+            "RDOC": const(0.5),
+            "LDOC": const(0.5),
+            # Nitrogen: RPON+LPON+DON = 1.726 (mg-N/L)
+            "RPON": const(0.86),
+            "LPON": const(0.69),
+            "DON":  const(0.176),
+            # Phosphorus: RPOP+LPOP+DOP = 0.24 (mg-P/L)
+            "RPOP": const(0.12),
+            "LPOP": const(0.10),
+            "DOP":  const(0.02),
+        })
+    else:
+        ic.update({
+            "organic_nitrogen":   const(1.726),   # mg-N/L
+            "organic_phosphorus": const(0.24),    # mg-P/L
+            "poc":                const(4.0),     # mg-C/L
+            "doc":                const(1.0),     # mg-C/L
+        })
+    return ic
 
 
 def default_process_parameters() -> dict[str, dict[str, Any]]:
@@ -353,6 +396,7 @@ def build_nsm1_demo(
     nalb: int = 1,
     initial_conditions: dict[str, xr.DataArray] | None = None,
     process_parameters: dict[str, dict[str, Any]] | None = None,
+    multipool_om: bool = False,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -379,6 +423,14 @@ def build_nsm1_demo(
             parameter-override dicts. Missing class names fall back to
             :func:`default_process_parameters`. Pass ``{"DOX": {}}``
             to disable the hydraulic-reaeration override.
+        multipool_om: When True, builds the Step-4 NSM2 multi-pool
+            organic-matter demo: ``multipool_om=True`` is merged into
+            the Carbon / Nitrogen / Phosphorus parameter dicts (so all
+            three take the ``_run_multipool`` path consistently), and
+            (unless ``initial_conditions`` is supplied explicitly) the
+            default ICs swap the four lumped organics for the ten
+            multi-pool states. Default False -> the verbatim lumped
+            demo, bit-identical to the 6c10f36 baseline.
 
     Returns:
         :class:`Nsm1Demo` with the populated registry, the 11 Process
@@ -390,7 +442,9 @@ def build_nsm1_demo(
     ic = (
         dict(initial_conditions)
         if initial_conditions is not None
-        else default_initial_conditions(n_cells=n_cells, nal=nal, nalb=nalb)
+        else default_initial_conditions(
+            n_cells=n_cells, nal=nal, nalb=nalb, multipool_om=multipool_om
+        )
     )
     for name, da in ic.items():
         registry.register(name, da)
@@ -403,6 +457,17 @@ def build_nsm1_demo(
         # (no nested merge); this matches the v3 ``Process.DEFAULTS``
         # semantics where the caller passes a complete parameter dict.
         base_params[k] = v
+
+    # Step-4: thread the global multipool_om flag into the three
+    # pool-processes consistently. Merged (not clobbered) so any
+    # caller-supplied Carbon/Nitrogen/Phosphorus params are preserved;
+    # an explicit caller multipool_om wins (``{**flag, **caller}``).
+    if multipool_om:
+        for proc in ("Carbon", "Nitrogen", "Phosphorus"):
+            base_params[proc] = {
+                "multipool_om": True,
+                **base_params.get(proc, {}),
+            }
 
     # --- Processes ---
     floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], nal=nal, time_step=time_step)

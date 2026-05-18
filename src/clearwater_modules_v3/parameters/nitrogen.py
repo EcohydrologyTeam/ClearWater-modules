@@ -65,4 +65,28 @@ DEFAULTS: dict[str, float | int | bool] = {
     'PN': 0.5,              # unitless; algal preference fraction for NH4 over NO3
     'PNb': 0.5,             # unitless; benthic algal preference fraction for NH4 over NO3
     'use_OrgN': True,       # bool; enable organic-nitrogen state variable
+
+    # --- Step-4 NSM2 multi-pool organic nitrogen (RPON/LPON/DON) ----------
+    # Inert until ``multipool_om=true`` (Phase-1 reserved-hook pattern ->
+    # bit-identical to 6c10f36). Verbatim from
+    # design/nsm2_multipool_om_fortran_extraction.md (NSM2 Fortran
+    # modNitrogen.f90). N hydrolysis/mineralization theta = 1.02 (the
+    # Fortran multi-pool value; distinct from the lumped kon_theta=1.047).
+    # kdnit_20/kdnit_theta/KsOxdn above are reused (LDOC_Denit consumes the
+    # v3 nitrogen NO3_Denitrification). N has a single dissolved pool DON
+    # -> no R/L crossover possible, so no D2-style defect for N.
+    'multipool_om': False,  # global feature-flag mirror (canonical default in global_parameters.py). Inert at False -> Nitrogen.run() takes the verbatim lumped NH4/NO3/OrgN path -> bit-identical to 6c10f36. True -> Nitrogen._run_multipool (RPON/LPON/DON).
+    'krpon_20': 0.001,      # 1/d; RPON hydrolysis -> DON (modNitrogen:108)
+    'krpon_theta': 1.02,    # modNitrogen:108
+    'klpon_20': 0.08,       # 1/d; LPON hydrolysis -> DON (modNitrogen:112)
+    'klpon_theta': 1.02,    # modNitrogen:112
+    'kdon_20': 0.018,       # 1/d; DON mineralization -> NH4 (modNitrogen:116)
+    'kdon_theta': 1.02,     # modNitrogen:116
+    'KsOxmn': 0.5,          # mg-O2/L; DO half-saturation for DON mineralization (modNitrogen:147)
+    'Frponp': 0.8,          # phyto-death N -> RPON fraction (modNitrogen:139)
+    'Flponp': 0.15,         # phyto-death N -> LPON fraction (modNitrogen:143); residual -> DON
+    'Frponb': 0.8,          # benthic-death N -> RPON fraction (modBenthicAlgae:181)
+    'Flponb': 0.1,          # benthic-death N -> LPON fraction (modBenthicAlgae:185); residual -> DON
+    'vsr': 0.01,            # m/d; refractory particulate OM settling (modGlobalParam:79-81)
+    'vsl': 0.01,            # m/d; labile particulate OM settling (modGlobalParam:83-85)
 }

@@ -274,6 +274,7 @@ class Carbon(Process):
                 "use_DIC",
                 "use_POM",
                 "use_SedFlux",
+                "multipool_om",   # Step-4: default False -> legacy lumped path
             ):
                 composed[k] = GLOBAL_PARAM_DEFAULTS.get(k, True)
             # Algal stoichiometric ratios for DIC photosynthesis /
@@ -357,6 +358,12 @@ class Carbon(Process):
             self.use_pom = model.has_process("POM")
             self.use_dox = model.has_process("DOX")
             self.use_cbod = model.has_process("CBOD")
+            # Nitrogen coupling: the multipool LDOC denitrification sink
+            # (LDOC_Denit = rcndn * NO3_Denitrification) reads Nitrogen's
+            # cached ``denitrification_flux_rate``. Nitrogen runs before
+            # Carbon (extraction §7). Absent/not-run -> 0 (lumped path
+            # never touches this; isolated tests degrade to 0).
+            self.use_nitrogen = model.has_process("Nitrogen")
             if self.use_floating_algae:
                 self.floating_algae_process = model.get_process("FloatingAlgae")
             if self.use_benthic_algae:
@@ -367,6 +374,248 @@ class Carbon(Process):
                 self.dox_process = model.get_process("DOX")
             if self.use_cbod:
                 self.cbod_process = model.get_process("CBOD")
+            if self.use_nitrogen:
+                self.nitrogen_process = model.get_process("Nitrogen")
+
+    def _run_multipool(self, time: datetime, registry: VariableRegistry) -> None:
+        """Step-4 NSM2 multi-pool organic carbon (RPOC/LPOC/RDOC/LDOC).
+
+        Reached only when ``multipool_om=true`` (the ``run`` guard). The
+        legacy lumped poc/doc/dic body is byte-unchanged and never runs
+        here, so ``multipool_om=false`` stays bit-identical to 6c10f36.
+
+        Kinetics are verbatim from
+        ``design/nsm2_multipool_om_fortran_extraction.md`` (constants only
+        from ``parameters/carbon.py``) with the two resolved deliberate
+        divergences from the NSM2 Fortran:
+
+        * **D2** (CE-QUAL-W2-consistent reactivity-class fix): RPOC
+          hydrolyzes to **RDOC**, not LDOC. The NSM2 Fortran routes
+          RPOC->LDOC, which collapses the refractory class on the
+          particulate->dissolved step; W2 (``water-quality.f90``)
+          preserves RPOM->RDOM. LPOC->LDOC is unchanged (labile stays
+          labile in both). Documented upstream-NSM2-defect correction,
+          same pattern as NSM1-CA-1 / SCI-N1.
+        * **D4** (v3 DIC convention): v3 ``dic`` is mg-C/L (Phase 9.E;
+          ``parameter_defaults_corrections.md`` §1.11), not the Fortran
+          mol/L. The DOC->DIC term is therefore ``RDOC_min + LDOC_min``
+          in mg-C/L/d with **no** ``/12000`` -- exactly like the lumped
+          ``doc_oxidation`` term. Applying the Fortran ``/12000`` here
+          would reintroduce the Phase-9.E 12000x DIC freeze.
+
+        The non-OM DIC terms (CO2 reaeration, algal/benthic photo+resp,
+        CBOD, sediment) reuse the same pool-agnostic helpers as the
+        lumped path and are byte-for-byte the same composition; only the
+        OM->DIC contribution differs (``rdoc_min + ldoc_min`` replaces
+        ``doc_oxidation``). Per-group algal/benthic C-death is read from
+        the Step-1 caches via the existing collapse_groups-wrapped
+        mortality helpers -- the f_pocp/f_pocb split cancels in the
+        poc+doc sum, recovering the un-split total C death, which is then
+        re-split by the NSM2 C reactivity fractions.
+        """
+        # --- State + forcing reads (mg-C/L; dic mg-C/L per D4) ---
+        rpoc = registry.get_at_time("RPOC", time)
+        lpoc = registry.get_at_time("LPOC", time)
+        rdoc = registry.get_at_time("RDOC", time)
+        ldoc = registry.get_at_time("LDOC", time)
+        dic = registry.get_at_time("dic", time)
+        t_water_c = registry.get_at_time("water_temperature", time)
+        depth = registry.get_at_time("depth", time)
+
+        # DOX coupling: identical resolution order to the lumped path.
+        if self.use_dox and self.dox_process is not None:
+            cached_dox = getattr(self.dox_process, "dox", None)
+            if cached_dox is not None:
+                dox = cached_dox
+            else:
+                dox = _dox_from_registry(registry, time, rpoc)
+        else:
+            dox = _dox_from_registry(registry, time, rpoc)
+
+        # --- Temperature-corrected rate constants (1/d) ---
+        krpoc_tc = arrhenius_correction(
+            t_water_c, self.krpoc_20, self.krpoc_theta
+        )
+        klpoc_tc = arrhenius_correction(
+            t_water_c, self.klpoc_20, self.klpoc_theta
+        )
+        krdoc_tc = arrhenius_correction(
+            t_water_c, self.krdoc_20, self.krdoc_theta
+        )
+        kldoc_tc = arrhenius_correction(
+            t_water_c, self.kldoc_20, self.kldoc_theta
+        )
+        # Shared DO-Monod for DOC->DIC mineralization (extraction §3:
+        # RDOC computes FOxmc, LDOC reuses it -- one KsOxmc). Same
+        # algebraic form as the lumped path's dox_attenuation.
+        f_oxmc = dox / (self.KsOxmc + dox)
+
+        # --- Hydrolysis: particulate -> dissolved (no DO limit) ---
+        rpoc_hyd = krpoc_tc * rpoc          # D2: -> RDOC (W2-consistent)
+        lpoc_hyd = klpoc_tc * lpoc          # -> LDOC
+
+        # --- Mineralization: dissolved -> DIC (DO-Monod) ---
+        rdoc_min = f_oxmc * krdoc_tc * rdoc
+        ldoc_min = f_oxmc * kldoc_tc * ldoc
+
+        # --- Settling: particulate only (vsr refractory, vsl labile) ---
+        rpoc_settling = self.vsr / depth * rpoc
+        lpoc_settling = self.vsl / depth * lpoc
+
+        # --- LDOC denitrification sink: rcndn * NO3_Denitrification.
+        # Nitrogen runs before Carbon (extraction §7); read its cached
+        # positive denitrification flux (mg-N/L/d). 0 when Nitrogen is
+        # absent / not yet run (isolated tests, lumped path). The exact
+        # cache name + the Nitrogen-before-Carbon ordering contract are
+        # finalized in the nitrogen 2b increment.
+        no3_denit = 0.0
+        nproc = getattr(self, "nitrogen_process", None)
+        if getattr(self, "use_nitrogen", False) and nproc is not None:
+            cached = getattr(nproc, "denitrification_flux_rate", 0.0)
+            no3_denit = 0.0 if cached is None else cached
+        ldoc_denit = self.rcndn * no3_denit
+
+        # --- Algal / benthic death -> C-pool fan-out ---
+        # poc-route + doc-route mortality caches sum to the un-split
+        # total algal/benthic C death (the f_pocp / f_pocb split cancels);
+        # collapse_groups inside the helpers sums over algae groups.
+        algal_c_death = (
+            self._poc_algal_mortality(rpoc)
+            + self._doc_algal_mortality(rpoc)
+        )
+        balgae_c_death = (
+            self._poc_balgae_mortality(depth, rpoc)
+            + self._doc_balgae_mortality(depth, rpoc)
+        )
+        algae_rdoc_res = 1.0 - self.Frpocp - self.Flpocp - self.Frdocp
+        benth_rdoc_res = 1.0 - self.Frpocb - self.Flpocb - self.Frdocb
+        algae_rpoc = self.Frpocp * algal_c_death
+        algae_lpoc = self.Flpocp * algal_c_death
+        algae_rdoc = self.Frdocp * algal_c_death
+        algae_ldoc = algae_rdoc_res * algal_c_death   # residual -> LDOC
+        benth_rpoc = self.Frpocb * balgae_c_death
+        benth_lpoc = self.Flpocb * balgae_c_death
+        benth_rdoc = self.Frdocb * balgae_c_death
+        benth_ldoc = benth_rdoc_res * balgae_c_death   # residual -> LDOC
+
+        # POM dissolution -> DOC source. v3-mapping (not in the NSM2 OM
+        # extraction -- POM is v3 mass-balance bookkeeping): route to
+        # LDOC (labile dissolved), mirroring where the lumped path's
+        # pom_doc_source went. Flagged decision; revisit in integration.
+        if self.use_pom and self.pom_process is not None:
+            pom_doc_source = getattr(
+                self.pom_process, "pom_doc_source_rate", 0
+            )
+            if pom_doc_source is None:
+                pom_doc_source = 0
+        else:
+            pom_doc_source = 0
+
+        # --- Pool dt (mg-C/L/d) ---
+        d_rpoc = algae_rpoc + benth_rpoc - rpoc_hyd - rpoc_settling
+        d_lpoc = algae_lpoc + benth_lpoc - lpoc_hyd - lpoc_settling
+        # D2: RPOC hydrolysis feeds RDOC (not LDOC).
+        d_rdoc = algae_rdoc + benth_rdoc + rpoc_hyd - rdoc_min
+        d_ldoc = (
+            algae_ldoc + benth_ldoc + lpoc_hyd + pom_doc_source
+            - ldoc_min - ldoc_denit
+        )
+
+        # --- DIC (mg-C/L/d). Non-OM terms byte-identical to the lumped
+        # path; OM->DIC is rdoc_min + ldoc_min (D4: NO /12000), replacing
+        # the lumped doc_oxidation. ---
+        MG_C_PER_MOL_C = 12000.0  # local: Henry mol/L -> mg-C/L ONLY
+        rca = self.AWc / self.AWa
+        rcb = self.BWc / self.BWd
+        ka_tc_value = self._ka_tc(t_water_c, depth)
+        kh_co2 = henrys_k_co2(t_water_c)
+        co2_reaeration = (
+            0.923 * ka_tc_value
+            * (kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C
+               - self.FCO2 * dic)
+        )
+        algae_growth = self._floating_algae_growth_rate()
+        algae_respiration = self._floating_algae_respiration_rate()
+        dic_algal_resp = algae_respiration * rca
+        dic_algal_photo = algae_growth * rca
+        balgae_growth = self._benthic_algae_growth_rate()
+        balgae_respiration = self._benthic_algae_respiration_rate()
+        dic_balgae_resp = balgae_respiration * rcb * self.Fb / depth
+        dic_balgae_photo = balgae_growth * rcb * self.Fb / depth
+        if self.use_SedFlux:
+            dic_sed_release = self.JDIC / depth
+        else:
+            dic_sed_release = 0.0
+        if self.use_cbod and self.cbod_process is not None:
+            cbod_ox_rate = getattr(
+                self.cbod_process, "cbod_oxidation_rate", 0
+            )
+            if cbod_ox_rate is None:
+                cbod_ox_rate = 0
+            dic_cbod_oxidation = cbod_ox_rate / self.roc
+        else:
+            dic_cbod_oxidation = 0.0
+        d_dic = (
+            rdoc_min + ldoc_min          # D4: DOC->DIC, mg-C/L/d, NO /12000
+            + co2_reaeration
+            + dic_algal_resp
+            - dic_algal_photo
+            + dic_balgae_resp
+            - dic_balgae_photo
+            + dic_cbod_oxidation
+            + dic_sed_release
+        )
+
+        # --- NaN guards on the rates (mirrors the lumped path) ---
+        d_rpoc = sanitize_rate(d_rpoc)
+        d_lpoc = sanitize_rate(d_lpoc)
+        d_rdoc = sanitize_rate(d_rdoc)
+        d_ldoc = sanitize_rate(d_ldoc)
+        d_dic = sanitize_rate(d_dic)
+
+        # --- Step-scoped diagnostic caches. Cross-process names are
+        # preserved: DOX consumes ``doc_dic_oxidation_rate`` as the total
+        # DOC->DIC O2 demand, so it carries rdoc_min + ldoc_min; the
+        # ``*_resp/photo`` names carry the same DIC sub-terms as lumped. ---
+        components = {
+            "poc_hydrolysis_rate": sanitize_rate(rpoc_hyd + lpoc_hyd),
+            "doc_dic_oxidation_rate": sanitize_rate(rdoc_min + ldoc_min),
+            "dic_atm_exchange_rate": sanitize_rate(co2_reaeration),
+            "dic_sed_release_rate": sanitize_rate(dic_sed_release),
+            "carbon_algal_resp_rate": sanitize_rate(dic_algal_resp),
+            "carbon_balgae_resp_rate": sanitize_rate(dic_balgae_resp),
+            "carbon_algal_photo_rate": sanitize_rate(dic_algal_photo),
+            "carbon_balgae_photo_rate": sanitize_rate(dic_balgae_photo),
+            "carbon_cbod_oxidation_rate": sanitize_rate(dic_cbod_oxidation),
+        }
+        for name in self.REGISTRY_DIAGNOSTICS:
+            setattr(self, name, components[name])
+
+        # --- Forward Euler in days, clip-with-log, persist ---
+        dt_days = self.time_step.total_seconds() / 86400.0
+        rpoc_new = clip_negative_state(
+            rpoc + d_rpoc * dt_days, "RPOC", self.diagnostics
+        )
+        lpoc_new = clip_negative_state(
+            lpoc + d_lpoc * dt_days, "LPOC", self.diagnostics
+        )
+        rdoc_new = clip_negative_state(
+            rdoc + d_rdoc * dt_days, "RDOC", self.diagnostics
+        )
+        ldoc_new = clip_negative_state(
+            ldoc + d_ldoc * dt_days, "LDOC", self.diagnostics
+        )
+        dic_new = clip_negative_state(
+            dic + d_dic * dt_days, "dic", self.diagnostics
+        )
+        registry.set_at_time("RPOC", time, rpoc_new)
+        registry.set_at_time("LPOC", time, lpoc_new)
+        registry.set_at_time("RDOC", time, rdoc_new)
+        registry.set_at_time("LDOC", time, ldoc_new)
+        registry.set_at_time("dic", time, dic_new)
+        for name in self.REGISTRY_DIAGNOSTICS:
+            if name in registry:
+                registry.set_at_time(name, time, components[name])
 
     def run(self, time: datetime, registry: VariableRegistry) -> None:
         """Advance POC, DOC, DIC by one substep using Forward Euler.
@@ -382,6 +631,14 @@ class Carbon(Process):
         the helper refactor was settled; the coupled-demo bit-identical
         baseline parity test is the standing regression guard.)
         """
+        # Step-4 multi-pool OM seam: when ``multipool_om`` is enabled the
+        # carbon pools are RPOC/LPOC/RDOC/LDOC (+DIC) and the legacy
+        # lumped poc/doc/dic body below does not run. At the default
+        # ``multipool_om=false`` this guard is False and the existing
+        # body executes verbatim -> bit-identical to 6c10f36 (Tier-2
+        # gate, structural; the Step-1 nal=1 pattern).
+        if getattr(self, "multipool_om", False):
+            return self._run_multipool(time, registry)
         # --- State reads (pattern A) ---
         poc = registry.get_at_time("poc", time)
         doc = registry.get_at_time("doc", time)

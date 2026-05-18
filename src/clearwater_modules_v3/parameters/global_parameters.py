@@ -29,5 +29,6 @@ DEFAULTS: dict[str, float | int | bool] = {
     'use_POM': True,            # bool; enable particulate organic matter
     'nal': 1,                   # int; number of floating-algae functional groups (Step-1 multi-group). 1 = legacy single-group, bit-identical. Read at scaffold time; inert until Phase 2.
     'nalb': 1,                  # int; number of benthic-algae functional groups (Step-1 multi-group). 1 = legacy single-group, bit-identical. Read at scaffold time; inert until Phase 2.
+    'multipool_om': False,      # bool; Step-4 NSM2 multi-pool organic matter. False = legacy lumped OrgN/OrgP/POC/DOC (verbatim path, bit-identical to 6c10f36); True = seven-pool RPON/LPON/DON, RPOP/LPOP/DOP, RPOC/LPOC/RDOC/LDOC. Read at scaffold time; inert until the S4-1 seven-pool path lands.
     'pressure_mb': 1013.25,     # hPa; standard sea-level pressure (was 2026.5 in v1, see corrections doc Section 1)
 }
