@@ -270,10 +270,18 @@ to the terminal Phase-0 baseline at the default `salinity = 0`.
 would be `exp(S·[B1 + B2·(T/100) + B3·(T/100)²])`; the
 Hamme & Emerson form is the one with fully traceable digits.)
 
-Magnitude: the N₂ salting-out at estuarine/seawater salinity is
-≈ 8 % at S=35 (e.g. β_sw/β_fresh for N₂ ≈ 0.92 — consistent with
-Hamme & Emerson's ≈ −1.1 % vs Weiss (1970) and Weiss (1970)'s own
-Setschenow); smaller than O₂/CO₂ but real for TDG in brackish water.
+Magnitude (corrected 2026-05-18, computed from the Hamme & Emerson
+2004 constants above and cross-checked against the published check
+value): the N₂ salting-out at seawater salinity is **≈ −23 % at
+S=35** — `Ks_N2(S=35, t=10 °C) = 0.76681`. This is comparable to
+O₂/CO₂, not small. The H&E04 formula gives freshwater N₂ = 653.2 µmol
+kg⁻¹ and seawater N₂ = 500.885 µmol kg⁻¹ at 10 °C (ratio 500.885 /
+653.2 = 0.76681, internally consistent with the Setschenow factor).
+(An earlier draft of this memo stated "≈ 8 %, β_sw/β_fresh ≈ 0.92";
+that conflated the H&E04-vs-Weiss-1970 *parameterization* difference
+[≈ −1.1 %] with the *salinity* effect, and the implied 543.7 µmol
+kg⁻¹ freshwater value is not H&E04-consistent. The corrected value
+≈ −23 % is the one the implementation and Tier-6 test use.)
 
 ---
 
@@ -463,17 +471,28 @@ Ks_N2(T,S) = exp( S · [ B0 + B1·Ts + B2·Ts² ] )
 
 | Quantity | Conditions | Reference value | Source |
 |----------|------------|-----------------|--------|
-| CO₂ solubility `K0` | S=35, t=25 °C | `K0 ≈ 2.839 × 10⁻² mol kg⁻¹ atm⁻¹` (`ln K0 ≈ −3.5617`) | Weiss (1974); Zeebe & Wolf-Gladrow (2001); PyCO2SYS `kCO2_W74(298.15, 35)` |
-| CO₂ salting-out ratio | S=35, t=25 °C | `Ks_CO2 = K0(35)/K0(0) ≈ 0.840` (≈ −16 % vs fresh) | computed from Weiss (1974) B-terms (`exp(35·[0.023517 − 0.023656·2.9815 + 0.0047036·2.9815²])`) |
-| CO₂ salting-out ratio | S=35, t=10 °C | `Ks_CO2 ≈ 0.851` | Weiss (1974) B-terms |
-| N₂ solubility | S=35, t=10 °C | **500.885 µmol kg⁻¹** (air-sat, 1 atm incl. wv) | Hamme & Emerson (2004) Table 4 *Check* value |
-| N₂ solubility | S=0, t=10 °C | ≈ 543.7 µmol kg⁻¹ (air-sat) → ratio `Ks_N2(35,10 °C) ≈ 0.921` | Hamme & Emerson (2004) |
-| N₂ salting-out ratio | S=35, t=10 °C | `Ks_N2 ≈ 0.921` (≈ −8 % vs fresh) | Hamme & Emerson (2004) B-terms (`exp(35·[B0+B1·Ts+B2·Ts²])`, Ts = ln[(298.15−10)/(273.15+10)]`) |
+| CO₂ salting-out ratio | S=35, t=25 °C | `Ks_CO2 = 0.833559` (≈ −16.6 % vs fresh) | computed from Weiss (1974) B-terms `exp(35·[0.023517 − 0.023656·τ + 0.0047036·τ²])`, τ=(25+273.15)/100 |
+| CO₂ salting-out ratio | S=35, t=10 °C | `Ks_CO2 = 0.817583` (≈ −18.2 % vs fresh) | Weiss (1974) B-terms, τ=(10+273.15)/100 |
+| N₂ solubility (full H&E04) | S=35, t=10 °C | **500.885 µmol kg⁻¹** (published *Check* value; impl. reproduces 500.8852) | Hamme & Emerson (2004) Table 4 |
+| N₂ solubility (full H&E04) | S=0, t=10 °C | **653.21 µmol kg⁻¹** | Hamme & Emerson (2004) full formula |
+| N₂ salting-out ratio | S=35, t=10 °C | `Ks_N2 = 0.766807` (≈ −23.3 % vs fresh; = 500.885/653.21) | Hamme & Emerson (2004) B-terms `exp(35·[B0+B1·Ts+B2·Ts²])`, Ts = ln[(298.15−10)/(273.15+10)] |
+| N₂ salting-out ratio | S=35, t=25 °C | `Ks_N2 = 0.786797` | Hamme & Emerson (2004) B-terms |
 
-(The exact `Ks` numbers above should be reproduced by the unit test
-from the constants — the test asserts the *factor*, anchored to the
-H&E04 published 500.885 µmol kg⁻¹ check and the Weiss-1974 K0 at
-S=35/25 °C, and asserts `Ks(...,S=0) == 1.0` bit-exact.)
+**Correction note (2026-05-18):** an earlier draft of this table gave
+`CO₂ ≈ 0.840/0.851` (loose) and `N₂ ≈ 0.921`, plus an N₂ S=0 value of
+543.7 µmol kg⁻¹. The N₂ entries were wrong: 500.885/543.7 = 0.921 was
+back-computed from a non-H&E04-consistent freshwater value. The H&E04
+formula with the Table-4 constants used in the implementation gives
+N₂(S=0, 10 °C) = 653.21 and reproduces the *published* 500.885 µmol
+kg⁻¹ check value at S=35 to the digit (impl. = 500.8852), so the true
+N₂ salting-out is `Ks_N2 = 0.766807` (≈ −23 %), comparable to CO₂/O₂.
+The values in this table are the verified ones the Tier-6 test asserts.
+
+(The Tier-6 test reproduces these `Ks` factors independently from the
+constants to rtol 1e-12, validates the B-constants by reproducing the
+H&E04 published 500.885 µmol kg⁻¹ check value, and asserts
+`Ks(...,S=0) == 1.0` bit-exact and `*_saline(...,S=0)` byte-identical
+to the unmodified T-only constant.)
 
 ### 4.4 Implementation guardrails (for the S4-2.5b coder)
 

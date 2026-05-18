@@ -2,9 +2,10 @@
 
 Covers the grounded core: the salinity utilities, the both-configurable
 input, and the NSM2-Fortran-faithful DOX O2sat salinity term (which
-retires NSM1-DOX-F1 / audit-C6). The N2/CO2 Henry salting-out is
-deferred pending an authoritative Weiss source (D-SAL-3 provenance
-blocker) and is not exercised here.
+retires NSM1-DOX-F1 / audit-C6). The N2/CO2 Henry salting-out (Weiss
+1974 / Hamme & Emerson 2004) was the S4-2.5 D-SAL-3 deferral; it is
+now implemented in S4-2.5b and exercised in
+``test_henry_salinity_tier6.py`` (not here).
 
 Bit-identical contract: every salinity correction is x1 at S=0 and
 ``ionic_strength_from_salinity(0)==0.0`` exactly, so the default

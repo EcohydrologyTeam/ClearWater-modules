@@ -149,6 +149,51 @@ def henrys_k_co2(t_water_c: ArrayLike) -> ArrayLike:
     )
 
 
+def henrys_k_co2_saline(
+    t_water_c: ArrayLike,
+    salinity: ArrayLike = 0.0,
+) -> ArrayLike:
+    """Salinity-corrected CO2 Henry's-law constant (mol/L/atm).
+
+    S4-2.5b. Keeps the existing T-only ``henrys_k_co2`` (v1 NSM1
+    empirical / Edmond-Gieskes lineage) as the S=0 limit (UNMODIFIED)
+    and multiplies the Weiss (1974) multiplicative salting-out factor,
+    exactly 1 at S=0::
+
+        Ks_CO2(T,S) = exp( S * [ B1 + B2*(Tk/100) + B3*(Tk/100)^2 ] )
+            Tk = t_degC + 273.15;  S in PSU/permil
+            B1 = 0.023517,  B2 = -0.023656,  B3 = 0.0047036
+
+    B-terms verbatim from Weiss, R.F. (1974), Mar. Chem. 2:203-215
+    (primary-source-traceable: PyCO2SYS ``kCO2_W74``; Zeebe &
+    Wolf-Gladrow 2001; Garcia & Gordon 1992 for the form). The
+    salinity-only multiplicative factor is unit-basis-independent, so
+    multiplying v3's mol/L/atm T-only constant is valid. **Canonical
+    extension beyond NSM2 (Tier-6 cross-check), and beyond
+    W2/QUAL2Kw/WASP** -- all freshwater-only on the CO2 gas Henry
+    (salinity there enters only the carbonate K1/K2/Kw via ionic
+    strength, never the gas Henry). Provenance:
+    ``design/s4_2_5b_weiss_salinity_research.md`` (Sec. 1, 3, 4.1).
+
+    ``salinity`` defaults to 0.0 (freshwater). ``exp(0.0) == 1.0`` and
+    ``x * 1.0 == x`` are IEEE-exact, so at the default ``salinity = 0``
+    the result is byte-identical to ``henrys_k_co2(t_water_c)`` ->
+    bit-identical to the terminal Phase-0 baseline (the S4-2.5b
+    structural gate; same discipline as the S4-2.5 DOX O2sat salinity
+    term).
+
+    Args:
+        t_water_c | degC | water temperature.
+        salinity  | PSU  | practical salinity (default 0.0 = freshwater).
+    """
+    kh_fresh = henrys_k_co2(t_water_c)
+    tau = (t_water_c + 273.15) / 100.0
+    ks_co2 = np.exp(
+        salinity * (0.023517 - 0.023656 * tau + 0.0047036 * tau**2)
+    )
+    return kh_fresh * ks_co2
+
+
 class Carbon(Process):
     """v3 NSM1 Carbon Process (POC, DOC, DIC).
 
@@ -435,6 +480,15 @@ class Carbon(Process):
         t_water_c = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
 
+        # S4-2.5b: salinity forcing for the CO2 Henry salting-out
+        # (Weiss 1974). Absent ``salinity`` -> 0.0 -> henrys_k_co2_saline
+        # returns the T-only henrys_k_co2 value byte-for-byte ->
+        # bit-identical. Same registry-read pattern as DOX S4-2.5.
+        if "salinity" in registry:
+            salinity = registry.get_at_time("salinity", time)
+        else:
+            salinity = 0.0
+
         # DOX coupling: identical resolution order to the lumped path.
         if self.use_dox and self.dox_process is not None:
             cached_dox = getattr(self.dox_process, "dox", None)
@@ -541,7 +595,7 @@ class Carbon(Process):
         rca = self.AWc / self.AWa
         rcb = self.BWc / self.BWd
         ka_tc_value = self._ka_tc(t_water_c, depth)
-        kh_co2 = henrys_k_co2(t_water_c)
+        kh_co2 = henrys_k_co2_saline(t_water_c, salinity)
         co2_reaeration = (
             0.923 * ka_tc_value
             * (kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C
@@ -672,6 +726,15 @@ class Carbon(Process):
         t_water_c = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
 
+        # S4-2.5b: salinity forcing for the CO2 Henry salting-out
+        # (Weiss 1974). Absent ``salinity`` -> 0.0 -> henrys_k_co2_saline
+        # returns the T-only henrys_k_co2 value byte-for-byte ->
+        # bit-identical. Same registry-read pattern as DOX S4-2.5.
+        if "salinity" in registry:
+            salinity = registry.get_at_time("salinity", time)
+        else:
+            salinity = 0.0
+
         # DOX coupling: prefer the registry (Phase 5.B DOX persists its
         # state under ``oxygen_dissolved``), then probe a hypothetical
         # ``self.dox`` cache (not present on Phase 5.B DOX as of writing,
@@ -695,6 +758,7 @@ class Carbon(Process):
             t_water_c=t_water_c,
             depth=depth,
             dox=dox,
+            salinity=salinity,
         )
 
         # --- Cache step-scoped rates on ``self.<name>`` (pattern F) ---
@@ -742,6 +806,7 @@ class Carbon(Process):
         t_water_c: ArrayLike,
         depth: ArrayLike,
         dox: ArrayLike,
+        salinity: ArrayLike = 0.0,
     ) -> tuple[ArrayLike, ArrayLike, ArrayLike, dict]:
         """Compute ``(d_poc, d_doc, d_dic, components)``.
 
@@ -848,7 +913,7 @@ class Carbon(Process):
         # to convert to mg-C/L for unit consistency with ``FCO2 * DIC``
         # (both terms now mg-C/L; resulting rate mg-C/L/d).
         ka_tc_value = self._ka_tc(t_water_c, depth)
-        kh_co2 = henrys_k_co2(t_water_c)
+        kh_co2 = henrys_k_co2_saline(t_water_c, salinity)
         co2_reaeration = (
             0.923 * ka_tc_value
             * (kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C - self._co2_star(dic))
