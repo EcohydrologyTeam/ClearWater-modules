@@ -498,6 +498,13 @@ class FloatingAlgae(Process):
             )
         depth = registry.get_at_time("depth", time)
         water_temperature = registry.get_at_time("water_temperature", time)
+        # S4-2 lagged silica coupling: the previous sub-step DSi (the
+        # Silica Process fires after the algae processes). Absent when
+        # use_silica=false -> None -> f_Si unused (the
+        # si_limitation_option=1 default also skips it) -> bit-identical.
+        self._lagged_dsi = (
+            registry.get_at_time("DSi", time) if "DSi" in registry else None
+        )
         # ``solar_radiation`` is total broadband shortwave (W/m^2). Algal
         # photosynthesis responds to photosynthetically active radiation
         # only, and ``KL`` (``light_limitation_constant``) is a PAR-scale
@@ -736,6 +743,40 @@ class FloatingAlgae(Process):
             - self.rate_settling(algae, depth)
         )
 
+    def _compute_f_si(self) -> ArrayLike:
+        """Per-group silica growth-limitation factor f_Si (S4-2).
+
+        ``FSi = DSi / (DSi + KsSi)`` capped at 1.0, with the Fortran
+        guard ``DSi+KsSi<=0 -> 0`` (NSM2 ``modAlgae``
+        ``AlgaeNutrientLimitation``). ``KsSi`` is the Step-1 reserved
+        per-group hook (≡ Fortran ``KsSip``; D-Si-2). ``DSi`` is the
+        previous sub-step value cached by ``run`` in
+        ``self._lagged_dsi`` (lagged coupling -- the Silica Process
+        fires after the algae processes). Returns ``1.0`` when DSi is
+        unavailable; the ``si_limitation_option`` gating in
+        ``rate_growth`` is what actually decides whether this is used.
+        """
+        dsi = getattr(self, "_lagged_dsi", None)
+        if dsi is None:
+            return 1.0
+        kssi = self.KsSi
+        denom = dsi + kssi
+        if (
+            isinstance(denom, xr.DataArray)
+            or isinstance(dsi, xr.DataArray)
+            or isinstance(kssi, xr.DataArray)
+        ):
+            f = xr.where(
+                denom <= 0.0,
+                0.0,
+                dsi / xr.where(denom <= 0.0, 1.0, denom),
+            )
+            return xr.where(f > 1.0, 1.0, f)
+        if denom <= 0.0:
+            return 0.0
+        f = dsi / denom
+        return 1.0 if f > 1.0 else f
+
     def rate_growth(
         self,
         algae: ArrayLike,
@@ -815,6 +856,84 @@ class FloatingAlgae(Process):
             )
         else:
             raise ValueError("Invalid growth rate option")
+
+        # --- S4-2 silica growth limitation (D-Si-1: symmetric with
+        # N/P, applied ONLY to groups whose si_limitation_option=2).
+        # When si_limitation_option is scalar 1 (the default) this whole
+        # branch is skipped and ``rate`` above is byte-unchanged ->
+        # bit-identical to 6c10f36. The option-2 (min) candidate is
+        # exactly NSM2-Fortran-faithful; options 1 & 3 with Si are the
+        # documented v3 generalizations. ---
+        _si_opt = getattr(self, "si_limitation_option", 1)
+        if isinstance(_si_opt, xr.DataArray) or _si_opt != 1:
+            _f_si = self._compute_f_si()
+            if isinstance(self.growth_rate_option, xr.DataArray):
+                _o = self.growth_rate_option
+                _ms = (
+                    growth_rate * limit_phosphorus * limit_nitrogen
+                    * limit_light * _f_si
+                )
+                _mn = xr.where(
+                    limit_phosphorus > limit_nitrogen,
+                    limit_nitrogen,
+                    limit_phosphorus,
+                )
+                _mn = xr.where(_f_si < _mn, _f_si, _mn)
+                _ls = growth_rate * _mn * limit_light
+                _hs_raw = (
+                    growth_rate
+                    * limit_light
+                    * 3.0
+                    / (
+                        1.0 / limit_nitrogen
+                        + 1.0 / limit_phosphorus
+                        + 1.0 / _f_si
+                    )
+                )
+                _hs = xr.where(
+                    (limit_nitrogen == 0.0)
+                    | (limit_phosphorus == 0.0)
+                    | (_f_si == 0.0),
+                    0,
+                    _hs_raw,
+                )
+                rate_si = xr.where(
+                    _o == 1, _ms, xr.where(_o == 2, _ls, _hs)
+                )
+            elif self.growth_rate_option == 1:
+                rate_si = (
+                    growth_rate * limit_phosphorus * limit_nitrogen
+                    * limit_light * _f_si
+                )
+            elif self.growth_rate_option == 2:
+                _mn = xr.where(
+                    limit_phosphorus > limit_nitrogen,
+                    limit_nitrogen,
+                    limit_phosphorus,
+                )
+                _mn = xr.where(_f_si < _mn, _f_si, _mn)
+                rate_si = growth_rate * _mn * limit_light
+            elif self.growth_rate_option == 3:
+                _hs_raw = (
+                    growth_rate
+                    * limit_light
+                    * 3.0
+                    / (
+                        1.0 / limit_nitrogen
+                        + 1.0 / limit_phosphorus
+                        + 1.0 / _f_si
+                    )
+                )
+                rate_si = xr.where(
+                    (limit_nitrogen == 0.0)
+                    | (limit_phosphorus == 0.0)
+                    | (_f_si == 0.0),
+                    0,
+                    _hs_raw,
+                )
+            else:
+                raise ValueError("Invalid growth rate option")
+            rate = xr.where(_si_opt == 1, rate, rate_si)
 
         result = rate * algae
         # Cache for downstream consumers (Q10 GS-rates pattern).

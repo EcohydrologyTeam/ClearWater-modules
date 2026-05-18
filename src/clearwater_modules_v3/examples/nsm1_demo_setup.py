@@ -87,6 +87,7 @@ from clearwater_modules_v3.processes.nitrogen import Nitrogen
 from clearwater_modules_v3.processes.pathogen import Pathogen
 from clearwater_modules_v3.processes.phosphorus import Phosphorus
 from clearwater_modules_v3.processes.pom import POM
+from clearwater_modules_v3.processes.silica import Silica
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 # Default mesh dimension for the synthetic demo. Five cells matches the
@@ -160,6 +161,7 @@ def default_initial_conditions(
     nal: int = 1,
     nalb: int = 1,
     multipool_om: bool = False,
+    use_silica: bool = False,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -257,6 +259,16 @@ def default_initial_conditions(
             "organic_phosphorus": const(0.24),    # mg-P/L
             "poc":                const(4.0),     # mg-C/L
             "doc":                const(1.0),     # mg-C/L
+        })
+    if use_silica:
+        # S4-2: DSi (dissolved available silica) + PBSi (particulate
+        # biogenic silica / opal). Reasonable mesotrophic-stream values
+        # (DSi well below the Sis=40 mg-Si/L saturation -> dissolution
+        # drives DSi up). Additive: coexist with the lumped/multipool
+        # organic states.
+        ic.update({
+            "DSi":  const(2.0),    # mg-Si/L
+            "PBSi": const(0.5),    # mg-Si/L
         })
     return ic
 
@@ -397,6 +409,7 @@ def build_nsm1_demo(
     initial_conditions: dict[str, xr.DataArray] | None = None,
     process_parameters: dict[str, dict[str, Any]] | None = None,
     multipool_om: bool = False,
+    use_silica: bool = False,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -431,6 +444,15 @@ def build_nsm1_demo(
             default ICs swap the four lumped organics for the ten
             multi-pool states. Default False -> the verbatim lumped
             demo, bit-identical to the 6c10f36 baseline.
+        use_silica: When True (S4-2), adds the ``Silica`` Process to
+            the firing order (after the OM consumers, before N2/DOX)
+            and (unless ``initial_conditions`` is supplied) registers
+            DSi/PBSi ICs. The per-group algal f_Si term still defaults
+            off via the reserved ``si_limitation_option=1`` hook, so a
+            bare ``use_silica=True`` demo perturbs the algal trajectory
+            only if a group sets ``si_limitation_option=2`` (and
+            ``AWsi``). Default False -> no Silica process, no DSi/PBSi,
+            bit-identical to 6c10f36.
 
     Returns:
         :class:`Nsm1Demo` with the populated registry, the 11 Process
@@ -443,7 +465,8 @@ def build_nsm1_demo(
         dict(initial_conditions)
         if initial_conditions is not None
         else default_initial_conditions(
-            n_cells=n_cells, nal=nal, nalb=nalb, multipool_om=multipool_om
+            n_cells=n_cells, nal=nal, nalb=nalb,
+            multipool_om=multipool_om, use_silica=use_silica,
         )
     )
     for name, da in ic.items():
@@ -498,6 +521,18 @@ def build_nsm1_demo(
         pathogen,          # standalone
         alkalinity,        # consumes nitrogen + algae rates
     ]
+
+    # S4-2: the Silica Process consumes the algae per-group rate caches
+    # and updates DSi/PBSi. It fires after the OM consumers (Carbon /
+    # Phosphorus) and before N2 so the algae processes, which fire
+    # first, read the *previous* sub-step DSi (lagged f_Si coupling).
+    if use_silica:
+        silica = Silica(
+            parameters=base_params.get("Silica", {}), time_step=time_step
+        )
+        process_order.insert(
+            process_order.index(phosphorus) + 1, silica
+        )
 
     # --- Model stand-in + init_process wiring ---
     model = _DemoModel(process_order)

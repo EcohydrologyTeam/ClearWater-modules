@@ -261,6 +261,7 @@ class BenthicAlgae(FloatingAlgae):
         self.balgae_nh4_uptake_fraction: ArrayLike = 0.5
         self.balgae_orgn_from_mortality_rate: ArrayLike = 0.0
         self.balgae_orgp_from_mortality_rate: ArrayLike = 0.0
+        self.balgae_si_from_mortality_rate: ArrayLike = 0.0  # S4-2 D-Si-3; 0 at BWsi=0
         self.balgae_poc_from_mortality_rate: ArrayLike = 0.0
         self.balgae_doc_from_mortality_rate: ArrayLike = 0.0
         # Phase 3.5 inter-process coupling: POM consumer reads this
@@ -333,6 +334,13 @@ class BenthicAlgae(FloatingAlgae):
             )
         depth = registry.get_at_time("depth", time)
         water_temperature = registry.get_at_time("water_temperature", time)
+        # S4-2 lagged silica coupling: previous sub-step DSi (Silica
+        # fires after the algae processes). Absent when use_silica=false
+        # -> None -> f_Si unused (si_limitation_option=1 default also
+        # skips it) -> bit-identical.
+        self._lagged_dsi = (
+            registry.get_at_time("DSi", time) if "DSi" in registry else None
+        )
         # ``solar_radiation`` is total broadband shortwave (W/m^2);
         # benthic photosynthesis responds to PAR and ``KLb`` is PAR-scale.
         # Convert at the process boundary (mirrors NSM1 v1 PAR = q_solar *
@@ -515,9 +523,18 @@ class BenthicAlgae(FloatingAlgae):
         fw = self.Fw
         fb = self.Fb
 
+        # S4-2 D-Si-3: benthic-algae Si mortality flux (mg-Si/L/d),
+        # same Fw*Fb/depth convention as orgn/orgp. rsib_si = BWsi/BWd
+        # uses the Step-1 reserved per-group hook ``BWsi`` (default 0.0
+        # -> this cache is 0 -> bit-identical to 6c10f36; the Silica
+        # Process is the only consumer). Documented v3 extension BEYOND
+        # the floating-only NSM2 Fortran modSilica.
+        rsib_si = self.BWsi / self.BWd  # mg-Si/mg-D
+
         self.balgae_death_rate = ab_death
         self.balgae_orgn_from_mortality_rate = rnb * fw * fb * ab_death / depth
         self.balgae_orgp_from_mortality_rate = rpb * fw * fb * ab_death / depth
+        self.balgae_si_from_mortality_rate = rsib_si * fw * fb * ab_death / depth
         self.balgae_poc_from_mortality_rate = (
             self.f_pocb * fb * fw * rcb * ab_death / depth
         )
@@ -569,9 +586,18 @@ class BenthicAlgae(FloatingAlgae):
         fw = self.Fw
         fb = self.Fb
 
+        # S4-2 D-Si-3: benthic-algae Si mortality flux (mg-Si/L/d),
+        # same Fw*Fb/depth convention as orgn/orgp. rsib_si = BWsi/BWd
+        # uses the Step-1 reserved per-group hook ``BWsi`` (default 0.0
+        # -> this cache is 0 -> bit-identical to 6c10f36; the Silica
+        # Process is the only consumer). Documented v3 extension BEYOND
+        # the floating-only NSM2 Fortran modSilica.
+        rsib_si = self.BWsi / self.BWd  # mg-Si/mg-D
+
         self.balgae_death_rate = ab_death
         self.balgae_orgn_from_mortality_rate = rnb * fw * fb * ab_death / depth
         self.balgae_orgp_from_mortality_rate = rpb * fw * fb * ab_death / depth
+        self.balgae_si_from_mortality_rate = rsib_si * fw * fb * ab_death / depth
         self.balgae_poc_from_mortality_rate = (
             self.f_pocb * fb * fw * rcb * ab_death / depth
         )
@@ -702,6 +728,52 @@ class BenthicAlgae(FloatingAlgae):
             )
         else:
             raise ValueError("Invalid growth rate option")
+
+        # --- S4-2 silica growth limitation (D-Si-1; benthic: 2 options,
+        # the limit_density factor, no harmonic). si_limitation_option
+        # scalar 1 (default) -> branch skipped -> ``rate`` byte-unchanged
+        # -> bit-identical to 6c10f36. ---
+        _si_opt = getattr(self, "si_limitation_option", 1)
+        if isinstance(_si_opt, xr.DataArray) or _si_opt != 1:
+            _f_si = self._compute_f_si()
+            if isinstance(self.growth_rate_option, xr.DataArray):
+                _o = self.growth_rate_option
+                _ms = (
+                    growth_rate
+                    * limit_phosphorus
+                    * limit_nitrogen
+                    * limit_light
+                    * limit_density
+                    * _f_si
+                )
+                _mn = xr.where(
+                    limit_phosphorus > limit_nitrogen,
+                    limit_nitrogen,
+                    limit_phosphorus,
+                )
+                _mn = xr.where(_f_si < _mn, _f_si, _mn)
+                _ls = growth_rate * _mn * limit_light * limit_density
+                rate_si = xr.where(_o == 1, _ms, _ls)
+            elif self.growth_rate_option == 1:
+                rate_si = (
+                    growth_rate
+                    * limit_phosphorus
+                    * limit_nitrogen
+                    * limit_light
+                    * limit_density
+                    * _f_si
+                )
+            elif self.growth_rate_option == 2:
+                _mn = xr.where(
+                    limit_phosphorus > limit_nitrogen,
+                    limit_nitrogen,
+                    limit_phosphorus,
+                )
+                _mn = xr.where(_f_si < _mn, _f_si, _mn)
+                rate_si = growth_rate * _mn * limit_light * limit_density
+            else:
+                raise ValueError("Invalid growth rate option")
+            rate = xr.where(_si_opt == 1, rate, rate_si)
 
         result = rate * algae
         # Cache for downstream consumers (Q10 GS-rates pattern).

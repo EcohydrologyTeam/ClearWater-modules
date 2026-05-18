@@ -194,3 +194,38 @@ def test_nitrogen_nitrate_uptake_per_group_fraction_path_additive():
     a = r_two.values if hasattr(r_two, "values") else np.asarray(r_two)
     b = r_one.values if hasattr(r_one, "values") else np.asarray(r_one)
     npt.assert_allclose(a, b)
+
+
+# ---------------------------------------------------------------------------
+# S4-2 silica fan-in seam (rsia * per-group algal rate, collapse_groups)
+# ---------------------------------------------------------------------------
+
+
+def test_silica_float_seam_2group_equals_1group():
+    """``Silica._float`` collapses ``rsia * per-group rate`` over
+    ``algae_group`` additively: a 2-group death cache summing to a
+    (cell,) single-group cache yields an identical group-free result
+    (the Step-1 <-> S4-2 fan-in boundary)."""
+    from clearwater_modules_v3.processes.silica import Silica
+
+    si = Silica()
+    si.use_floating_algae = True
+    fa = _Stub()
+    fa.AWsi = 0.5
+    fa.AWa = 1.0  # rsia = 0.5 mg-Si/ug-Chla
+    si.floating_algae_process = fa
+
+    template = xr.DataArray(np.array([1.0, 1.0]), dims=("cell",))
+    fa.algal_death_rate = xr.DataArray(
+        np.array([0.40, 0.60]), dims=("cell",))
+    one = si._float("algal_death_rate", template)
+
+    fa.algal_death_rate = xr.DataArray(
+        np.array([[0.20, 0.20], [0.30, 0.30]]),
+        dims=("cell", "algae_group"))
+    two = si._float("algal_death_rate", template)
+
+    assert "algae_group" not in getattr(two, "dims", ())
+    npt.assert_allclose(np.asarray(two.values), np.asarray(one.values))
+    # rsia * collapsed death = 0.5 * [0.40, 0.60]
+    npt.assert_allclose(np.asarray(one.values), [0.20, 0.30])

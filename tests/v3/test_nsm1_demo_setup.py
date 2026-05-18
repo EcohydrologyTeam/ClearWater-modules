@@ -366,3 +366,42 @@ def test_build_nsm1_demo_multipool_two_group_seam_stable():
         for n in _MULTIPOOL_STATES
     )
     assert moved, "No multi-pool state evolved (2-group seam inert)"
+
+
+# ---------------------------------------------------------------------------
+# S4-2 silica demo
+# ---------------------------------------------------------------------------
+
+
+def test_build_nsm1_demo_use_silica_run_60_substeps_stable():
+    """Coupled use_silica=True demo: the Silica Process is in the firing
+    order, DSi/PBSi evolve, every variable stays finite over a 5-hour
+    run; use_silica=False -> Silica/DSi absent (bit-identical gating)."""
+    demo = build_nsm1_demo(use_silica=True)
+    start = datetime(2026, 1, 1, 0, 0, 0)
+
+    names = [type(p).__name__ for p in demo.processes]
+    assert "Silica" in names
+    # Silica fires after the OM consumers (Carbon/Phosphorus), before N2.
+    assert names.index("Silica") > names.index("Phosphorus")
+    assert names.index("Silica") < names.index("N2")
+
+    dsi0 = demo.registry.get("DSi").copy()
+    pbsi0 = demo.registry.get("PBSi").copy()
+    demo.run(start, n_steps=60)
+
+    for name in demo.registry.keys():
+        da = demo.registry.get(name)
+        assert np.isfinite(da.values).all(), (
+            f"{name!r} non-finite after 60 use_silica substeps"
+        )
+    # Reversible dissolution is active (DSi < Sis=40 -> PBSi -> DSi).
+    assert not np.array_equal(
+        demo.registry.get("PBSi").values, pbsi0.values
+    ), "PBSi did not evolve"
+
+    bare = build_nsm1_demo(use_silica=False)
+    bare_names = [type(p).__name__ for p in bare.processes]
+    assert "Silica" not in bare_names
+    assert "DSi" not in bare.registry.keys()
+    assert "PBSi" not in bare.registry.keys()
