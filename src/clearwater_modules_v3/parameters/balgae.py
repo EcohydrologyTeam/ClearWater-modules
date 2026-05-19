@@ -46,7 +46,7 @@ GROUP_DEFAULTS: dict[str, float | int | bool] = {
     'krb_theta': 1.06,                  # unitless; Arrhenius coefficient for respiration (note: 1.06 differs from typical 1.047)
     'kdb_theta': 1.047,                 # unitless; Arrhenius coefficient for death
     'b_growth_rate_option': 1,          # selector: 1=Multiplicative, 2=Min, 3=Harmonic
-    'b_light_limitation_option': 1,     # selector: 1=Half-Saturation, 2=Smith, 3=Steele
+    'b_light_limitation_option': 1,     # selector: 1=Half-Saturation, 2=Smith, 3=Steele (W2 ALLIM, photo-inhibiting), 4=Platt-Jassby (H2-1; photo-inhibiting)
     'Fw': 0.9,                          # unitless; fraction of benthic photosynthesis released as CO2 (1-Fw routed to DOC)
     'Fb': 0.9,                          # unitless; fraction of benthic biomass released in death (1-Fb routed to DOC)
 
@@ -59,10 +59,31 @@ GROUP_DEFAULTS: dict[str, float | int | bool] = {
     'is_n_fixer': False,                # Step 2: cyano-mat N-fixation flag
     'crit_tin': 0.0,                    # Step 2: mg-N/L; TIN threshold for N-fixation onset
     'toxin_yield': 0.0,                 # Step 2: ug-toxin / ug-Chla
-    't_opt': 20.0,                      # Step 2: deg C; optimal temperature
-    'kt1': 0.0,                         # Step 2: 1/deg C^2; below-optimum slope
-    'kt2': 0.0,                         # Step 2: 1/deg C^2; above-optimum slope
-    'photoinhibit_option': 0,           # Step 2: 0=off, 1=Steele-style, 2=Platt-Jassby
+    # H2-1 D-HAB-T: 4-coefficient Thornton-Lessem temperature response
+    # (W2 w2modules.F90:375-384). Replaces the Step-1 reserved
+    # t_opt/kt1/kt2 (locked H2-0). t_response_option: 0 = legacy
+    # arrhenius f_T (DEFAULT; existing path byte-unchanged ->
+    # bit-identical), 1 = Thornton-Lessem. at1<at2<=at3<at4 (deg C),
+    # 0<ak*<1 are valid PLACEHOLDERS (calibrate per benthic group);
+    # consulted only when t_response_option == 1.
+    't_response_option': 0,             # H2-1: 0=legacy arrhenius f_T (default), 1=Thornton-Lessem
+    'at1': 10.0,                        # H2-1: deg C; rising-limb foot (W2 AT1)
+    'at2': 20.0,                        # H2-1: deg C; rising-limb near-max (W2 AT2)
+    'at3': 28.0,                        # H2-1: deg C; falling-limb plateau end (W2 AT3)
+    'at4': 35.0,                        # H2-1: deg C; falling-limb foot/lethal (W2 AT4)
+    'ak1': 0.1,                         # H2-1: rate fraction at at1 (0,1) (W2 AK1)
+    'ak2': 0.99,                        # H2-1: rate fraction at at2 (0,1) (W2 AK2)
+    'ak3': 0.99,                        # H2-1: rate fraction at at3 (0,1) (W2 AK3)
+    'ak4': 0.1,                         # H2-1: rate fraction at at4 (0,1) (W2 AK4)
+    # H2-1 D-H21-PI: Platt-Jassby is b_light_limitation_option=4
+    # (Steele=3 already = W2 ALLIM). Coefficients consulted only when
+    # b_light_limitation_option == 4.
+    'alpha_pi': 0.0,                    # H2-1: 1/(W/m^2); Platt-Jassby initial slope (0 -> inert)
+    'beta_pi': 0.0,                     # H2-1: 1/(W/m^2); Platt-Jassby photo-inhibition slope (0 -> no inhibition)
+    # SUPERSEDED (D-H21-PI, H2-1): retained inert no-op for config
+    # back-compat; photo-inhibition is via b_light_limitation_option
+    # (3=Steele, 4=Platt-Jassby); no Process reads photoinhibit_option.
+    'photoinhibit_option': 0,           # SUPERSEDED by b_light_limitation_option (3/4); inert no-op
     'si_limitation_option': 1,          # Step 4: 1=unlimited (Step 4 enables 2=Monod)
     'KsSi': 0.03,                       # Step 4: mg-Si/L; ignored when si_limitation_option=1
     'BWsi': 0.0,                        # Step 4: mg-Si per stoichiometric unit; ignored when si_limitation_option=1

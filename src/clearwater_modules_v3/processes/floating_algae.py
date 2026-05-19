@@ -906,6 +906,60 @@ class FloatingAlgae(Process):
         any_extra = si_b | co2_b
         return xr.where(any_extra, rate_x, rate)
 
+    # ------------------------------------------------------------------
+    # H2-1 D-HAB-T: 4-coefficient Thornton-Lessem temperature response
+    # (W2 w2modules.F90:375-384 FR/FF; water-quality.f90:241-245
+    # ATRMR/ATRMF/ATRM). Gated per-group by ``t_response_option``
+    # (0 = legacy arrhenius f_T, default). The ``_t_response_active``
+    # short-circuit reproduces the ``_fold_extra_limiters`` precedent:
+    # when no group activates option 1 the existing arrhenius path is
+    # byte-unchanged -> bit-identical, and the (potentially degenerate
+    # for placeholder defaults) FR/FF math is never evaluated.
+    # ------------------------------------------------------------------
+    def _t_response_active(self) -> bool:
+        opt = self.t_response_option
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _t_response_factor(self, water_temperature: ArrayLike):
+        """Return ``(ATRM, ATRMR, ATRMF)`` -- the Thornton-Lessem
+        rising/falling-limb temperature factors (W2 verbatim)."""
+        t = water_temperature
+        # FR (rising limb): w2modules.F90:375-379.
+        lam1 = self.ak1 * np.exp(
+            np.log(self.ak2 * (1.0 - self.ak1) / (self.ak1 * (1.0 - self.ak2)))
+            / (self.at2 - self.at1) * (t - self.at1)
+        )
+        # FF (falling limb): w2modules.F90:380-384.
+        lam2 = self.ak4 * np.exp(
+            np.log(self.ak3 * (1.0 - self.ak4) / (self.ak4 * (1.0 - self.ak3)))
+            / (self.at4 - self.at3) * (self.at4 - t)
+        )
+        atrmr = lam1 / (1.0 + lam1 - self.ak1)
+        atrmf = lam2 / (1.0 + lam2 - self.ak4)
+        return atrmr * atrmf, atrmr, atrmf
+
+    def _apply_t_response(
+        self,
+        legacy_rate: ArrayLike,
+        base_20: ArrayLike,
+        water_temperature: ArrayLike,
+        *,
+        mortality: bool = False,
+    ) -> ArrayLike:
+        """Per-group select between the existing arrhenius-corrected
+        ``legacy_rate`` (t_response_option == 0) and the Thornton-Lessem
+        rate. Growth/respiration use ``ATRM * base_20``; mortality uses
+        the double-limb ``(ATRMR + 1 - ATRMF) * base_20`` (W2
+        water-quality.f90:701). Short-circuits to ``legacy_rate``
+        (byte-unchanged) when no group activates -> bit-identical."""
+        if not self._t_response_active():
+            return legacy_rate
+        atrm, atrmr, atrmf = self._t_response_factor(water_temperature)
+        tl_rate = (
+            (atrmr + 1.0 - atrmf) * base_20 if mortality else atrm * base_20
+        )
+        return xr.where(self.t_response_option == 0, legacy_rate, tl_rate)
+
     def rate_growth(
         self,
         algae: ArrayLike,
@@ -920,6 +974,11 @@ class FloatingAlgae(Process):
             water_temperature,
             self.growth_rate_max,
             self.growth_rate_correction,
+        )
+        # H2-1 D-HAB-T: per-group Thornton-Lessem swap (no-op /
+        # byte-unchanged at the default t_response_option == 0).
+        growth_rate = self._apply_t_response(
+            growth_rate, self.growth_rate_max, water_temperature
         )
 
         # Per-group selector (nal>1): the option is a per-group array;
@@ -1013,6 +1072,14 @@ class FloatingAlgae(Process):
             self.death_rate,
             self.death_rate_correction_factor,
         )
+        # H2-1 D-HAB-T: double-limb mortality (ATRMR+1-ATRMF)*kdp_20
+        # when t_response_option == 1; byte-unchanged at default 0.
+        corrected_death_rate = self._apply_t_response(
+            corrected_death_rate,
+            self.death_rate,
+            water_temperature,
+            mortality=True,
+        )
         return _sanitize_cache(algae * corrected_death_rate)
 
     def rate_respiration(
@@ -1023,6 +1090,14 @@ class FloatingAlgae(Process):
             water_temperature,
             self.repiration_rate,
             self.repiration_rate_correction_factor,
+        )
+        # H2-1 D-HAB-T: ATRM*krp_20 when t_response_option == 1;
+        # byte-unchanged at default 0. (W2 also gates respiration by a
+        # low-DO anoxia switch DO3 -- that is H2-2 scope, not H2-1.)
+        corrected_respiration_rate = self._apply_t_response(
+            corrected_respiration_rate,
+            self.repiration_rate,
+            water_temperature,
         )
         result = algae * corrected_respiration_rate
         # See ``rate_growth`` — sanitize NaN at the cache source.
@@ -1092,6 +1167,50 @@ class FloatingAlgae(Process):
 
         return rate
 
+    # ------------------------------------------------------------------
+    # H2-1 D-HAB-BUOY (Q1 (a)): buoyant-cyanobacteria surface-light
+    # sub-model. A group with (is_buoyant and surface_light_option==1)
+    # has its depth-integrated light factor evaluated over the top
+    # ``f_surf`` fraction of the depth only. Short-circuits to the
+    # original ``depth`` object when no group activates -> the existing
+    # formulas are byte-unchanged -> bit-identical. Vertical migration
+    # (Q1 (b)) is excluded (transport). Floating algae only.
+    # ------------------------------------------------------------------
+    def _surface_light_active(self) -> bool:
+        opt = getattr(self, "surface_light_option", 0)
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _effective_light_depth(self, depth: ArrayLike) -> ArrayLike:
+        if not self._surface_light_active():
+            return depth  # same object -> byte-unchanged at default
+        gate = (self.is_buoyant) & (self.surface_light_option == 1)
+        return xr.where(gate, self.f_surf * depth, depth)
+
+    # H2-1 D-H21-PI/D-H21-PJ: Platt-Jassby (light option 4). No
+    # elementary closed-form depth integral over the Beer-Lambert
+    # profile (cf. the closed-form options 1-3), so the depth-averaged
+    # factor is a fixed n-point midpoint quadrature of the instantaneous
+    # Platt & Jassby (1976) factor (1 - e^{-alpha*I})*e^{-beta*I} over
+    # the light profile I(z) = I_surf * e^{-lambda*z}, z in [0, depth].
+    # Selected only when a group sets light_limitation_option == 4.
+    _PJ_QUAD_N: int = 25
+
+    def _platt_jassby(
+        self,
+        depth: ArrayLike,
+        surface_light_intensity: ArrayLike,
+    ) -> ArrayLike:
+        lam = self.light_attenuation_coefficient
+        n = self._PJ_QUAD_N
+        acc = 0.0
+        for i in range(n):
+            z = ((i + 0.5) / n) * depth
+            i_z = surface_light_intensity * np.exp(-lam * z)
+            acc = acc + (1.0 - np.exp(-self.alpha_pi * i_z)) * np.exp(
+                -self.beta_pi * i_z
+            )
+        return acc / n
+
     def limit_light(
         self,
         algae: ArrayLike,
@@ -1099,6 +1218,9 @@ class FloatingAlgae(Process):
         surface_light_intensity: ArrayLike,
     ) -> ArrayLike:
         """Compute the limiting light for floating algae."""
+        # H2-1 (a): top-f_surf weighting for buoyant groups (no-op /
+        # same object at the default -> bit-identical).
+        depth = self._effective_light_depth(depth)
 
         # Per-group selector (nal>1): compute every light-model
         # candidate and select per group. Scalar nal=1 branches below
@@ -1107,7 +1229,7 @@ class FloatingAlgae(Process):
             _opt = self.light_limitation_option
             _bad = set(
                 int(v) for v in np.unique(np.asarray(_opt.values))
-            ) - {1, 2, 3}
+            ) - {1, 2, 3, 4}
             if _bad:
                 raise ValueError(
                     f"Invalid light limitation option(s): {sorted(_bad)}"
@@ -1169,7 +1291,10 @@ class FloatingAlgae(Process):
                 abs(self.light_limitation_constant) < 1e-10,
                 0,
                 (
-                    (2.718 / (self.light_attenuation_coefficient * depth))
+                    # H2-1 D-H21-E: W2 / exact e (was the truncated
+                    # 2.718; default light option is 1 so the coupled-
+                    # demo trajectory is unaffected -> bit-identical).
+                    (np.e / (self.light_attenuation_coefficient * depth))
                     * (
                         np.exp(
                             -surface_light_intensity
@@ -1182,8 +1307,16 @@ class FloatingAlgae(Process):
                     )
                 ),
             )
+            # H2-1 D-H21-PI/PJ: option 4 = Platt-Jassby (quadrature).
+            _rr4 = self._platt_jassby(depth, surface_light_intensity)
             raw_rate = xr.where(
-                _opt == 1, _rr1, xr.where(_opt == 2, _rr2, _rr3)
+                _opt == 1,
+                _rr1,
+                xr.where(
+                    _opt == 2,
+                    _rr2,
+                    xr.where(_opt == 3, _rr3, _rr4),
+                ),
             )
         # Half-saturation light limitation
         # Phase 9.A.1 audit F5: the ``np.log`` argument must be the
@@ -1253,7 +1386,10 @@ class FloatingAlgae(Process):
                 abs(self.light_limitation_constant) < 1e-10,
                 0,
                 (
-                    (2.718 / (self.light_attenuation_coefficient * depth))
+                    # H2-1 D-H21-E: W2 / exact e (was 2.718). Default
+                    # light option is 1, so the coupled-demo trajectory
+                    # is unaffected -> bit-identical gate holds.
+                    (np.e / (self.light_attenuation_coefficient * depth))
                     * (
                         np.exp(
                             -surface_light_intensity
@@ -1266,6 +1402,9 @@ class FloatingAlgae(Process):
                     )
                 ),
             )
+        # Platt-Jassby Model (H2-1 D-H21-PI/PJ; numerical quadrature)
+        elif self.light_limitation_option == 4:
+            raw_rate = self._platt_jassby(depth, surface_light_intensity)
         else:
             raise ValueError("Invalid light limitation option")
 
