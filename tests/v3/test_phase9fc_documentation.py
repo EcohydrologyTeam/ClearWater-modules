@@ -4,8 +4,14 @@ Pins three documentation-only outcomes from Phase 9.F.C:
 
 1. ``h2`` FIXME cleared from ``parameters/pom.py`` (Section 2.5).
 2. ``ksbod_20`` FIXME cleared from ``parameters/cbod.py`` (Section 2.3).
-3. SedFlux defensive ``NotImplementedError`` guards in
-   ``Nitrogen.__init__`` and ``Phosphorus.__init__`` (Section 2.1).
+3. SedFlux behavior in ``Nitrogen.__init__`` and
+   ``Phosphorus.__init__`` (Section 2.1). The Phase-9.F.C defensive
+   ``NotImplementedError`` guards were placeholders for an unimplemented
+   sediment-flux provider; the Step-3 sediment-diagenesis integration
+   (commit ``d4e1579``, "provider-swap seam — guards retired") supplies
+   that provider, so ``use_SedFlux=True`` now constructs normally and
+   wires the Step-3 flux seam. These tests pin the **new** behavior
+   (the retired-behavior-rewrite precedent of NSM1-SCI-A1 / DOX-F1).
 
 The Phase 9.F.C resolution markers in the corrections doc itself are
 also pinned here so that a future edit cannot quietly downgrade a
@@ -15,8 +21,6 @@ See ``parameter_defaults_corrections.md`` Sections 2.1, 2.3, 2.5.
 """
 from datetime import timedelta
 from pathlib import Path
-
-import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -97,19 +101,26 @@ def test_ksbod_fixme_cleared():
 
 
 # ---------------------------------------------------------------------------
-# Section 2.1: SedFlux defensive guards
+# Section 2.1: SedFlux behavior. The Phase-9.F.C NotImplementedError
+# guards were placeholders for an unimplemented sediment-flux provider.
+# Step-3 (sediment diagenesis, commit d4e1579 "provider-swap seam --
+# guards retired") implements that provider, so use_SedFlux=True now
+# constructs normally and wires the Step-3 seam. Rewritten here from the
+# old "raises NotImplementedError" assertion to the new-behavior
+# regression, documented as the intended Step-3-integration consequence
+# (the NSM1-SCI-A1 / DOX-F1 retired-behavior-rewrite precedent).
 # ---------------------------------------------------------------------------
 
-def test_nitrogen_use_sedflux_true_raises_notimplementederror():
-    """Section 2.1 / Option B: Nitrogen(parameters={'use_SedFlux': True})
-    raises NotImplementedError to prevent silent partial behavior."""
+def test_nitrogen_use_sedflux_true_wires_step3_provider():
+    """Section 2.1 (Step-3 integration): Nitrogen(use_SedFlux=True)
+    constructs normally (no NotImplementedError) and arms the Step-3
+    sediment-flux seam (the Phase-9.F.C guard is retired by Step-3)."""
     from clearwater_modules_v3.processes.nitrogen import Nitrogen
 
-    with pytest.raises(NotImplementedError) as excinfo:
-        Nitrogen(parameters={"use_SedFlux": True})
-    msg = str(excinfo.value)
-    assert "use_SedFlux" in msg
-    assert "NSM2" in msg or "Section 2.1" in msg
+    n = Nitrogen(parameters={"use_SedFlux": True})  # must NOT raise
+    assert n.use_SedFlux is True
+    # Step-3 provider seam armed (JNH4 read deferred to run()).
+    assert hasattr(n, "_sed_jnh4") and n._sed_jnh4 is None
 
 
 def test_nitrogen_use_sedflux_false_constructs_normally():
@@ -122,16 +133,14 @@ def test_nitrogen_use_sedflux_false_constructs_normally():
     Nitrogen()
 
 
-def test_phosphorus_use_sedflux_true_raises_notimplementederror():
-    """Section 2.1 / Option B: Phosphorus(parameters={'use_SedFlux': True})
-    raises NotImplementedError to prevent silent partial behavior."""
+def test_phosphorus_use_sedflux_true_wires_step3_provider():
+    """Section 2.1 (Step-3 integration): Phosphorus(use_SedFlux=True)
+    constructs normally (no NotImplementedError); the Phase-9.F.C guard
+    is retired by the Step-3 sediment-diagenesis provider-swap."""
     from clearwater_modules_v3.processes.phosphorus import Phosphorus
 
-    with pytest.raises(NotImplementedError) as excinfo:
-        Phosphorus(parameters={"use_SedFlux": True})
-    msg = str(excinfo.value)
-    assert "use_SedFlux" in msg
-    assert "NSM2" in msg or "Section 2.1" in msg
+    p = Phosphorus(parameters={"use_SedFlux": True})  # must NOT raise
+    assert p.use_SedFlux is True
 
 
 def test_phosphorus_use_sedflux_false_constructs_normally():
