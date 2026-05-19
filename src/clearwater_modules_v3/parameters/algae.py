@@ -141,8 +141,8 @@ GROUP_DEFAULTS: dict[str, float | int | bool] = {
     # version precedent, no this-tree Tier-5 oracle; rewet seed is a
     # v3-native extension (W2 has no dry/rewet reseed). Both 0.0
     # default -> the floor/seed helper short-circuits -> bit-identical.
-    'biomass_floor': 0.0,           # H2-5: mg-Chla/L; min wet-cell biomass enforced after the integrator+clip (W2 ALG_MIN precedent)
-    'rewet_seed': 0.0,              # H2-5: mg-Chla/L; biomass reseeded on a dry->wet transition (v3-native)
+    'biomass_floor': 0.0,           # H2-5: ug-Chla/L (the algae_floating state units); min wet-cell biomass enforced after the integrator+clip (W2 ALG_MIN precedent). Spec §2.7's "mg-Chla/L" is a unit slip; the param MUST match the state.
+    'rewet_seed': 0.0,              # H2-5: ug-Chla/L (algae_floating units); biomass reseeded on a dry->wet transition (v3-native)
 }
 
 # Optional per-group display labels (purely cosmetic; no kinetic effect).
