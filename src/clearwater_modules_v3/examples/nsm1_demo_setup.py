@@ -89,6 +89,7 @@ from clearwater_modules_v3.processes.phosphorus import Phosphorus
 from clearwater_modules_v3.processes.pom import POM
 from clearwater_modules_v3.processes.silica import Silica
 from clearwater_modules_v3.processes.methane_sulfide import MethaneSulfide
+from clearwater_modules_v3.processes.toxin import Toxin
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 # Default mesh dimension for the synthetic demo. Five cells matches the
@@ -166,6 +167,7 @@ def default_initial_conditions(
     salinity: float = 0.0,
     use_CH4: bool = False,
     use_HxS: bool = False,
+    n_toxins: int = 0,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -291,6 +293,17 @@ def default_initial_conditions(
         ic["CH4"] = const(0.1)    # mg-O2/L (O2-equivalent)
     if use_HxS:
         ic["HxS"] = const(0.05)   # mg-O2/L (O2-equivalent, total sulfide)
+    # H2-3 (D-H23-COUNT/STATE): toxin state registered ONLY when
+    # n_toxins>0 (feature-off-no-new-variable -> bit-identical at the
+    # default). Group-aggregated -> dims (cell, toxin); zero-initialized
+    # (a fresh water column carries no cyanotoxin).
+    if n_toxins > 0:
+        zeros_ct = xr.DataArray(
+            np.zeros((n_cells, n_toxins), dtype=float),
+            dims=("cell", "toxin"),
+        )
+        ic["toxin_intra"] = zeros_ct.copy()
+        ic["toxin_extra"] = zeros_ct.copy()
     return ic
 
 
@@ -436,6 +449,7 @@ def build_nsm1_demo(
     use_pH_solver: bool = False,
     use_CH4: bool = False,
     use_HxS: bool = False,
+    n_toxins: int = 0,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -502,6 +516,7 @@ def build_nsm1_demo(
             multipool_om=multipool_om, use_silica=use_silica,
             salinity=resolved_salinity,
             use_CH4=use_CH4, use_HxS=use_HxS,
+            n_toxins=n_toxins,
         )
     )
     for name, da in ic.items():
@@ -544,6 +559,15 @@ def build_nsm1_demo(
             "use_CH4": use_CH4,
             "use_HxS": use_HxS,
             **base_params.get("MethaneSulfide", {}),
+        }
+
+    # H2-3: thread n_toxins into the Toxin process (merged, caller
+    # wins). n_toxins == 0 (default) -> Toxin not wired, no toxin
+    # state -> bit-identical to the integrated base.
+    if n_toxins > 0:
+        base_params["Toxin"] = {
+            "n_toxins": n_toxins,
+            **base_params.get("Toxin", {}),
         }
 
     # --- Processes ---
@@ -599,6 +623,19 @@ def build_nsm1_demo(
         )
         process_order.insert(
             process_order.index(carbon) + 1, methane_sulfide
+        )
+
+    # H2-3: the Toxin tracer reads FloatingAlgae's biomass +
+    # algal_death_rate cache (set when FloatingAlgae fires first), so
+    # it goes after the algae; placed just before Alkalinity so the
+    # carbonate/pH solver stays strictly last (the Section-5
+    # contract). n_toxins==0 (default) -> not wired -> bit-identical.
+    if n_toxins > 0:
+        toxin = Toxin(
+            parameters=base_params.get("Toxin", {}), time_step=time_step
+        )
+        process_order.insert(
+            process_order.index(alkalinity), toxin
         )
 
     # --- Model stand-in + init_process wiring ---
