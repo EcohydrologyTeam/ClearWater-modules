@@ -68,7 +68,10 @@ from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
-from clearwater_modules_v3.utils.numerics import clip_negative_state
+from clearwater_modules_v3.utils.numerics import (
+    clip_negative_state,
+    record_floor_seed_injection,
+)
 
 
 def _sanitize_cache(value):
@@ -393,6 +396,12 @@ class FloatingAlgae(Process):
         from clearwater_modules_v3.utils.numerics import Diagnostics
         self.diagnostics = Diagnostics()
 
+        # H2-5: persisted per-(cell[,group]) previous-wet state for the
+        # rewet-seed dry->wet transition detector (the _low_do_clock
+        # persisted-state precedent). None until the first run().
+        # Inherited by BenthicAlgae (its __init__ calls this one).
+        self._prev_wet = None
+
         Process.__init__(self, time_step)
 
     def _resolve_group_params(self, parameters, ngroups: int) -> None:
@@ -594,6 +603,15 @@ class FloatingAlgae(Process):
         # (Phase 0.6 Q1); import is module-level (Phase 1.C).
         algae_new = clip_negative_state(
             algae_new, "algae_floating", self.diagnostics
+        )
+
+        # --- H2-5 biomass floor + rewet seeding (gated; default off
+        # short-circuits -> object unchanged -> bit-identical). After
+        # clip, before persist, so the persisted state carries the
+        # floor (spec §2.7). Non-conservative by design; the injected
+        # mass is ledgered to Diagnostics (the contract). ---
+        algae_new = self._apply_biomass_floor_and_rewet(
+            algae_new, depth, "algae_floating"
         )
 
         # --- Persist primary output (pattern E; Bug #16) ---
@@ -1010,6 +1028,67 @@ class FloatingAlgae(Process):
     def _low_do_any(self) -> bool:
         opt = getattr(self, "low_do_option", 0)
         return isinstance(opt, xr.DataArray) or opt != 0
+
+    # ------------------------------------------------------------------
+    # H2-5 (D1 / D-HAB-FLOOR-LEDGER): biomass floor + rewet seeding.
+    # NON-CONSERVATIVE-BY-DESIGN calibration device (W2 ALG_MIN
+    # precedent -- ALG_MIN is NOT in the in-use W2 tree, so a
+    # prior-W2-version precedent, not a Tier-5 oracle; rewet seed is
+    # v3-native). The injected mass is ledgered to Diagnostics; that
+    # ledger IS the contract (NOT closure). Enforced AFTER the
+    # Forward-Euler + clip and BEFORE the registry persist, so the
+    # persisted state already carries the floor (spec §2.7). Inherited
+    # by BenthicAlgae. Both params 0.0 default -> short-circuit (the
+    # algae_new object is returned unchanged) -> bit-identical.
+    # ------------------------------------------------------------------
+    def _floor_seed_any(self) -> bool:
+        bf = getattr(self, "biomass_floor", 0.0)
+        rs = getattr(self, "rewet_seed", 0.0)
+        return (
+            isinstance(bf, xr.DataArray) or bf != 0.0
+            or isinstance(rs, xr.DataArray) or rs != 0.0
+        )
+
+    def _apply_biomass_floor_and_rewet(
+        self, algae_new: ArrayLike, depth: ArrayLike, name: str
+    ) -> ArrayLike:
+        """Enforce ``biomass >= biomass_floor`` on wet cells and reseed
+        to ``rewet_seed`` on a dry->wet transition; ledger the injected
+        mass. ``wet = depth > 1e-8`` (the v3 dry-cell signal, the
+        ``_update_low_do_state`` ``is_dry = depth<=1e-8`` precedent).
+        No floor/seed set -> the input object is returned unchanged ->
+        byte-for-byte the integrated base."""
+        if not self._floor_seed_any():
+            return algae_new
+        wet = depth > 1.0e-8
+        prev = self._prev_wet
+        if prev is None or np.shape(np.asarray(prev)) != np.shape(
+            np.asarray(wet)
+        ):
+            # First call / shape change: no transition on this step
+            # (the IC is the start biomass, not a rewet event).
+            prev = wet
+        rewet = (~prev) & wet
+        self._prev_wet = wet
+
+        bf = self.biomass_floor
+        rs = self.rewet_seed
+        before = algae_new
+        # Floor: max(biomass, biomass_floor) where the cell is wet.
+        floored = xr.where(
+            wet, xr.where(algae_new < bf, bf, algae_new), algae_new
+        )
+        # Rewet seed: max(biomass, rewet_seed) on dry->wet only.
+        seeded = xr.where(
+            rewet, xr.where(floored < rs, rs, floored), floored
+        )
+        record_floor_seed_injection(
+            name, "floor", floored - before, self.diagnostics
+        )
+        record_floor_seed_injection(
+            name, "rewet", seeded - floored, self.diagnostics
+        )
+        return seeded
 
     def _n_fix_active(self, nitrate: ArrayLike, ammonium: ArrayLike):
         """Per-group/cell N-fixation-active mask: option!=0 &

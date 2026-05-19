@@ -90,6 +90,9 @@ from clearwater_modules_v3.processes.pom import POM
 from clearwater_modules_v3.processes.silica import Silica
 from clearwater_modules_v3.processes.methane_sulfide import MethaneSulfide
 from clearwater_modules_v3.processes.toxin import Toxin
+from clearwater_modules_v3.processes.attribution_tracer import (
+    AttributionTracer,
+)
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 # Default mesh dimension for the synthetic demo. Five cells matches the
@@ -169,6 +172,7 @@ def default_initial_conditions(
     use_HxS: bool = False,
     n_toxins: int = 0,
     p_luxury_option: int = 0,
+    n_attrib_tracers: int = 0,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -327,6 +331,16 @@ def default_initial_conditions(
         if p_luxury_option == 2:
             _rnb = _BAL["BWn"] / _bd
             ic["balgae_intra_n"] = _rnb * _fb * _ba / _dp
+    # H2-5 (D-HAB-ATTRIB): source-attribution / water-age tracer state
+    # registered ONLY when n_attrib_tracers>0 (feature-off-no-new-
+    # variable -> bit-identical at the default). Dims (cell,
+    # attrib_tracer); zero-initialized (a fresh water column carries no
+    # tagged tracer / zero age) -- the H2-3 toxin precedent.
+    if n_attrib_tracers > 0:
+        ic["attrib_tracer"] = xr.DataArray(
+            np.zeros((n_cells, n_attrib_tracers), dtype=float),
+            dims=("cell", "attrib_tracer"),
+        )
     return ic
 
 
@@ -474,6 +488,7 @@ def build_nsm1_demo(
     use_HxS: bool = False,
     n_toxins: int = 0,
     p_luxury_option: int = 0,
+    n_attrib_tracers: int = 0,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -542,6 +557,7 @@ def build_nsm1_demo(
             use_CH4=use_CH4, use_HxS=use_HxS,
             n_toxins=n_toxins,
             p_luxury_option=p_luxury_option,
+            n_attrib_tracers=n_attrib_tracers,
         )
     )
     for name, da in ic.items():
@@ -603,6 +619,16 @@ def build_nsm1_demo(
         base_params["BenthicAlgae"] = {
             "p_luxury_option": p_luxury_option,
             **base_params.get("BenthicAlgae", {}),
+        }
+
+    # H2-5 (D-HAB-ATTRIB): thread n_attrib_tracers into the
+    # AttributionTracer process (merged, caller wins).
+    # n_attrib_tracers == 0 (default) -> AttributionTracer not wired,
+    # no tracer state -> bit-identical to the integrated base.
+    if n_attrib_tracers > 0:
+        base_params["AttributionTracer"] = {
+            "n_attrib_tracers": n_attrib_tracers,
+            **base_params.get("AttributionTracer", {}),
         }
 
     # --- Processes ---
@@ -671,6 +697,21 @@ def build_nsm1_demo(
         )
         process_order.insert(
             process_order.index(alkalinity), toxin
+        )
+
+    # H2-5: the AttributionTracer is a decoupled passive/first-order/
+    # water-age constituent (reads only its own state +
+    # water_temperature -> order-independent); placed just before
+    # Alkalinity (the H2-3 Toxin slot) so the carbonate/pH solver
+    # stays strictly §5-last. n_attrib_tracers==0 (default) -> not
+    # wired -> bit-identical.
+    if n_attrib_tracers > 0:
+        attribution_tracer = AttributionTracer(
+            parameters=base_params.get("AttributionTracer", {}),
+            time_step=time_step,
+        )
+        process_order.insert(
+            process_order.index(alkalinity), attribution_tracer
         )
 
     # --- Model stand-in + init_process wiring ---

@@ -453,6 +453,14 @@ class BenthicAlgae(FloatingAlgae):
             algae_new, "benthic_algae", self.diagnostics
         )
 
+        # --- H2-5 biomass floor + rewet seeding (inherited helper;
+        # gated, default off -> object unchanged -> bit-identical).
+        # After clip, before persist (spec §2.7). Benthic units are
+        # g-D/m^2. Non-conservative by design; injected mass ledgered. ---
+        algae_new = self._apply_biomass_floor_and_rewet(
+            algae_new, depth, "benthic_algae"
+        )
+
         # --- Persist primary output (pattern E; Bug #16 parallel) ---
         registry.set_at_time("benthic_algae", time, algae_new)
 

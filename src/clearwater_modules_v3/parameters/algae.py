@@ -134,6 +134,15 @@ GROUP_DEFAULTS: dict[str, float | int | bool] = {
     'AWsi': 0.0,                    # Step 4: mg-Si per stoichiometric unit; ignored when si_limitation_option=1
     'co2_limitation_option': 1,     # S4-3: 1=unlimited (f_CO2=1, bit-identical); 2=Monod f_CO2=[CO2*]/(KsCO2+[CO2*]). Requires use_pH_solver=True (needs [CO2*]).
     'KsCO2': 0.0,                   # S4-3: mg-C/L; CO2 half-saturation for f_CO2. Default 0.0 -> f_CO2=1 even at option=2 (inert until a calibrated value is set). FIXME(s4-3-review): source a literature default before enabling option=2.
+    # H2-5 D1 (Todd-locked 2026-05-19): biomass floor + rewet seeding.
+    # NON-CONSERVATIVE-BY-DESIGN calibration device (the contract is
+    # the diagnostic ledger, NOT closure). v3-native: W2's ALG_MIN is
+    # NOT in the in-use W2 tree (verified) -> cited as a prior-W2-
+    # version precedent, no this-tree Tier-5 oracle; rewet seed is a
+    # v3-native extension (W2 has no dry/rewet reseed). Both 0.0
+    # default -> the floor/seed helper short-circuits -> bit-identical.
+    'biomass_floor': 0.0,           # H2-5: mg-Chla/L; min wet-cell biomass enforced after the integrator+clip (W2 ALG_MIN precedent)
+    'rewet_seed': 0.0,              # H2-5: mg-Chla/L; biomass reseeded on a dry->wet transition (v3-native)
 }
 
 # Optional per-group display labels (purely cosmetic; no kinetic effect).
