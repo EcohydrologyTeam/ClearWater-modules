@@ -748,6 +748,13 @@ class BenthicAlgae(FloatingAlgae):
             self.growth_rate_max,
             self.growth_rate_correction,
         )
+        # H2-1 D-HAB-T: per-group Thornton-Lessem swap, inherited from
+        # FloatingAlgae (short-circuit -> byte-unchanged at the default
+        # t_response_option == 0). rate_death is inherited and already
+        # carries the double-limb mortality (no benthic override).
+        growth_rate = self._apply_t_response(
+            growth_rate, self.growth_rate_max, water_temperature
+        )
 
         # Per-group selector (nalb>1): compute every candidate and
         # select per group. Scalar nalb=1 branches below are
@@ -832,6 +839,14 @@ class BenthicAlgae(FloatingAlgae):
             self.repiration_rate,
             self.repiration_rate_correction_factor,
         )
+        # H2-1 D-HAB-T: ATRM*krp_20 when t_response_option == 1;
+        # byte-unchanged at default 0 (inherited helper). The W2
+        # DO3 anoxia respiration gate is H2-2 scope, not H2-1.
+        corrected_respiration_rate = self._apply_t_response(
+            corrected_respiration_rate,
+            self.repiration_rate,
+            water_temperature,
+        )
         result = algae * corrected_respiration_rate
         # See ``rate_growth`` — sanitize NaN at the cache source.
         result = _sanitize_cache(result)
@@ -855,7 +870,7 @@ class BenthicAlgae(FloatingAlgae):
             _opt = self.light_limitation_option
             _bad = set(
                 int(v) for v in np.unique(np.asarray(_opt.values))
-            ) - {1, 2, 3}
+            ) - {1, 2, 3, 4}
             if _bad:
                 raise ValueError(
                     f"Invalid light limitation option(s): {sorted(_bad)}"
@@ -894,8 +909,22 @@ class BenthicAlgae(FloatingAlgae):
                     )
                 ),
             )
+            # H2-1 D-H21-PI/PJ: option 4 = Platt-Jassby. Benthic light
+            # models are POINT-form at the mat light I_b (not
+            # depth-integrated), so PJ here is the point factor at
+            # I_b -- NOT the inherited floating depth-quadrature.
+            _Ib = surface_light_intensity * light_at_depth_coefficent
+            _rr4 = (1.0 - np.exp(-self.alpha_pi * _Ib)) * np.exp(
+                -self.beta_pi * _Ib
+            )
             raw_rate = xr.where(
-                _opt == 1, _rr1, xr.where(_opt == 2, _rr2, _rr3)
+                _opt == 1,
+                _rr1,
+                xr.where(
+                    _opt == 2,
+                    _rr2,
+                    xr.where(_opt == 3, _rr3, _rr4),
+                ),
             )
         # Half-saturation light limitation
         elif self.light_limitation_option == 1:
@@ -940,6 +969,13 @@ class BenthicAlgae(FloatingAlgae):
                         / self.light_limitation_constant
                     )
                 ),
+            )
+        # Platt-Jassby Model (H2-1 D-H21-PI/PJ; benthic point-form at
+        # the mat light I_b, consistent with options 1-3).
+        elif self.light_limitation_option == 4:
+            _Ib = surface_light_intensity * light_at_depth_coefficent
+            raw_rate = (1.0 - np.exp(-self.alpha_pi * _Ib)) * np.exp(
+                -self.beta_pi * _Ib
             )
         else:
             raise ValueError("Invalid light limitation option")
