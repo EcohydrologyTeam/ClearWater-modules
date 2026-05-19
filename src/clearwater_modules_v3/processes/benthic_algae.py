@@ -256,6 +256,11 @@ class BenthicAlgae(FloatingAlgae):
         # Step-scoped rate-variable cache for benthic algae, keyed for the
         # benthic-specific consumer side (v1 NH4_AbRespiration etc.).
         self.balgae_growth_rate: ArrayLike = 0.0
+        # H2-2 benthic N-fixation caches (default -> DIN-drawing growth
+        # == full growth, nothing fixed/sunk -> bit-identical).
+        self.balgae_din_growth_rate: ArrayLike = 0.0
+        self.balgae_n_fixation_rate: ArrayLike = 0.0
+        self.balgae_n2_fixation_sink: ArrayLike = 0.0
         self.balgae_respiration_rate: ArrayLike = 0.0
         self.balgae_death_rate: ArrayLike = 0.0
         self.balgae_nh4_uptake_fraction: ArrayLike = 0.5
@@ -364,6 +369,18 @@ class BenthicAlgae(FloatingAlgae):
         # via getattr from sibling Processes; preserved here.
         self._cached_depth = depth
 
+        # --- H2-2 low-DO algal response (gated; default-off
+        # short-circuits -> no-op -> bit-identical). Inherited helper;
+        # advances the persisted per-(group,cell) clock once per
+        # substep + sets the mask/DOX the inherited rate_death /
+        # benthic rate_respiration self-consult. ---
+        dox_lowdo = (
+            registry.get_at_time("oxygen_dissolved", time)
+            if "oxygen_dissolved" in registry
+            else None
+        )
+        self._update_low_do_state(dox_lowdo, depth)
+
         # --- Fused rate composition (pattern B) ---
         rate, components = self._change_with_components(
             algae=algae,
@@ -383,6 +400,13 @@ class BenthicAlgae(FloatingAlgae):
         # ``balgae_nutrient_limitation_*`` entries.
         for name in self.REGISTRY_DIAGNOSTICS:
             setattr(self, name, components[name])
+
+        # --- H2-2 benthic N-fixation caches (gated; uses the finalized
+        # balgae_growth_rate + benthic rnb/Fb/depth so the suppressed
+        # DIN uptake and the N2 sink are algebraically identical ->
+        # option-2 N closes by construction. Default option 0 -> both
+        # 0, din==growth -> Nitrogen/N2 byte-unchanged). ---
+        self._cache_n_fixation(nitrate, ammonium, depth)
 
         # --- Forward Euler in days (pattern C) ---
         dt_days = self.time_step.total_seconds() / 86400.0
@@ -847,6 +871,18 @@ class BenthicAlgae(FloatingAlgae):
             self.repiration_rate,
             water_temperature,
         )
+        # H2-2 D-H22-DO3: anoxic-respiration gate -- zero dark
+        # respiration where low_do_option is active AND the cell is
+        # anoxic (W2 DO3 = step(O2>1e-10); wq.f90:298,700). Inherited
+        # _dox_for_lowdo (set by run()'s _update_low_do_state); None
+        # (default / no low_do group) -> byte-unchanged -> bit-identical.
+        if self._dox_for_lowdo is not None:
+            corrected_respiration_rate = corrected_respiration_rate * xr.where(
+                (self.low_do_option != 0)
+                & (self._dox_for_lowdo <= 1.0e-10),
+                0.0,
+                1.0,
+            )
         result = algae * corrected_respiration_rate
         # See ``rate_growth`` — sanitize NaN at the cache source.
         result = _sanitize_cache(result)
@@ -1053,7 +1089,42 @@ class BenthicAlgae(FloatingAlgae):
         depth = getattr(self, "_cached_depth", None)
         if depth is None:
             return 0.0
-        return self.balgae_nh4_uptake_fraction * rnb * fb * self.balgae_growth_rate / depth
+        # H2-2: NH4 draw uses the benthic DIN-drawing growth (== full
+        # balgae_growth_rate at default -> byte-identical; 0 for the
+        # N-fixing fraction -- the W2 bypass).
+        din_growth = getattr(
+            self, "balgae_din_growth_rate", self.balgae_growth_rate
+        )
+        return self.balgae_nh4_uptake_fraction * rnb * fb * din_growth / depth
+
+    def _cache_n_fixation(
+        self, nitrate: ArrayLike, ammonium: ArrayLike, depth: ArrayLike
+    ) -> None:
+        """Benthic override of the inherited N-fixation cache (benthic
+        rnb/Fb/depth units). ``balgae_n_fixation_rate`` equals the
+        TOTAL benthic DIN uptake Nitrogen would debit when N-fix is
+        active (= rnb*Fb*balgae_growth_rate/depth, the NH4+NO3 sum),
+        and ``balgae_din_growth_rate`` is the growth that still draws
+        DIN -- the same quantity entering ammonium_growth() and
+        Nitrogen's benthic NO3 uptake, so option-2 N closes by
+        construction. Default option 0 -> mask None -> din==growth,
+        rates 0 -> Nitrogen/N2 byte-unchanged -> bit-identical."""
+        mask = self._n_fix_active(nitrate, ammonium)
+        if mask is None:
+            self.balgae_din_growth_rate = self.balgae_growth_rate
+            self.balgae_n_fixation_rate = 0.0
+            self.balgae_n2_fixation_sink = 0.0
+            return
+        rnb = self.BWn / self.BWd  # mg-N/mg-D
+        fb = self.Fb
+        demand = rnb * fb * self.balgae_growth_rate / depth
+        self.balgae_din_growth_rate = xr.where(
+            mask, 0.0, self.balgae_growth_rate
+        )
+        self.balgae_n_fixation_rate = xr.where(mask, demand, 0.0)
+        self.balgae_n2_fixation_sink = xr.where(
+            mask & (self.n_fixation_option == 2), demand, 0.0
+        )
 
     # ------------------------------------------------------------------
     # Algal mortality routing helpers (Q10 GS-rates contract)

@@ -363,8 +363,10 @@ class FloatingAlgae(Process):
         self.algal_growth_rate: ArrayLike = 0.0
         self.algal_respiration_rate: ArrayLike = 0.0
         self.algal_death_rate: ArrayLike = 0.0
-        # H2-2 N-fixation cross-process caches (default 0 -> Nitrogen
-        # subtracts nothing, N2 sinks nothing -> bit-identical).
+        # H2-2 N-fixation cross-process caches (default -> the
+        # DIN-drawing growth equals the full growth, nothing fixed/sunk
+        # -> Nitrogen/N2 byte-unchanged -> bit-identical).
+        self.algal_din_growth_rate: ArrayLike = 0.0
         self.algal_n_fixation_rate: ArrayLike = 0.0
         self.algal_n2_fixation_sink: ArrayLike = 0.0
         # H2-2 low-DO: persisted per-(group,cell) continuous-low-DO
@@ -1064,11 +1066,23 @@ class FloatingAlgae(Process):
         Default option 0 -> mask None -> both 0 -> bit-identical."""
         mask = self._n_fix_active(nitrate, ammonium)
         if mask is None:
+            # Default / no N-fixer: DIN-drawing growth == full growth
+            # (byte-identical), nothing fixed.
+            self.algal_din_growth_rate = self.algal_growth_rate
             self.algal_n_fixation_rate = 0.0
             self.algal_n2_fixation_sink = 0.0
             return
         rna = self.AWn / self.AWa  # mg-N/ug-Chla
-        demand = self.algal_growth_rate * rna
+        # The growth that still draws DIN (0 for the fixing fraction):
+        # ammonium_growth() and Nitrogen's NO3 uptake both consume this,
+        # so the DIN debit and the bypassed-N demand below are
+        # algebraically the same quantity -> conservation closes by
+        # construction. Biomass still grows at the full algal_growth_rate
+        # (DOX/Carbon/P consumers are unaffected).
+        self.algal_din_growth_rate = xr.where(
+            mask, 0.0, self.algal_growth_rate
+        )
+        demand = self.algal_growth_rate * rna  # bypassed-N demand
         self.algal_n_fixation_rate = xr.where(mask, demand, 0.0)
         self.algal_n2_fixation_sink = xr.where(
             mask & (self.n_fixation_option == 2), demand, 0.0
@@ -1613,7 +1627,13 @@ class FloatingAlgae(Process):
         ``algal_nh4_uptake_fraction`` written by ``run``.
         """
         rna = self.AWn / self.AWa  # mg-N/ug-Chla
-        return self.algal_nh4_uptake_fraction * rna * self.algal_growth_rate
+        # H2-2: the NH4 draw uses the DIN-drawing growth (== full
+        # growth at default -> byte-identical; 0 for the N-fixing
+        # fraction so a diazotroph draws no DIN -- the W2 bypass).
+        din_growth = getattr(
+            self, "algal_din_growth_rate", self.algal_growth_rate
+        )
+        return self.algal_nh4_uptake_fraction * rna * din_growth
 
     # ------------------------------------------------------------------
     # Algal mortality routing helpers (Q10 GS-rates contract)

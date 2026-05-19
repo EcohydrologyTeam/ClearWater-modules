@@ -492,8 +492,23 @@ class N2(Process):
         else:
             denit_source = 0
 
+        # --- H2-2 D-HAB-NFIX option 2: mass-conservative N-fixation.
+        # Diazotrophs draw their fixed N from the atmospheric N2 pool
+        # (a sink on N2) instead of from DIN, so total N closes.
+        # Sourced from Nitrogen (mirrors the denit coupling); 0 when
+        # N-fixation is off / option 1 -> byte-unchanged ->
+        # bit-identical. ---
+        if self.use_nitrogen and self.nitrogen_process is not None:
+            n_fix_sink = getattr(
+                self.nitrogen_process, "n2_fixation_sink_rate", 0
+            )
+            if n_fix_sink is None:
+                n_fix_sink = 0
+        else:
+            n_fix_sink = 0
+
         # --- Net rate (mg-N/L/d) ---
-        rate = atm_exchange + denit_source
+        rate = atm_exchange + denit_source - n_fix_sink
 
         # NaN/inf guard.
         rate = sanitize_rate(rate)
