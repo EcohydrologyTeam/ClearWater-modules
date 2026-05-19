@@ -58,6 +58,19 @@ GROUP_DEFAULTS: dict[str, float | int | bool] = {
     # algae are attached. Multi-group spec Section 3.4 / Appendix B.
     'is_n_fixer': False,                # Step 2: cyano-mat N-fixation flag
     'crit_tin': 0.0,                    # Step 2: mg-N/L; TIN threshold for N-fixation onset
+    # H2-2 D-HAB-NFIX (cyano-mat N-fixation): 0=off (default,
+    # bit-identical), 1=W2 uptake-bypass (non-conservative),
+    # 2=mass-conservative via the NSM1 N2 pool. Active when
+    # option!=0 & is_n_fixer & TIN<crit_tin.
+    'n_fixation_option': 0,             # H2-2: 0=off, 1=W2 bypass, 2=N2-conservative
+    # H2-2 D-HAB-LOWDO + D-H22-DO3 (bundled): 0=off (default,
+    # bit-identical), 1=W2 low-DO response (elevated-mortality clock +
+    # anoxic-respiration DO3 gate). Params = W2 ALG_O2LIM/CRIT_T/
+    # AM_LOW_DO; consulted only when low_do_option == 1.
+    'low_do_option': 0,                 # H2-2: 0=off, 1=W2 low-DO response
+    'o2lim': 0.0,                       # H2-2: mg-O2/L; low-DO threshold (W2 ALG_O2LIM)
+    'crit_t_low_do': 1.0,               # H2-2: d; continuous-low-DO duration before stress mortality (W2 CRIT_T)
+    'am_low_do': 0.0,                   # H2-2: 1/d; elevated stress mortality (W2 AM_LOW_DO)
     'toxin_yield': 0.0,                 # Step 2: ug-toxin / ug-Chla
     # H2-1 D-HAB-T: 4-coefficient Thornton-Lessem temperature response
     # (W2 w2modules.F90:375-384). Replaces the Step-1 reserved

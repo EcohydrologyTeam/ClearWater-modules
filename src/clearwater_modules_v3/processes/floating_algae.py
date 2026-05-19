@@ -363,6 +363,16 @@ class FloatingAlgae(Process):
         self.algal_growth_rate: ArrayLike = 0.0
         self.algal_respiration_rate: ArrayLike = 0.0
         self.algal_death_rate: ArrayLike = 0.0
+        # H2-2 N-fixation cross-process caches (default 0 -> Nitrogen
+        # subtracts nothing, N2 sinks nothing -> bit-identical).
+        self.algal_n_fixation_rate: ArrayLike = 0.0
+        self.algal_n2_fixation_sink: ArrayLike = 0.0
+        # H2-2 low-DO: persisted per-(group,cell) continuous-low-DO
+        # clock + the run()-computed elevated-mortality mask / DOX the
+        # DO3 respiration gate consults. None -> inactive (default).
+        self._low_do_clock = None
+        self._low_do_mortality_active = None
+        self._dox_for_lowdo = None
         self.algal_settling_rate: ArrayLike = 0.0
         self.algal_nh4_uptake_fraction: ArrayLike = 0.5
         self.algal_orgn_from_mortality_rate: ArrayLike = 0.0
@@ -526,6 +536,21 @@ class FloatingAlgae(Process):
         solar_shortwave = registry.get_at_time("solar_radiation", time)
         solar = solar_shortwave * self.Fr_PAR
 
+        # --- H2-2 low-DO algal response (gated; default-off
+        # short-circuits -> no-op -> bit-identical). Advances the
+        # persisted per-(group,cell) continuous-low-DO clock ONCE per
+        # substep here, and sets the elevated-mortality mask + the DOX
+        # the DO3 respiration gate consults (rate_death /
+        # rate_respiration self-consult these). ``oxygen_dissolved`` is
+        # an OPTIONAL read (lagged-style; not in ``variables``) so the
+        # default algae trajectory and wet-mask set are unchanged. ---
+        dox_lowdo = (
+            registry.get_at_time("oxygen_dissolved", time)
+            if "oxygen_dissolved" in registry
+            else None
+        )
+        self._update_low_do_state(dox_lowdo, depth)
+
         # --- Fused rate composition (pattern B) ---
         rate, components = self._change_with_components(
             algae=algae,
@@ -547,6 +572,15 @@ class FloatingAlgae(Process):
         # entries that did not have a self-cache before Phase 5.
         for name in self.REGISTRY_DIAGNOSTICS:
             setattr(self, name, components[name])
+
+        # --- H2-2 N-fixation cross-process caches (gated). Uses the
+        # finalized ``self.algal_growth_rate``. ``algal_n_fixation_rate``
+        # = the bypassed-N demand the group does NOT draw from DIN
+        # (Nitrogen subtracts it from algal DIN uptake; options 1 & 2);
+        # ``algal_n2_fixation_sink`` = the part N2 sinks (option 2 only,
+        # so total N closes). Default option 0 -> both 0 -> Nitrogen/N2
+        # byte-unchanged -> bit-identical. ---
+        self._cache_n_fixation(nitrate, ammonium)
 
         # --- Forward Euler in days (pattern C; Bug #4) ---
         dt_days = self.time_step.total_seconds() / 86400.0
@@ -960,6 +994,86 @@ class FloatingAlgae(Process):
         )
         return xr.where(self.t_response_option == 0, legacy_rate, tl_rate)
 
+    # ------------------------------------------------------------------
+    # H2-2 D-HAB-NFIX / D-HAB-LOWDO / D-H22-DO3 (all per-group,
+    # default-off, short-circuited -> bit-identical). Cyanobacterial
+    # N-fixation (W2 uptake-bypass wq.f90:691-694,1505,1579) and the
+    # W2 low-DO algal response (elevated-mortality clock + anoxic DO3
+    # respiration gate, wq.f90:298-305,700-702).
+    # ------------------------------------------------------------------
+    def _n_fix_any(self) -> bool:
+        opt = getattr(self, "n_fixation_option", 0)
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _low_do_any(self) -> bool:
+        opt = getattr(self, "low_do_option", 0)
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _n_fix_active(self, nitrate: ArrayLike, ammonium: ArrayLike):
+        """Per-group/cell N-fixation-active mask: option!=0 &
+        is_n_fixer & TIN < crit_tin (W2 wq.f90:692-694). ``None`` when
+        no group enables N-fixation (caller short-circuits)."""
+        if not self._n_fix_any():
+            return None
+        tin = nitrate + ammonium
+        return (
+            (self.n_fixation_option != 0)
+            & (self.is_n_fixer)
+            & (tin < self.crit_tin)
+        )
+
+    def _update_low_do_state(self, dox: ArrayLike, depth: ArrayLike):
+        """Advance the persisted continuous-low-DO clock ONCE per
+        substep (W2 ``DELT_LOW_DO = (DELT_LOW_DO + DLT)*DO4``,
+        wq.f90:300-305) and set the elevated-mortality mask. The clock
+        is zeroed where DO recovers (W2) AND where the cell is dry
+        (depth<=eps; v3 dry-cell-robustness contract -- W2 has no dry
+        handling). Short-circuits (state stays None) when no group
+        enables the low-DO response -> rate_death/rate_respiration are
+        byte-unchanged -> bit-identical."""
+        if not self._low_do_any() or dox is None:
+            self._low_do_mortality_active = None
+            self._dox_for_lowdo = None
+            return
+        dt_days = self.time_step.total_seconds() / 86400.0
+        zeros = dox * 0.0
+        clock = self._low_do_clock
+        if clock is None or np.shape(np.asarray(clock)) != np.shape(
+            np.asarray(dox)
+        ):
+            clock = zeros
+        is_low = dox < self.o2lim          # W2 DO4 (1 when O2<ALG_O2LIM)
+        is_dry = depth <= 1.0e-8           # v3 dry-cell signal
+        clock = xr.where(
+            is_dry, 0.0, (clock + dt_days) * xr.where(is_low, 1.0, 0.0)
+        )
+        self._low_do_clock = clock
+        self._low_do_mortality_active = (
+            (self.low_do_option != 0) & (clock > self.crit_t_low_do)
+        )
+        self._dox_for_lowdo = dox
+
+    def _cache_n_fixation(
+        self, nitrate: ArrayLike, ammonium: ArrayLike
+    ) -> None:
+        """Cache the bypassed-N demand for the cross-process N
+        accounting (uses the finalized ``self.algal_growth_rate``).
+        ``algal_n_fixation_rate`` = growth N demand the group does NOT
+        draw from DIN (Nitrogen subtracts it; options 1 & 2);
+        ``algal_n2_fixation_sink`` = the part N2 sinks (option 2 only).
+        Default option 0 -> mask None -> both 0 -> bit-identical."""
+        mask = self._n_fix_active(nitrate, ammonium)
+        if mask is None:
+            self.algal_n_fixation_rate = 0.0
+            self.algal_n2_fixation_sink = 0.0
+            return
+        rna = self.AWn / self.AWa  # mg-N/ug-Chla
+        demand = self.algal_growth_rate * rna
+        self.algal_n_fixation_rate = xr.where(mask, demand, 0.0)
+        self.algal_n2_fixation_sink = xr.where(
+            mask & (self.n_fixation_option == 2), demand, 0.0
+        )
+
     def rate_growth(
         self,
         algae: ArrayLike,
@@ -1080,6 +1194,17 @@ class FloatingAlgae(Process):
             water_temperature,
             mortality=True,
         )
+        # H2-2 D-HAB-LOWDO: once the continuous-low-DO clock exceeds
+        # crit_t_low_do the group's mortality switches to the elevated
+        # am_low_do (W2 wq.f90:701-702). Self-consults the
+        # run()-computed mask; None (default / no low_do group) ->
+        # byte-unchanged -> bit-identical.
+        if self._low_do_mortality_active is not None:
+            corrected_death_rate = xr.where(
+                self._low_do_mortality_active,
+                self.am_low_do,
+                corrected_death_rate,
+            )
         return _sanitize_cache(algae * corrected_death_rate)
 
     def rate_respiration(
@@ -1099,6 +1224,18 @@ class FloatingAlgae(Process):
             self.repiration_rate,
             water_temperature,
         )
+        # H2-2 D-H22-DO3: anoxic-respiration gate -- zero dark
+        # respiration where low_do_option is active AND the cell is
+        # anoxic (W2 DO3 = step(O2>1e-10); ARR=ATRM*AR*DO3,
+        # wq.f90:298,700). Self-consults the run()-computed DOX; None
+        # (default / no low_do group) -> byte-unchanged -> bit-identical.
+        if self._dox_for_lowdo is not None:
+            corrected_respiration_rate = corrected_respiration_rate * xr.where(
+                (self.low_do_option != 0)
+                & (self._dox_for_lowdo <= 1.0e-10),
+                0.0,
+                1.0,
+            )
         result = algae * corrected_respiration_rate
         # See ``rate_growth`` — sanitize NaN at the cache source.
         result = _sanitize_cache(result)
@@ -1164,6 +1301,14 @@ class FloatingAlgae(Process):
             rate = xr.where(np.isnan(rate_raw), 0.0, rate_raw)
         # any rates > 1 are limiting
         rate = xr.where(rate > 1, 1, rate)
+
+        # H2-2 D-HAB-NFIX: a diazotroph below its critical TIN is not
+        # N-limited (W2 wq.f90:692-694 forces ANLIM ~ 1). f_N -> 1
+        # where N-fixation is active. Short-circuits (mask None) when
+        # no group enables N-fixation -> byte-unchanged -> bit-identical.
+        nfix = self._n_fix_active(nitrate, ammonium)
+        if nfix is not None:
+            rate = xr.where(nfix, 1.0, rate)
 
         return rate
 
