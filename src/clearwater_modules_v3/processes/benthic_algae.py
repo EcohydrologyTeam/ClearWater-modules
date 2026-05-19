@@ -276,6 +276,8 @@ class BenthicAlgae(FloatingAlgae):
         self.balgae_n_uptake: ArrayLike = 0.0
         self._droop_qp = None
         self._droop_qn = None
+        self._droop_intra_p = None
+        self._droop_intra_n = None
         self.balgae_nh4_uptake_fraction: ArrayLike = 0.5
         self.balgae_orgn_from_mortality_rate: ArrayLike = 0.0
         self.balgae_orgp_from_mortality_rate: ArrayLike = 0.0
@@ -394,6 +396,13 @@ class BenthicAlgae(FloatingAlgae):
         )
         self._update_low_do_state(dox_lowdo, depth)
 
+        # --- H2-4 D-HAB-LUXP: recompute the cell quota q=Q/biomass from
+        # the carried volumetric state BEFORE _change so the Droop
+        # limit_phosphorus/limit_nitrogen overrides and the death-cache
+        # _eff_rpb/_eff_rnb (all reached inside _change) self-consult it.
+        # Feature off / no quota state -> quotas None -> bit-identical. ---
+        self._update_droop_quota(registry, time, algae, depth)
+
         # --- Fused rate composition (pattern B) ---
         rate, components = self._change_with_components(
             algae=algae,
@@ -420,6 +429,18 @@ class BenthicAlgae(FloatingAlgae):
         # option-2 N closes by construction. Default option 0 -> both
         # 0, din==growth -> Nitrogen/N2 byte-unchanged). ---
         self._cache_n_fixation(nitrate, ammonium, depth)
+
+        # --- H2-4 D-HAB-LUXP: cache the Droop uptake the Phosphorus /
+        # Nitrogen processes debit, and Forward-Euler the volumetric
+        # quota state, using the now-finalized
+        # balgae_orgp/orgn_from_mortality_rate (at the current quota via
+        # _eff_rpb/_eff_rnb). No-op when the feature is off
+        # (_droop_qp None) -> Phosphorus/Nitrogen keep the fixed-stoich
+        # path -> bit-identical. ---
+        self._integrate_droop_quota(
+            registry, time, algae, depth,
+            phosphorus_total_inorganic, ammonium, nitrate,
+        )
 
         # --- Forward Euler in days (pattern C) ---
         dt_days = self.time_step.total_seconds() / 86400.0
@@ -577,8 +598,17 @@ class BenthicAlgae(FloatingAlgae):
         rsib_si = self.BWsi / self.BWd  # mg-Si/mg-D
 
         self.balgae_death_rate = ab_death
-        self.balgae_orgn_from_mortality_rate = rnb * fw * fb * ab_death / depth
-        self.balgae_orgp_from_mortality_rate = rpb * fw * fb * ab_death / depth
+        # H2-4 D-HAB-LUXP: death routes the internal nutrient to OrgN/
+        # OrgP at the CURRENT cell quota (QUAL2Kw classIntegral.f90:4483,
+        # 4577). ``_eff_rnb``/``_eff_rpb`` return ``q_n``/``q_p`` where
+        # Droop is active, else the literal ``rnb``/``rpb`` (None ->
+        # literal -> bit-identical to the fixed-stoich default).
+        self.balgae_orgn_from_mortality_rate = (
+            self._eff_rnb() * fw * fb * ab_death / depth
+        )
+        self.balgae_orgp_from_mortality_rate = (
+            self._eff_rpb() * fw * fb * ab_death / depth
+        )
         self.balgae_si_from_mortality_rate = rsib_si * fw * fb * ab_death / depth
         self.balgae_poc_from_mortality_rate = (
             self.f_pocb * fb * fw * rcb * ab_death / depth
@@ -640,8 +670,17 @@ class BenthicAlgae(FloatingAlgae):
         rsib_si = self.BWsi / self.BWd  # mg-Si/mg-D
 
         self.balgae_death_rate = ab_death
-        self.balgae_orgn_from_mortality_rate = rnb * fw * fb * ab_death / depth
-        self.balgae_orgp_from_mortality_rate = rpb * fw * fb * ab_death / depth
+        # H2-4 D-HAB-LUXP: death routes the internal nutrient to OrgN/
+        # OrgP at the CURRENT cell quota (QUAL2Kw classIntegral.f90:4483,
+        # 4577). ``_eff_rnb``/``_eff_rpb`` return ``q_n``/``q_p`` where
+        # Droop is active, else the literal ``rnb``/``rpb`` (None ->
+        # literal -> bit-identical to the fixed-stoich default).
+        self.balgae_orgn_from_mortality_rate = (
+            self._eff_rnb() * fw * fb * ab_death / depth
+        )
+        self.balgae_orgp_from_mortality_rate = (
+            self._eff_rpb() * fw * fb * ab_death / depth
+        )
         self.balgae_si_from_mortality_rate = rsib_si * fw * fb * ab_death / depth
         self.balgae_poc_from_mortality_rate = (
             self.f_pocb * fb * fw * rcb * ab_death / depth
@@ -1138,6 +1177,253 @@ class BenthicAlgae(FloatingAlgae):
         self.balgae_n2_fixation_sink = xr.where(
             mask & (self.n_fixation_option == 2), demand, 0.0
         )
+
+    # ------------------------------------------------------------------
+    # H2-4 D-HAB-LUXP / D-H24-SCOPE: benthic Droop variable-internal-quota
+    # (P-luxury). BENTHIC ALGAE ONLY -- FloatingAlgae has no
+    # ``p_luxury_option`` attribute (ALGAE_DEFAULTS) and does NOT inherit
+    # these overrides' active branch, so suspended phytoplankton stays
+    # fixed-stoich external-Monod (the W2/QUAL2Kw-beta/WASP/NSM1
+    # consensus). Forms = D-H24-FORM (QUAL2Kw classIntegral.f90:4011-4070
+    # growth ``1-q0/q``; :4245-4282 uptake
+    # ``rho_max*[ext/(Ks+ext)]*[Kq/(Kq+(q-q0))]``; :4301-4302
+    # ``dQ = U - q*death`` emergent dilution; WASP Eq.23/40 corroborate).
+    #
+    # Conservation (D-H24-CONS, bulletproof volumetric invariant): the
+    # quota state ``balgae_intra_p`` (and ``balgae_intra_n`` option 2) is
+    # carried in VOLUMETRIC mg-P|N/L -- the SAME units as TIP/OrgP/DIN --
+    # and integrated as
+    #   ``d(intra) = U_vol - balgae_orgp_from_mortality_rate``
+    # while Phosphorus debits EXACTLY ``balgae_p_uptake`` (=
+    # ``collapse_groups(U_vol)``) from TIP and OrgP gains EXACTLY
+    # ``collapse_groups(balgae_orgp_from_mortality_rate)``. Each H2-4 P
+    # flux thus appears equal-and-opposite in exactly two pools, so
+    # Sum{TIP, OrgP, intra} closes to 0 by construction regardless of
+    # any Fb / depth / fw*fb / group convention (the per-group
+    # ``U_vol``/``orgp_mort`` group-sums are exactly the collapsed
+    # quantities the consumers move). ``q_p`` (mg-P/g-D, QUAL2Kw NIPb
+    # basis) is derived self-consistently from the volumetric state for
+    # the Droop nonlinear forms only; conservation does NOT depend on
+    # the ``q0/Kq`` calibration. Excretion term = 0 (QUAL2Kw-faithful
+    # simplification; v3 benthic has no separate excretion -- closes
+    # with uptake/death only). Default ``p_luxury_option == 0`` (no
+    # ``balgae_intra_p`` registered) -> ``_droop_qp`` stays None ->
+    # external-Monod limitation + fixed-stoich ``rpb`` coupling, no
+    # quota state -> byte-for-byte the integrated base.
+    # ------------------------------------------------------------------
+
+    def _droop_p_active(self) -> bool:
+        """Scalar gate: any benthic group runs Droop-P (option 1 or 2).
+        Mirrors ``_n_fix_any`` / ``_low_do_any``."""
+        opt = getattr(self, "p_luxury_option", 0)
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _droop_n_active(self) -> bool:
+        """Scalar gate: any benthic group runs Droop-N (option 2 only)."""
+        opt = getattr(self, "p_luxury_option", 0)
+        return isinstance(opt, xr.DataArray) or opt == 2
+
+    @staticmethod
+    def _clip01(x: ArrayLike) -> ArrayLike:
+        """Clamp to [0, 1] (the QUAL2Kw FBnb/NLIM clamp)."""
+        return xr.where(x < 0.0, 0.0, xr.where(x > 1.0, 1.0, x))
+
+    def _eff_rpb(self) -> ArrayLike:
+        """Effective P:biomass ratio for the death->OrgP routing:
+        the current cell quota ``q_p`` where Droop-P is active, else
+        the fixed-stoich ``rpb = BWp/BWd``. ``_droop_qp is None``
+        (default / feature off) -> literal ``rpb`` -> bit-identical."""
+        rpb = self.BWp / self.BWd
+        if self._droop_qp is None:
+            return rpb
+        return xr.where(self.p_luxury_option != 0, self._droop_qp, rpb)
+
+    def _eff_rnb(self) -> ArrayLike:
+        """Effective N:biomass ratio for the death->OrgN routing:
+        ``q_n`` where Droop-N (option 2) is active, else ``rnb``.
+        ``_droop_qn is None`` -> literal ``rnb`` -> bit-identical."""
+        rnb = self.BWn / self.BWd
+        if self._droop_qn is None:
+            return rnb
+        return xr.where(self.p_luxury_option == 2, self._droop_qn, rnb)
+
+    def limit_phosphorus(
+        self,
+        concentration: ArrayLike,
+        fraction_dissolved: ArrayLike,
+    ) -> ArrayLike:
+        """Benthic P growth-limitation. Default path = the inherited
+        FloatingAlgae external-Monod factor (byte-unchanged). When
+        Droop-P is active for a group, that group's P limitation is the
+        classic Droop factor ``1 - q0_p/q_p`` clamped [0,1] (QUAL2Kw
+        ``phip = 1 - NIPbmin/NIPb``, classIntegral.f90:4011-4070; WASP
+        Eq.23). Groups with ``p_luxury_option == 0`` keep external Monod
+        (per-group ``xr.where``). ``_droop_qp is None`` (feature off /
+        no quota state) -> the inherited factor verbatim ->
+        bit-identical."""
+        f = FloatingAlgae.limit_phosphorus(
+            self, concentration=concentration,
+            fraction_dissolved=fraction_dissolved,
+        )
+        if self._droop_qp is None:
+            return f
+        q_p = xr.where(self._droop_qp <= 0.0, 1.0, self._droop_qp)
+        droop = self._clip01(1.0 - self.q0_p / q_p)
+        return xr.where(self.p_luxury_option != 0, droop, f)
+
+    def limit_nitrogen(
+        self,
+        nitrate: ArrayLike,
+        ammonium: ArrayLike,
+    ) -> ArrayLike:
+        """Benthic N growth-limitation. Default path = the inherited
+        FloatingAlgae factor (external Monod, incl. the H2-2 N-fixation
+        f_N->1 override) byte-unchanged. When Droop-N (option 2) is
+        active for a group, that group's N limitation is the Droop
+        factor ``1 - q0_n/q_n`` clamped [0,1] (symmetric with
+        ``limit_phosphorus``; QUAL2Kw ``phint``). ``_droop_qn is None``
+        -> the inherited factor verbatim -> bit-identical."""
+        f = FloatingAlgae.limit_nitrogen(
+            self, nitrate=nitrate, ammonium=ammonium
+        )
+        if self._droop_qn is None:
+            return f
+        q_n = xr.where(self._droop_qn <= 0.0, 1.0, self._droop_qn)
+        droop = self._clip01(1.0 - self.q0_n / q_n)
+        return xr.where(self.p_luxury_option == 2, droop, f)
+
+    def _update_droop_quota(
+        self,
+        registry: VariableRegistry,
+        time: datetime,
+        algae: ArrayLike,
+        depth: ArrayLike,
+    ) -> None:
+        """Recompute the cell quota ``q = Q/biomass`` from the carried
+        VOLUMETRIC quota state, BEFORE ``_change_with_components`` so
+        ``limit_phosphorus`` / ``limit_nitrogen`` / the death-cache
+        ``_eff_rpb``/``_eff_rnb`` (all reached inside ``_change``)
+        self-consult it. ``q_p`` (mg-P/g-D, QUAL2Kw NIPb basis) is the
+        self-consistent inverse of the ``U_vol = U_areal*Fb/depth``
+        volumetric mapping: ``q = intra_vol*depth/(Fb*biomass)``.
+        Redfield ``rpb``/``rnb`` fallback at zero biomass (QUAL2Kw
+        ``ana/ada``, ``apa/ada`` fallback, classIntegral.f90:392-393).
+        Feature off / no quota state -> quotas None -> the existing
+        external-Monod + fixed-stoich path -> bit-identical."""
+        if not self._droop_p_active() or "balgae_intra_p" not in registry:
+            self._droop_qp = None
+            self._droop_qn = None
+            self._droop_intra_p = None
+            self._droop_intra_n = None
+            return
+        fb = self.Fb
+        biomass_safe = xr.where(algae <= 1.0e-12, 1.0, algae)
+        intra_p = registry.get_at_time("balgae_intra_p", time)
+        self._droop_intra_p = intra_p
+        rpb = self.BWp / self.BWd
+        q_p_raw = intra_p * depth / (fb * biomass_safe)
+        self._droop_qp = xr.where(algae <= 1.0e-12, rpb, q_p_raw)
+        if self._droop_n_active() and "balgae_intra_n" in registry:
+            intra_n = registry.get_at_time("balgae_intra_n", time)
+            self._droop_intra_n = intra_n
+            rnb = self.BWn / self.BWd
+            q_n_raw = intra_n * depth / (fb * biomass_safe)
+            self._droop_qn = xr.where(algae <= 1.0e-12, rnb, q_n_raw)
+        else:
+            self._droop_qn = None
+            self._droop_intra_n = None
+
+    def _integrate_droop_quota(
+        self,
+        registry: VariableRegistry,
+        time: datetime,
+        algae: ArrayLike,
+        depth: ArrayLike,
+        phosphorus_total_inorganic: ArrayLike,
+        ammonium: ArrayLike,
+        nitrate: ArrayLike,
+    ) -> None:
+        """Compute the Droop uptake flux, cache the volumetric debit the
+        Phosphorus / Nitrogen processes consume, and Forward-Euler the
+        quota state. Called AFTER the REGISTRY_DIAGNOSTICS setattr loop
+        so ``balgae_orgp_from_mortality_rate`` is finalized at the
+        current quota (via ``_eff_rpb``). Uptake (QUAL2Kw
+        classIntegral.f90:4245-4282; WASP Eq.40):
+        ``U_areal = rho_max * [ext/(Ks+ext)] * [Kq/(Kq+(q-q0))] *
+        biomass``; ``U_vol = U_areal*Fb/depth`` (SAME basis as the
+        ``rpb*Fb*growth/depth`` it replaces in Phosphorus). Quota
+        dynamics (QUAL2Kw :4301-4302, emergent dilution -- no explicit
+        -mu*q; respiration NOT a quota sink; excretion = 0):
+        ``d(intra_vol) = U_vol - balgae_orgp_from_mortality_rate``. No-op
+        when the feature is off (``_droop_qp is None``)."""
+        if self._droop_qp is None:
+            return
+        dt_days = self.time_step.total_seconds() / 86400.0
+        fb = self.Fb
+
+        # SRP via the SAME fdp partition benthic _change uses (the
+        # external dissolved-P the Droop Monod sees).
+        from clearwater_modules_v3.utils.partitioning import fdp as fdp_partition
+        fdp = fdp_partition(
+            use_TIP=self.use_TIP, Solid=self.Solid, kdpo4=self.kdpo4
+        )
+        srp = phosphorus_total_inorganic * fdp
+        ext_monod_p = xr.where(
+            (self.ks_p_droop + srp) > 0.0,
+            srp / (self.ks_p_droop + srp),
+            0.0,
+        )
+        downreg_p = self._clip01(
+            self.kq_p / (self.kq_p + (self._droop_qp - self.q0_p))
+        )
+        u_areal_p = self.qup_max_p * ext_monod_p * downreg_p * algae
+        u_vol_p = u_areal_p * fb / depth
+        # What Phosphorus debits from TIP (collapsed per-cell). The
+        # per-group ``u_vol_p`` group-sum equals this exactly.
+        self.balgae_p_uptake = collapse_groups(u_vol_p)
+        intra_p = (
+            self._droop_intra_p
+            if self._droop_intra_p is not None
+            else registry.get_at_time("balgae_intra_p", time)
+        )
+        # Equal-and-opposite: TIP loses collapse(u_vol_p); OrgP gains
+        # collapse(orgp_mort); intra gains (u_vol_p - orgp_mort) ->
+        # Sum closes to 0 by construction.
+        dintra_p = u_vol_p - self.balgae_orgp_from_mortality_rate
+        intra_p_new = clip_negative_state(
+            intra_p + dintra_p * dt_days,
+            "balgae_intra_p",
+            self.diagnostics,
+        )
+        registry.set_at_time("balgae_intra_p", time, intra_p_new)
+
+        if self._droop_qn is not None and "balgae_intra_n" in registry:
+            din = ammonium + nitrate
+            ext_monod_n = xr.where(
+                (self.ks_n_droop + din) > 0.0,
+                din / (self.ks_n_droop + din),
+                0.0,
+            )
+            downreg_n = self._clip01(
+                self.kq_n / (self.kq_n + (self._droop_qn - self.q0_n))
+            )
+            u_areal_n = self.qup_max_n * ext_monod_n * downreg_n * algae
+            u_vol_n = u_areal_n * fb / depth
+            self.balgae_n_uptake = collapse_groups(u_vol_n)
+            intra_n = (
+                self._droop_intra_n
+                if self._droop_intra_n is not None
+                else registry.get_at_time("balgae_intra_n", time)
+            )
+            dintra_n = u_vol_n - self.balgae_orgn_from_mortality_rate
+            intra_n_new = clip_negative_state(
+                intra_n + dintra_n * dt_days,
+                "balgae_intra_n",
+                self.diagnostics,
+            )
+            registry.set_at_time("balgae_intra_n", time, intra_n_new)
+        else:
+            self.balgae_n_uptake = 0.0
 
     # ------------------------------------------------------------------
     # Algal mortality routing helpers (Q10 GS-rates contract)

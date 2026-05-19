@@ -168,6 +168,7 @@ def default_initial_conditions(
     use_CH4: bool = False,
     use_HxS: bool = False,
     n_toxins: int = 0,
+    p_luxury_option: int = 0,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -304,6 +305,28 @@ def default_initial_conditions(
         )
         ic["toxin_intra"] = zeros_ct.copy()
         ic["toxin_extra"] = zeros_ct.copy()
+    # H2-4 (D-HAB-LUXP / D-H24-SCOPE): the benthic Droop internal-quota
+    # state is registered ONLY when p_luxury_option>0 (the
+    # feature-off-no-new-variable discipline -> bit-identical at the
+    # default). VOLUMETRIC mg-P|N/L (the bulletproof conservation
+    # basis), per ``balgae_group``. Seeded at the Redfield-equivalent
+    # quota (q == rpb / rnb) so the run starts at a physically sensible
+    # internal store (QUAL2Kw's biomass=0 Redfield fallback), not an
+    # empty-cell artifact: from q = intra_vol*depth/(Fb*biomass),
+    # intra_vol|_{q=r} = r*Fb*biomass/depth.
+    if p_luxury_option > 0:
+        from clearwater_modules_v3.parameters.balgae import (
+            DEFAULTS as _BAL,
+        )
+        _fb = _BAL["Fb"]
+        _bd = _BAL["BWd"]
+        _ba = ic["benthic_algae"]
+        _dp = ic["depth"]
+        _rpb = _BAL["BWp"] / _bd
+        ic["balgae_intra_p"] = _rpb * _fb * _ba / _dp
+        if p_luxury_option == 2:
+            _rnb = _BAL["BWn"] / _bd
+            ic["balgae_intra_n"] = _rnb * _fb * _ba / _dp
     return ic
 
 
@@ -450,6 +473,7 @@ def build_nsm1_demo(
     use_CH4: bool = False,
     use_HxS: bool = False,
     n_toxins: int = 0,
+    p_luxury_option: int = 0,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -517,6 +541,7 @@ def build_nsm1_demo(
             salinity=resolved_salinity,
             use_CH4=use_CH4, use_HxS=use_HxS,
             n_toxins=n_toxins,
+            p_luxury_option=p_luxury_option,
         )
     )
     for name, da in ic.items():
@@ -568,6 +593,16 @@ def build_nsm1_demo(
         base_params["Toxin"] = {
             "n_toxins": n_toxins,
             **base_params.get("Toxin", {}),
+        }
+
+    # H2-4 (D-HAB-LUXP): thread the benthic Droop p_luxury_option into
+    # the BenthicAlgae process params (merged, caller wins).
+    # p_luxury_option == 0 (default) -> no quota state registered, the
+    # external-Monod + fixed-stoich path -> bit-identical.
+    if p_luxury_option > 0:
+        base_params["BenthicAlgae"] = {
+            "p_luxury_option": p_luxury_option,
+            **base_params.get("BenthicAlgae", {}),
         }
 
     # --- Processes ---

@@ -383,3 +383,101 @@ def test_s4_5_option2_nfix_n2_flux_closure_and_option1_control():
             "option-1 (W2-faithful) must not draw N from the N2 pool"
         )
         t += timedelta(minutes=5)
+
+
+# ---------------------------------------------------------------------------
+# H2-4 extension (Todd-locked, D-H24-CONS): benthic Droop P-luxury
+# cached-flux closure. The S4-5 harness above wires no algae, so it
+# cannot catch a benthic-quota P/N conservation regression -- this case
+# does. Flux-closure invariant (robust, the H2-2 precedent): with the
+# benthic Droop quota active, the P (and N option 2) the Phosphorus /
+# Nitrogen processes debit from the inorganic pool each step is EXACTLY
+# the cached Droop uptake the quota gained (conservation by
+# construction -- the equal-and-opposite pairing). Option 0 (default)
+# registers no quota state and is byte-identical to a plain demo.
+# ---------------------------------------------------------------------------
+
+
+def _benthic(demo):
+    return next(p for p in demo.processes
+                if type(p).__name__ == "BenthicAlgae")
+
+
+def _phos(demo):
+    return next(p for p in demo.processes
+                if type(p).__name__ == "Phosphorus")
+
+
+def _nit(demo):
+    return next(p for p in demo.processes
+                if type(p).__name__ == "Nitrogen")
+
+
+def test_s4_5_h2_4_droop_cached_flux_closure_and_option0_control():
+    """D-H24-CONS: the Phosphorus/Nitrogen inorganic debit is EXACTLY
+    the cached Droop uptake the quota gained (equal-and-opposite ->
+    Sum{TIP,OrgP,intra}=0 by construction), and option 0 is
+    byte-identical to a plain demo."""
+    # --- Option 2 (Droop-P + Droop-N): cached-flux coupling is exact. ---
+    demo = build_nsm1_demo(p_luxury_option=2)
+    ba, ph, ni = _benthic(demo), _phos(demo), _nit(demo)
+    assert "balgae_intra_p" in demo.registry
+    assert "balgae_intra_n" in demo.registry
+    t = _T0
+    moved_intra = False
+    for _ in range(24):
+        intra_p0 = demo.registry.get("balgae_intra_p").copy()
+        demo.step(t)
+        # The TIP->benthic-uptake the Phosphorus process applied this
+        # step (cached diagnostic) is EXACTLY balgae_p_uptake -- the
+        # cached-flux conservation link (D-H24-CONS). Not a tolerance:
+        # the same object flows through both.
+        np.testing.assert_allclose(
+            np.asarray(ph.tip_balgae_growth_rate, dtype=float),
+            np.asarray(ba.balgae_p_uptake, dtype=float),
+            rtol=0.0, atol=0.0,
+            err_msg="Phosphorus did not debit exactly balgae_p_uptake",
+        )
+        # Nitrogen NH4+NO3 benthic Droop draw sums to balgae_n_uptake.
+        nh4_b = np.asarray(ni.ammonium_benthic_growth(), dtype=float)
+        no3_b = np.asarray(
+            ni.nitrate_uptake_benthic_algae(
+                demo.registry.get_at_time("nitrate", t),
+                demo.registry.get_at_time("ammonium", t),
+                0.0,  # ignored under Droop-N (cached-flux path)
+                demo.registry.get_at_time("depth", t),
+            ),
+            dtype=float,
+        )
+        np.testing.assert_allclose(
+            nh4_b + no3_b,
+            np.asarray(ba.balgae_n_uptake, dtype=float),
+            rtol=1e-12, atol=1e-12,
+            err_msg="benthic NH4+NO3 Droop draw != balgae_n_uptake",
+        )
+        if not np.array_equal(
+            demo.registry.get("balgae_intra_p").values, intra_p0.values
+        ):
+            moved_intra = True
+        t += timedelta(minutes=5)
+    assert moved_intra, "quota inert -> closure check vacuous"
+    assert float(np.sum(np.asarray(ba.balgae_p_uptake))) > 0.0, (
+        "Droop P uptake inactive -> test vacuous"
+    )
+
+    # --- Option 0 control: no quota state, byte-identical to plain. ---
+    demo0 = build_nsm1_demo(p_luxury_option=0)
+    plain = build_nsm1_demo()
+    assert "balgae_intra_p" not in demo0.registry
+    assert "balgae_intra_p" not in plain.registry
+    t = _T0
+    for _ in range(12):
+        demo0.step(t)
+        plain.step(t)
+        t += timedelta(minutes=5)
+    for k in plain.registry.keys():
+        np.testing.assert_array_equal(
+            demo0.registry.get(k).values,
+            plain.registry.get(k).values,
+            err_msg=f"option-0 {k!r} diverged from a plain demo",
+        )

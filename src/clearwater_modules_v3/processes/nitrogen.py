@@ -814,8 +814,23 @@ class Nitrogen(Process):
             return 0
         return collapse_groups(self.floating_algae_process.ammonium_respiration())
 
+    def _benthic_droop_n_active(self) -> bool:
+        """H2-4 D-HAB-LUXP: benthic Droop-N (p_luxury_option == 2) is
+        running. ``_droop_qn is None`` (feature off / option 0|1) ->
+        False -> the existing fixed-stoich path -> bit-identical."""
+        return (
+            self.use_benthic_algae
+            and getattr(self.benthic_algae_process, "_droop_qn", None)
+            is not None
+        )
+
     def ammonium_benthic_respiration(self) -> ArrayLike:
         if not self.use_benthic_algae:
+            return 0
+        # H2-4: respiration is NOT a quota sink (QUAL2Kw
+        # classIntegral.f90:4301-4302); under Droop-N the respired N
+        # stays in the internal quota -> no respiration->NH4 release.
+        if self._benthic_droop_n_active():
             return 0
         return collapse_groups(self.benthic_algae_process.ammonium_respiration())
 
@@ -827,6 +842,24 @@ class Nitrogen(Process):
     def ammonium_benthic_growth(self) -> ArrayLike:
         if not self.use_benthic_algae:
             return 0
+        # H2-4 D-HAB-LUXP / D-H24-CONS: under Droop-N the NH4 draw is the
+        # NH4 share of the cached Droop uptake ``balgae_n_uptake`` (=
+        # collapse(U_areal*Fb/depth)) the quota gained -- the
+        # NH4(=frac) + NO3(=1-frac) split sums to EXACTLY
+        # ``balgae_n_uptake``, conserving total N by construction (the
+        # P-side cached-flux precedent). Single benthic group (nalb=1,
+        # the locked-test scope): ``balgae_nh4_uptake_fraction`` is
+        # per-cell so the split is exact. Feature off -> existing path,
+        # byte-identical default.
+        if self._benthic_droop_n_active():
+            frac = getattr(
+                self.benthic_algae_process,
+                "balgae_nh4_uptake_fraction", 0.5,
+            )
+            n_uptake = getattr(
+                self.benthic_algae_process, "balgae_n_uptake", 0.0
+            )
+            return collapse_groups(frac * n_uptake)
         return collapse_groups(self.benthic_algae_process.ammonium_growth())
 
     @property
@@ -1165,6 +1198,18 @@ class Nitrogen(Process):
             self.benthic_algae_process, "balgae_nh4_uptake_fraction", 0.5
         )
         balgae_no3_uptake_fraction = 1.0 - balgae_nh4_uptake_fraction
+
+        # H2-4 D-HAB-LUXP / D-H24-CONS: under Droop-N the NO3 draw is the
+        # NO3 share (1-frac) of the cached Droop uptake
+        # ``balgae_n_uptake``; NH4(frac) + NO3(1-frac) sum to EXACTLY
+        # ``balgae_n_uptake`` -> total N conserved by construction.
+        # Feature off (``_droop_qn`` None) -> the existing rpb-based
+        # path below, byte-identical default.
+        if self._benthic_droop_n_active():
+            n_uptake = getattr(
+                self.benthic_algae_process, "balgae_n_uptake", 0.0
+            )
+            return collapse_groups(balgae_no3_uptake_fraction * n_uptake)
 
         # rnb = BWn / BWd (mg-N/mg-D); read directly from BenthicAlgae
         # for parity with the NH4 path (benthic_algae.py:508).
