@@ -71,6 +71,27 @@ GROUP_DEFAULTS: dict[str, float | int | bool] = {
     'o2lim': 0.0,                       # H2-2: mg-O2/L; low-DO threshold (W2 ALG_O2LIM)
     'crit_t_low_do': 1.0,               # H2-2: d; continuous-low-DO duration before stress mortality (W2 CRIT_T)
     'am_low_do': 0.0,                   # H2-2: 1/d; elevated stress mortality (W2 AM_LOW_DO)
+    # H2-4 D-HAB-LUXP / D-H24-SCOPE: Droop variable-internal-quota
+    # (luxury uptake) -- BENTHIC ALGAE ONLY (QUAL2Kw beta + WASP both
+    # Droop benthic-only; suspended phyto stays fixed-stoich -- the
+    # W2/QUAL2Kw/WASP/NSM1 consensus). Forms = QUAL2Kw+WASP consensus
+    # (D-H24-FORM): growth limit 1-q0/q; uptake rho_max*[ext/(Ks+ext)]*
+    # [Kq/(Kq+(q-q0))]; emergent dilution (q=Q/biomass recomputed);
+    # death->organic & excretion->inorganic at the current quota;
+    # respiration NOT a quota sink; no qmax. p_luxury_option: 0=off
+    # (DEFAULT -> external-Monod path unchanged, no quota state ->
+    # bit-identical), 1=Droop-P, 2=Droop-P + Droop-N. q0/Kq/Ks are
+    # well-defined PLACEHOLDERS (calibrate per benthic group; consulted
+    # only when p_luxury_option != 0).
+    'p_luxury_option': 0,               # H2-4: 0=off, 1=Droop-P, 2=Droop-P+N
+    'q0_p': 0.5,                        # H2-4: mg-P/g-D subsistence min P quota (QUAL2Kw NIPbmin)
+    'q0_n': 4.0,                        # H2-4: mg-N/g-D subsistence min N quota (QUAL2Kw NINbmin; option 2)
+    'qup_max_p': 1.0,                   # H2-4: mg-P/g-D/d max P uptake rate (QUAL2Kw NIPbupmax; rho_max)
+    'qup_max_n': 8.0,                   # H2-4: mg-N/g-D/d max N uptake rate (QUAL2Kw NINbupmax; rho_max)
+    'kq_p': 0.5,                        # H2-4: mg-P/g-D internal-P half-sat down-regulation (QUAL2Kw KqP)
+    'kq_n': 4.0,                        # H2-4: mg-N/g-D internal-N half-sat (QUAL2Kw KqN; option 2)
+    'ks_p_droop': 0.025,               # H2-4: mg-P/L external SRP half-sat for the Droop uptake Monod (QUAL2Kw kspF)
+    'ks_n_droop': 0.015,               # H2-4: mg-N/L external DIN half-sat for the Droop uptake Monod (QUAL2Kw ksnF; option 2)
     'toxin_yield': 0.0,                 # Step 2: ug-toxin / ug-Chla
     # H2-1 D-HAB-T: 4-coefficient Thornton-Lessem temperature response
     # (W2 w2modules.F90:375-384). Replaces the Step-1 reserved

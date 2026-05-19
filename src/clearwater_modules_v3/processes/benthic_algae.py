@@ -263,6 +263,19 @@ class BenthicAlgae(FloatingAlgae):
         self.balgae_n2_fixation_sink: ArrayLike = 0.0
         self.balgae_respiration_rate: ArrayLike = 0.0
         self.balgae_death_rate: ArrayLike = 0.0
+        # H2-4 D-HAB-LUXP benthic Droop (default p_luxury_option=0 ->
+        # caches 0 / quota None -> Phosphorus/Nitrogen use the existing
+        # fixed-stoich path -> bit-identical). balgae_p_uptake /
+        # balgae_n_uptake are the volumetric (mg-P|N/L/d) Droop uptake
+        # Phosphorus/Nitrogen debit from TIP/DIN instead of
+        # rpb*Fb*growth/depth (conservation-by-construction, the H2-2
+        # cached-flux precedent). _droop_qp/_droop_qn are the
+        # run()-computed cell-quota diagnostics (mg/g-D, QUAL2Kw
+        # NIPb/NINb basis) the limit/death helpers self-consult.
+        self.balgae_p_uptake: ArrayLike = 0.0
+        self.balgae_n_uptake: ArrayLike = 0.0
+        self._droop_qp = None
+        self._droop_qn = None
         self.balgae_nh4_uptake_fraction: ArrayLike = 0.5
         self.balgae_orgn_from_mortality_rate: ArrayLike = 0.0
         self.balgae_orgp_from_mortality_rate: ArrayLike = 0.0
