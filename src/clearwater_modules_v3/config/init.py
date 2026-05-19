@@ -312,6 +312,64 @@ def _resolve_wet_mask(
     return (variable, threshold)
 
 
+def _normalize_group_parameters(
+    process_name: str,
+    process_config: dict,
+    config: dict,
+) -> None:
+    """Step-1 Phase 1: accept (and validate) the multi-group ``parameters``
+    list form for the algae processes.
+
+    The multi-group algae refactor (multi-group spec Section 3.2) lets a
+    process ``parameters:`` value be either the legacy flat dict or a list
+    of per-group dicts. Phase 1 only *accepts and validates* the schema;
+    the per-group Process refactor that actually consumes more than one
+    group lands in Phase 2. Mutates ``process_config`` in place:
+
+    * ``parameters`` absent or a dict -> left untouched. Every existing
+      configuration is therefore byte-for-byte unchanged, preserving the
+      bit-identical ``nal=1`` contract (plan Section 1.1).
+    * ``parameters`` a list -> validated against the declared group count
+      for this process (``global.nal`` for floating algae, ``global.nalb``
+      for benthic algae; default 1). A length-1 list collapses to its
+      single dict (identical to the flat-dict path). A length>1 list is
+      rejected with an actionable error: multi-group *execution* is
+      enabled in Step-1 Phase 2, not Phase 1.
+    """
+    params = process_config.get("parameters")
+    if not isinstance(params, list):
+        return  # flat-dict or absent: unchanged (bit-identical path)
+
+    name = process_name.lower().replace("_", "")
+    global_cfg = config.get("global") or {}
+    if name == "floatingalgae":
+        count_key, count = "nal", int(global_cfg.get("nal", 1))
+    elif name == "benthicalgae":
+        count_key, count = "nalb", int(global_cfg.get("nalb", 1))
+    else:
+        count_key, count = "nal", 1
+
+    if len(params) != count:
+        raise ValueError(
+            f"config['processes'] {process_name!r}: 'parameters' is a list of "
+            f"length {len(params)} but the declared group count "
+            f"global.{count_key} is {count}; the list length must equal the "
+            f"group count."
+        )
+    if count == 1:
+        # Collapse to the legacy flat-dict path: bit-identical to a plain
+        # ``parameters:`` dict for the single-group case.
+        process_config["parameters"] = params[0]
+        return
+    raise NotImplementedError(
+        f"Multi-group 'parameters' for {process_name!r} (group count "
+        f"{count}) is accepted and validated, but multi-group execution "
+        f"lands in Step-1 Phase 2 (multi-group algae design spec "
+        f"Section 6). Until Phase 2 is merged, use a flat 'parameters' "
+        f"dict or a length-1 list."
+    )
+
+
 def _init_processes(
     config: dict,
     variable_registry: VariableRegistry,
@@ -341,6 +399,7 @@ def _init_processes(
         )
 
         process_config = process_config if process_config is not None else {}
+        _normalize_group_parameters(process_name, process_config, config)
         if "time_step" not in process_config:
             process_config["time_step"] = default_time_step
         if not isinstance(process_config["time_step"], timedelta):

@@ -81,6 +81,7 @@ import numpy as np
 import xarray as xr
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
@@ -367,11 +368,11 @@ class POM(Process):
         # invocation. Read it via ``getattr`` so a missing cache
         # (FloatingAlgae not yet run, or absent) degrades to zero.
         if self.use_floating_algae and self.use_Algae and self.floating_algae_process is not None:
-            rate_algal_settling = getattr(
+            rate_algal_settling = collapse_groups(getattr(
                 self.floating_algae_process,
                 "algal_pom_from_settling_rate",
                 0,
-            )
+            ))
         else:
             rate_algal_settling = xr.zeros_like(pom)
 
@@ -379,11 +380,11 @@ class POM(Process):
         # caches ``balgae_pom_from_mortality_rate`` (mg/L/d). Same
         # getattr-with-zero fallback.
         if self.use_benthic_algae and self.use_Balgae and self.benthic_algae_process is not None:
-            rate_benthic_mortality = getattr(
+            rate_benthic_mortality = collapse_groups(getattr(
                 self.benthic_algae_process,
                 "balgae_pom_from_mortality_rate",
                 0,
-            )
+            ))
         else:
             rate_benthic_mortality = xr.zeros_like(pom)
 
@@ -457,11 +458,11 @@ class POM(Process):
         # ``getattr`` so a missing cache (FloatingAlgae not yet run, or
         # absent) degrades to zero.
         if self.use_floating_algae and self.use_Algae and self.floating_algae_process is not None:
-            rate_algal_settling = getattr(
+            rate_algal_settling = collapse_groups(getattr(
                 self.floating_algae_process,
                 "algal_pom_from_settling_rate",
                 0,
-            )
+            ))
         else:
             rate_algal_settling = xr.zeros_like(pom)
 
@@ -470,11 +471,11 @@ class POM(Process):
         # ``balgae_pom_from_mortality_rate`` (v1 ``Ab * kdb_tc * Fb *
         # (1 - Fw) / h2``, mg/L/d). Same getattr-with-zero fallback.
         if self.use_benthic_algae and self.use_Balgae and self.benthic_algae_process is not None:
-            rate_benthic_mortality = getattr(
+            rate_benthic_mortality = collapse_groups(getattr(
                 self.benthic_algae_process,
                 "balgae_pom_from_mortality_rate",
                 0,
-            )
+            ))
         else:
             rate_benthic_mortality = xr.zeros_like(pom)
 

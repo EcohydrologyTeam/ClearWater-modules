@@ -12,7 +12,7 @@ Source: v1 ``clearwater_modules/nsm1/constants.py`` ``AlgaeStaticVariables`` /
 the published consensus midpoint (see comment block below).
 """
 
-DEFAULTS: dict[str, float | int | bool] = {
+GROUP_DEFAULTS: dict[str, float | int | bool] = {
     # AWd/AWc/AWn/AWp/AWa: raw stoichiometric weights "per stoichiometric
     # unit". Concentration ratios are the *quotients* rda = AWd/AWa,
     # rca = AWc/AWa, rna = AWn/AWa, rpa = AWp/AWa (mg-X per ug-Chla);
@@ -63,4 +63,35 @@ DEFAULTS: dict[str, float | int | bool] = {
     'vsap': 0.15,                   # m/d; algal settling velocity (v1/Bowie consensus; site-specific values via YAML override)
     'growth_rate_option': 1,        # selector: 1=Multiplicative, 2=Min, 3=Harmonic
     'light_limitation_option': 1,   # selector: 1=Half-Saturation, 2=Smith, 3=Steele
+
+    # --- Reserved per-group hooks (Step 2 HAB / Step 4 NSM2) --------------
+    # Inert in Step-1 Phase 1: no Process reads these yet, so a default-
+    # instantiated run is bit-identical to pre-refactor (plan Section 1.1).
+    # Step 2 wires the HAB hooks; Step 4 wires the silica hooks. The slots
+    # are reserved now so multi-group configs can be authored without a
+    # later YAML migration (multi-group spec Section 3.1, Appendix B).
+    'is_n_fixer': False,            # Step 2: cyano N-fixation flag
+    'crit_tin': 0.0,                # Step 2: mg-N/L; TIN threshold for N-fixation onset
+    'toxin_yield': 0.0,             # Step 2: ug-toxin / ug-Chla; intracellular toxin
+    't_opt': 20.0,                  # Step 2: deg C; optimal temperature (bell-curve T-response)
+    'kt1': 0.0,                     # Step 2: 1/deg C^2; below-optimum slope
+    'kt2': 0.0,                     # Step 2: 1/deg C^2; above-optimum slope
+    'photoinhibit_option': 0,       # Step 2: 0=off, 1=Steele-style, 2=Platt-Jassby
+    'is_buoyant': False,            # Step 2 (reservoir/3D only): buoyancy/migration flag
+    'si_limitation_option': 1,      # Step 4: 1=unlimited (Step 4 enables 2=Monod)
+    'KsSi': 0.03,                   # Step 4: mg-Si/L; ignored when si_limitation_option=1
+    'AWsi': 0.0,                    # Step 4: mg-Si per stoichiometric unit; ignored when si_limitation_option=1
+    'co2_limitation_option': 1,     # S4-3: 1=unlimited (f_CO2=1, bit-identical); 2=Monod f_CO2=[CO2*]/(KsCO2+[CO2*]). Requires use_pH_solver=True (needs [CO2*]).
+    'KsCO2': 0.0,                   # S4-3: mg-C/L; CO2 half-saturation for f_CO2. Default 0.0 -> f_CO2=1 even at option=2 (inert until a calibrated value is set). FIXME(s4-3-review): source a literature default before enabling option=2.
 }
+
+# Optional per-group display labels (purely cosmetic; no kinetic effect).
+GROUP_LABEL_DEFAULTS: dict[int, str] = {
+    0: "phytoplankton",            # used when nal=1
+}
+
+# Back-compat alias. ``FloatingAlgae`` and the Nitrogen/Carbon/DOX/
+# Alkalinity consumers still import ``DEFAULTS``; keep it pointing at the
+# per-group template so Step-1 Phase 1 is a pure rename + additive
+# reserved slots with zero behavioral change at nal=1.
+DEFAULTS = GROUP_DEFAULTS

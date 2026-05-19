@@ -151,6 +151,11 @@ class FloatingAlgae(Process):
     # ALGAE_DEFAULTS dict every subsequent instance reads.
     DEFAULTS: dict[str, float | int | bool] = {}
 
+    # Step-1 multi-group: the xarray dim name a >1-group instance stores
+    # per-group numeric parameters on. BenthicAlgae overrides this with
+    # ``"balgae_group"`` and reuses the same resolver.
+    _GROUP_DIM: str = "algae_group"
+
     # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
     # surface FloatingAlgae exposes via the opportunistic-write loop in
     # ``run``. Each name maps to a ``self.<name>`` cache attribute set
@@ -202,7 +207,8 @@ class FloatingAlgae(Process):
 
     def __init__(
         self,
-        parameters: dict | None = None,
+        parameters: dict | list[dict] | None = None,
+        nal: int = 1,
         time_step: timedelta = timedelta(minutes=5),
         settling_velocity: float | None = None,
         repiration_rate: float | None = None,
@@ -270,17 +276,15 @@ class FloatingAlgae(Process):
             composed["h2"] = POM_DEFAULTS["h2"]
             type(self).DEFAULTS = composed
 
-        user_params = parameters or {}
-        unknown_keys = set(user_params) - set(self.DEFAULTS)
-        for key in sorted(unknown_keys):
-            logger.warning(
-                "FloatingAlgae: unknown parameter %r in 'parameters' dict; "
-                "ignoring (not in ALGAE_DEFAULTS).",
-                key,
-            )
-        merged = {**self.DEFAULTS, **user_params}
-        for k, v in merged.items():
-            setattr(self, k, v)
+        # --- Step-1 Phase 2/4: per-group parameter resolution ---
+        # Extracted to ``_resolve_group_params`` so BenthicAlgae can
+        # pre-resolve with its own group dim (``balgae_group``) before
+        # ``FloatingAlgae.__init__`` runs. The guard prevents this
+        # scalar/DataArray setattr from clobbering a subclass's already
+        # resolved per-group attributes.
+        if not hasattr(self, "group_params"):
+            self._resolve_group_params(parameters, nal)
+        user_params = self._group0_overrides
 
         # Inline partitioning defaults that come from non-algae v3 groups.
         for k, v in _FDP_DEFAULTS.items():
@@ -379,6 +383,68 @@ class FloatingAlgae(Process):
 
         Process.__init__(self, time_step)
 
+    def _resolve_group_params(self, parameters, ngroups: int) -> None:
+        """Resolve per-group parameters onto the instance.
+
+        ``parameters`` is the legacy flat dict (single group, or broadcast
+        to all groups) or a list of per-group override dicts.
+        ``self.group_params`` is the length-``ngroups`` list of merged
+        dicts. ``ngroups == 1`` takes the *exact* pre-refactor scalar path
+        (the spec-sanctioned "exact-shape preservation when nal=1"
+        mitigation, multi-group spec Section 7), so the single-group
+        trajectory is bit-identical to the terminal gold-standard baseline
+        (plan Section 1.1). ``ngroups > 1`` stores each numeric parameter
+        as a ``self._GROUP_DIM``-dimensioned DataArray that xarray
+        broadcasts cell x group; the elementwise rate/limit/mortality math
+        is unchanged and broadcasts naturally. Selectors stay scalar (the
+        option ladders are not array-valued; per-group selectors are the
+        deferred xr.where follow-up).
+        """
+        self.nal = int(ngroups)
+        if isinstance(parameters, list):
+            group_overrides = [dict(p or {}) for p in parameters]
+        else:
+            group_overrides = [dict(parameters or {}) for _ in range(self.nal)]
+        if len(group_overrides) != self.nal:
+            raise ValueError(
+                f"{type(self).__name__}: parameters list length "
+                f"{len(group_overrides)} != group count {self.nal}"
+            )
+
+        all_override_keys = (
+            set().union(*group_overrides) if group_overrides else set()
+        )
+        for key in sorted(all_override_keys - set(self.DEFAULTS)):
+            logger.warning(
+                "%s: unknown parameter %r in 'parameters'; ignoring "
+                "(not in DEFAULTS).",
+                type(self).__name__, key,
+            )
+
+        self.group_params: list[dict] = [
+            {**self.DEFAULTS, **ov} for ov in group_overrides
+        ]
+        # group-0 overrides reproduce the pre-refactor behavior exactly
+        # at single-group; used by the _FDP fallback in __init__.
+        self._group0_overrides = group_overrides[0]
+
+        if self.nal == 1:
+            merged = self.group_params[0]
+            for k, v in merged.items():
+                setattr(self, k, v)
+        else:
+            # Per-group: every parameter -- including the growth/light
+            # selectors -- becomes a ``_GROUP_DIM``-dimensioned array.
+            # The rate_growth / limit_light option ladders handle a
+            # per-group selector via xr.where; the scalar nal=1 path
+            # above is byte-unchanged (bit-identical to the baseline).
+            for k in self.DEFAULTS:
+                values = [gp[k] for gp in self.group_params]
+                setattr(
+                    self, k,
+                    xr.DataArray(np.asarray(values), dims=self._GROUP_DIM),
+                )
+
     @ProcessFactory.register("floating_algae")
     @staticmethod
     def from_config(
@@ -432,6 +498,21 @@ class FloatingAlgae(Process):
             )
         depth = registry.get_at_time("depth", time)
         water_temperature = registry.get_at_time("water_temperature", time)
+        # S4-2 lagged silica coupling: the previous sub-step DSi (the
+        # Silica Process fires after the algae processes). Absent when
+        # use_silica=false -> None -> f_Si unused (the
+        # si_limitation_option=1 default also skips it) -> bit-identical.
+        self._lagged_dsi = (
+            registry.get_at_time("DSi", time) if "DSi" in registry else None
+        )
+        # S4-3 lagged CO2 coupling: previous sub-step [CO2*] from the
+        # Alkalinity carbonate solver (fires after algae). Absent when
+        # use_pH_solver=false -> None -> f_CO2 unused (the
+        # co2_limitation_option=1 default also skips it) -> bit-identical.
+        self._lagged_co2star = (
+            registry.get_at_time("CO2_star", time)
+            if "CO2_star" in registry else None
+        )
         # ``solar_radiation`` is total broadband shortwave (W/m^2). Algal
         # photosynthesis responds to photosynthetically active radiation
         # only, and ``KL`` (``light_limitation_constant``) is a PAR-scale
@@ -670,6 +751,161 @@ class FloatingAlgae(Process):
             - self.rate_settling(algae, depth)
         )
 
+    def _compute_f_si(self) -> ArrayLike:
+        """Per-group silica growth-limitation factor f_Si (S4-2).
+
+        ``FSi = DSi / (DSi + KsSi)`` capped at 1.0, with the Fortran
+        guard ``DSi+KsSi<=0 -> 0`` (NSM2 ``modAlgae``
+        ``AlgaeNutrientLimitation``). ``KsSi`` is the Step-1 reserved
+        per-group hook (≡ Fortran ``KsSip``; D-Si-2). ``DSi`` is the
+        previous sub-step value cached by ``run`` in
+        ``self._lagged_dsi`` (lagged coupling -- the Silica Process
+        fires after the algae processes). Returns ``1.0`` when DSi is
+        unavailable; the ``si_limitation_option`` gating in
+        ``rate_growth`` is what actually decides whether this is used.
+        """
+        dsi = getattr(self, "_lagged_dsi", None)
+        if dsi is None:
+            return 1.0
+        kssi = self.KsSi
+        denom = dsi + kssi
+        if (
+            isinstance(denom, xr.DataArray)
+            or isinstance(dsi, xr.DataArray)
+            or isinstance(kssi, xr.DataArray)
+        ):
+            f = xr.where(
+                denom <= 0.0,
+                0.0,
+                dsi / xr.where(denom <= 0.0, 1.0, denom),
+            )
+            return xr.where(f > 1.0, 1.0, f)
+        if denom <= 0.0:
+            return 0.0
+        f = dsi / denom
+        return 1.0 if f > 1.0 else f
+
+    def _compute_f_co2(self) -> ArrayLike:
+        """Per-group CO2 growth-limitation factor f_CO2 (S4-3, D-A-5).
+
+        ``f_CO2 = [CO2*] / ([CO2*] + KsCO2)`` capped at 1.0 (Monod;
+        same form as f_Si). ``[CO2*]`` (mg-C/L) is the previous
+        sub-step value cached by ``run`` in ``self._lagged_co2star``
+        (lagged -- the Alkalinity carbonate solver fires after the
+        algae processes). ``KsCO2`` is the reserved per-group hook
+        (default 0.0 -> f_CO2 == 1, inert even at
+        co2_limitation_option=2 until calibrated). Returns 1.0 when
+        [CO2*] is unavailable (solver off); the gating in
+        ``rate_growth`` decides whether this is used.
+        """
+        co2 = getattr(self, "_lagged_co2star", None)
+        if co2 is None:
+            return 1.0
+        ksco2 = self.KsCO2
+        denom = co2 + ksco2
+        if (
+            isinstance(denom, xr.DataArray)
+            or isinstance(co2, xr.DataArray)
+            or isinstance(ksco2, xr.DataArray)
+        ):
+            f = xr.where(
+                denom <= 0.0,
+                0.0,
+                co2 / xr.where(denom <= 0.0, 1.0, denom),
+            )
+            return xr.where(f > 1.0, 1.0, f)
+        if denom <= 0.0:
+            return 0.0
+        f = co2 / denom
+        return 1.0 if f > 1.0 else f
+
+    def _fold_extra_limiters(
+        self,
+        rate: ArrayLike,
+        growth_rate: ArrayLike,
+        lp: ArrayLike,
+        ln: ArrayLike,
+        ll: ArrayLike,
+    ) -> ArrayLike:
+        """Fold the gated Step-4 extra growth limiters (Si: D-Si-1;
+        CO2: D-A-5) into ``rate``, symmetric with N/P per
+        ``growth_rate_option``.
+
+        A group's factor binds ONLY where its ``*_limitation_option ==
+        2`` (it is neutralized to 1.0 elsewhere -- the exact no-op for
+        the multiplicative and min composes). When no group activates
+        Si or CO2 the input ``rate`` is returned unchanged ->
+        byte-identical -> bit-identical to 6c10f36. Reproduces the
+        S4-2 Si-only behavior exactly (extras = {f_Si}: mult x f_Si;
+        min(fN,fP,f_Si); 3-term harmonic). With both active: mult x
+        f_Si x f_CO2; min(fN,fP,f_Si,f_CO2); per-group n-term harmonic
+        (n = 2 + #active), selected via the explicit
+        neither/Si/CO2/both cases so a group with no active extra
+        keeps its original 2-term harmonic.
+        """
+        si_opt = getattr(self, "si_limitation_option", 1)
+        co2_opt = getattr(self, "co2_limitation_option", 1)
+        si_on = isinstance(si_opt, xr.DataArray) or si_opt != 1
+        co2_on = isinstance(co2_opt, xr.DataArray) or co2_opt != 1
+        if not (si_on or co2_on):
+            return rate
+
+        si_b = (si_opt == 2)
+        co2_b = (co2_opt == 2)
+        f_si = (
+            xr.where(si_b, self._compute_f_si(), 1.0) if si_on else 1.0
+        )
+        f_co2 = (
+            xr.where(co2_b, self._compute_f_co2(), 1.0) if co2_on else 1.0
+        )
+
+        mult = growth_rate * lp * ln * ll * f_si * f_co2
+
+        m = xr.where(lp > ln, ln, lp)
+        m = xr.where(f_si < m, f_si, m)
+        m = xr.where(f_co2 < m, f_co2, m)
+        lim = growth_rate * m * ll
+
+        # Harmonic: per-group variable-n. Safe-divide the extra terms
+        # (the bad-mask zeroes any cell where an *active* term is 0).
+        inv_si = xr.where(si_b, 1.0 / xr.where(f_si > 0.0, f_si, 1.0), 0.0)
+        inv_co2 = xr.where(
+            co2_b, 1.0 / xr.where(f_co2 > 0.0, f_co2, 1.0), 0.0
+        )
+        inv = 1.0 / ln + 1.0 / lp + inv_si + inv_co2
+        nterm = (
+            2.0
+            + xr.where(si_b, 1.0, 0.0)
+            + xr.where(co2_b, 1.0, 0.0)
+        )
+        bad = (
+            (ln == 0.0)
+            | (lp == 0.0)
+            | (si_b & (f_si == 0.0))
+            | (co2_b & (f_co2 == 0.0))
+        )
+        harm = xr.where(bad, 0, growth_rate * ll * nterm / inv)
+
+        opt = self.growth_rate_option
+        if isinstance(opt, xr.DataArray):
+            rate_x = xr.where(
+                opt == 1, mult, xr.where(opt == 2, lim, harm)
+            )
+        elif opt == 1:
+            rate_x = mult
+        elif opt == 2:
+            rate_x = lim
+        elif opt == 3:
+            rate_x = harm
+        else:
+            raise ValueError("Invalid growth rate option")
+
+        # Groups with NO active extra keep the original ``rate``
+        # (incl. their original 2-term harmonic); groups with >=1
+        # active extra use the folded rate.
+        any_extra = si_b | co2_b
+        return xr.where(any_extra, rate_x, rate)
+
     def rate_growth(
         self,
         algae: ArrayLike,
@@ -686,8 +922,40 @@ class FloatingAlgae(Process):
             self.growth_rate_correction,
         )
 
+        # Per-group selector (nal>1): the option is a per-group array;
+        # compute every candidate and select per group. The scalar
+        # nal=1 branches below are byte-unchanged (bit-identical).
+        if isinstance(self.growth_rate_option, xr.DataArray):
+            _opt = self.growth_rate_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2, 3}
+            if _bad:
+                raise ValueError(
+                    f"Invalid growth rate option(s): {sorted(_bad)}"
+                )
+            _mult = growth_rate * limit_phosphorus * limit_nitrogen * limit_light
+            _lim = xr.where(
+                limit_phosphorus > limit_nitrogen,
+                growth_rate * limit_nitrogen * limit_light,
+                growth_rate * limit_phosphorus * limit_light,
+            )
+            _harm_raw = (
+                growth_rate
+                * limit_light
+                * 2.0
+                / (1.0 / limit_nitrogen + 1.0 / limit_phosphorus)
+            )
+            _harm = xr.where(
+                (limit_nitrogen == 0.0) | (limit_phosphorus == 0.0),
+                0,
+                _harm_raw,
+            )
+            rate = xr.where(
+                _opt == 1, _mult, xr.where(_opt == 2, _lim, _harm)
+            )
         # Multiplicative
-        if self.growth_rate_option == 1:
+        elif self.growth_rate_option == 1:
             rate = growth_rate * limit_phosphorus * limit_nitrogen * limit_light
         # Limiting Nutrient
         elif self.growth_rate_option == 2:
@@ -717,6 +985,18 @@ class FloatingAlgae(Process):
             )
         else:
             raise ValueError("Invalid growth rate option")
+
+        # --- S4-2/S4-3 extra growth limiters (Si: D-Si-1; CO2: D-A-5),
+        # folded symmetric with N/P per growth_rate_option. Skipped
+        # entirely when no group activates option 2 -> ``rate`` is
+        # byte-unchanged -> bit-identical to 6c10f36. ---
+        rate = self._fold_extra_limiters(
+            rate,
+            growth_rate,
+            limit_phosphorus,
+            limit_nitrogen,
+            limit_light,
+        )
 
         result = rate * algae
         # Cache for downstream consumers (Q10 GS-rates pattern).
@@ -820,13 +1100,98 @@ class FloatingAlgae(Process):
     ) -> ArrayLike:
         """Compute the limiting light for floating algae."""
 
+        # Per-group selector (nal>1): compute every light-model
+        # candidate and select per group. Scalar nal=1 branches below
+        # are byte-unchanged (bit-identical).
+        if isinstance(self.light_limitation_option, xr.DataArray):
+            _opt = self.light_limitation_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2, 3}
+            if _bad:
+                raise ValueError(
+                    f"Invalid light limitation option(s): {sorted(_bad)}"
+                )
+            _rr1 = (
+                (1.0 / (self.light_attenuation_coefficient * depth))
+                * np.log(
+                    (self.light_limitation_constant + surface_light_intensity)
+                    / (
+                        self.light_limitation_constant
+                        + surface_light_intensity
+                        * np.exp(-(self.light_attenuation_coefficient * depth))
+                    )
+                )
+            )
+            _rr2 = xr.where(
+                abs(self.light_limitation_constant) < 1e-10,
+                1,
+                (
+                    (1.0 / (self.light_attenuation_coefficient * depth))
+                    * np.log(
+                        (
+                            surface_light_intensity / self.light_limitation_constant
+                            + (
+                                (
+                                    1.0
+                                    + (
+                                        surface_light_intensity
+                                        / self.light_limitation_constant
+                                    )
+                                    ** 2.0
+                                )
+                                ** 0.5
+                            )
+                        )
+                        / (
+                            surface_light_intensity
+                            * np.exp(-self.light_attenuation_coefficient * depth)
+                            / self.light_limitation_constant
+                            + (
+                                (
+                                    1.0
+                                    + (
+                                        surface_light_intensity
+                                        * np.exp(
+                                            -self.light_attenuation_coefficient * depth
+                                        )
+                                        / self.light_limitation_constant
+                                    )
+                                    ** 2.0
+                                )
+                                ** 0.5
+                            )
+                        )
+                    )
+                ),
+            )
+            _rr3 = xr.where(
+                abs(self.light_limitation_constant) < 1e-10,
+                0,
+                (
+                    (2.718 / (self.light_attenuation_coefficient * depth))
+                    * (
+                        np.exp(
+                            -surface_light_intensity
+                            / self.light_limitation_constant
+                            * np.exp(-self.light_attenuation_coefficient * depth)
+                        )
+                        - np.exp(
+                            -surface_light_intensity / self.light_limitation_constant
+                        )
+                    )
+                ),
+            )
+            raw_rate = xr.where(
+                _opt == 1, _rr1, xr.where(_opt == 2, _rr2, _rr3)
+            )
         # Half-saturation light limitation
         # Phase 9.A.1 audit F5: the ``np.log`` argument must be the
         # ratio (KL+PAR) / (KL+PAR*exp(-Ld)). The previous form split
         # numerator and denominator across the *  /  operators so the
         # log received only (KL+PAR), and the divisor multiplied the
         # final result instead of forming the log argument.
-        if self.light_limitation_option == 1:
+        elif self.light_limitation_option == 1:
             raw_rate = (
                 (1.0 / (self.light_attenuation_coefficient * depth))
                 * np.log(

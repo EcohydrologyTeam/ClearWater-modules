@@ -43,12 +43,12 @@ Where:
 * ``O2sat`` -- APHA / QUAL2E formulation; v1 lines 2901-2923. Requires
   ``T_water_K`` (Kelvin), ``pressure_mb`` (mb), and the empirical
   ``DOs_atm_alpha`` correction. The full APHA form is implemented (no
-  simpler approximation is used). **Fresh-water assumption (NSM1-DOX-F1,
-  spec C3):** the APHA *salinity* correction is intentionally omitted
-  (matches v1; exact for fresh water). DOsat is overstated for
-  brackish/marine water (~18% at 35 ppt); the salinity-corrected form
-  is a documented deferral (audit C6 / NSM2). ``run`` warns once if a
-  nonzero ``salinity`` is in the registry. See ``dox_sat_apha``.
+  simpler approximation is used). **Salinity correction (S4-2.5):** the
+  Benson & Krause salinity term is applied verbatim from NSM2 Fortran
+  ``modDOX.f90:114-116`` (≡ CE-QUAL-W2 ``SATO``), retiring the
+  NSM1-DOX-F1 / audit-C6 freshwater deferral by restoring NSM2
+  fidelity. ``salinity`` defaults to 0.0 (freshwater) ⇒ byte-unchanged
+  ⇒ bit-identical to 6c10f36. See ``dox_sat_apha``.
 * ``ron = 4.57`` -- v1 default ratio of O2 mass per N nitrified
   (= 2.0 * 32.0 / 14.0). Lives in ``DOX_DEFAULTS``.
 * ``roc = 32/12`` -- O2 mass per C oxidized. Lives in
@@ -129,6 +129,7 @@ from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
     clip_negative_state,
@@ -172,6 +173,7 @@ def _do_atm_alpha(t_water_c: ArrayLike) -> ArrayLike:
 def dox_sat_apha(
     t_water_c: ArrayLike,
     pressure_mb: ArrayLike,
+    salinity: ArrayLike = 0.0,
 ) -> ArrayLike:
     """Dissolved oxygen saturation concentration (mg-O2/L), APHA form.
 
@@ -180,20 +182,19 @@ def dox_sat_apha(
     correction multiplies by ``P_atm * (1 - p_wv/P_atm) * (1 - alpha *
     P_atm) / ((1 - p_wv) * (1 - alpha))``.
 
-    **Freshwater assumption (NSM1-DOX-F1, gold-standard spec C3).**
-    This is the **fresh-water** APHA saturation. The APHA salinity
-    correction term is intentionally **not** applied (matches v1; exact
-    for fresh water — multiplicative factor 1.0). For brackish/marine
-    water DOsat is overstated (~18% at 35 ppt salinity). CE-QUAL-W2
-    applies the APHA-exact salinity correction; the salinity-corrected
-    form is a documented deferral (audit C6 / NSM2 scope). ``DOX.run``
-    emits a one-time warning if a nonzero ``salinity`` is present in the
-    registry so brackish input cannot pass silently. No salinity input
-    is taken here by design.
+    **Salinity correction (S4-2.5).** The Benson & Krause salinity term
+    is applied VERBATIM from NSM2 Fortran ``modDOX.f90:114-116``
+    (``O2sat *= exp(-S*(0.017674 - 10.754/Tk + 2140.7/Tk^2))``;
+    identical to CE-QUAL-W2 ``SATO``). This **retires the NSM1-DOX-F1 /
+    audit-C6 deferral by restoring NSM2 fidelity** (a faithful port,
+    not a divergence). ``salinity`` defaults to 0.0; ``exp(-0*corr) ==
+    1.0`` exactly, so freshwater callers (and any caller not passing
+    salinity) are byte-unchanged -> bit-identical to 6c10f36.
 
     Args:
         t_water_c | deg C | water temperature.
         pressure_mb | mb | atmospheric pressure (use 1013.25 for sea level).
+        salinity | PSU | practical salinity (default 0.0 = freshwater).
 
     Returns:
         mg-O2/L | dissolved oxygen saturation concentration.
@@ -213,14 +214,23 @@ def dox_sat_apha(
     )
     dox_sat_uncorrected = np.exp(log_uncorrected)
 
-    # Pressure correction.
-    return (
+    # Pressure correction (freshwater O2sat).
+    o2sat_fresh = (
         dox_sat_uncorrected
         * pressure_atm
         * (1.0 - pwv_atm / pressure_atm)
         * (1.0 - alpha * pressure_atm)
         / ((1.0 - pwv_atm) * (1.0 - alpha))
     )
+
+    # S4-2.5: salinity correction (Benson & Krause), VERBATIM from NSM2
+    # Fortran modDOX.f90:114-116 -- retires the NSM1-DOX-F1 / audit-C6
+    # deferral by RESTORING NSM2 fidelity (not a divergence). Identical
+    # form in CE-QUAL-W2 ``SATO``. ``exp(-0 * corr) == 1.0`` exactly, so
+    # at the default ``salinity = 0`` this is byte-unchanged ->
+    # bit-identical to 6c10f36 (the S4-2.5 structural gate).
+    sal_correction = 0.017674 - 10.754 / t_k + 2140.7 / (t_k**2)
+    return o2sat_fresh * np.exp(-salinity * sal_correction)
 
 
 # ---------------------------------------------------------------------------
@@ -397,11 +407,10 @@ class DOX(Process):
         # opt-in (which would split this into source / sink halves).
         self.dox_rate: ArrayLike = 0.0
 
-        # NSM1-DOX-F1 (gold-standard spec C3): one-time warn-latch for
-        # the freshwater DO-saturation assumption (the APHA salinity
-        # correction is not applied; see ``dox_sat_apha`` docstring and
-        # audit C6). Tripped if a nonzero ``salinity`` is in the registry.
-        self._salinity_freshwater_warned: bool = False
+        # NSM1-DOX-F1 / audit-C6 RETIRED in S4-2.5: ``dox_sat_apha`` now
+        # applies the NSM2-Fortran-faithful Benson & Krause salinity
+        # correction (default salinity=0.0 -> byte-unchanged). The
+        # former freshwater-assumption warn-latch is removed.
 
         # NSM1-DOX-F2 (gold-standard spec C4): one-time warn-latch for
         # the silent-zero atmospheric-reaeration path
@@ -423,11 +432,13 @@ class DOX(Process):
         self.use_nitrogen: bool = False
         self.use_carbon: bool = False
         self.use_cbod: bool = False
+        self.use_methane_sulfide: bool = False
         self.floating_algae_process = None
         self.benthic_algae_process = None
         self.nitrogen_process = None
         self.carbon_process = None
         self.cbod_process = None
+        self.methane_sulfide_process = None
 
     @ProcessFactory.register("dox")
     @staticmethod
@@ -463,6 +474,17 @@ class DOX(Process):
         if model.has_process("CBOD"):
             self.use_cbod = True
             self.cbod_process = model.get_process("CBOD")
+        # S4-4: CH4/HS oxidation O2 demand. CH4/HxS are O2-equivalent
+        # (D-MS-2) so the cached oxidation rates ARE the O2 sink
+        # directly (no roc/ron-style stoichiometry). Absent process /
+        # use_CH4=use_HxS=False -> 0 -> bit-identical to 9e3d157.
+        self.use_methane_sulfide = False
+        self.methane_sulfide_process = None
+        if model.has_process("MethaneSulfide"):
+            self.use_methane_sulfide = True
+            self.methane_sulfide_process = model.get_process(
+                "MethaneSulfide"
+            )
 
     # ------------------------------------------------------------------
     # Per-source helpers (each returns mg-O2/L/d; missing siblings -> 0)
@@ -504,7 +526,7 @@ class DOX(Process):
         # ratio (0.04 mg-C/ug-Chla); Fortran ``modDOX.f90:135`` and v1
         # ``processes.py:2942-2959`` derive the ratio.
         rca = self.AWc / self.AWa
-        return (
+        return collapse_groups(
             ap_growth
             * rca
             * self.roc
@@ -527,7 +549,7 @@ class DOX(Process):
         # rca = AWc / AWa per Phase 9.B audit (Fortran modDOX.f90:136 +
         # v1 processes.py:2962-2977). Prior v3 used ``self.AWc`` directly.
         rca = self.AWc / self.AWa
-        return ap_resp * rca * self.roc
+        return collapse_groups(ap_resp * rca * self.roc)
 
     def _benthic_algae_growth_flux(self, depth: ArrayLike) -> ArrayLike:
         """Benthic-algae photosynthesis O2 source (mg/L/d). v1 ``DOX_AbGrowth``.
@@ -553,7 +575,7 @@ class DOX(Process):
         # ``modDOX.f90:143`` and v1 ``processes.py:3032-3054`` derive
         # the ratio.
         rcb = self.BWc / self.BWd
-        return (
+        return collapse_groups(
             (138.0 / 106.0 - 32.0 / 106.0 * ab_uptake_fr_nh4)
             * self.roc
             * rcb
@@ -577,7 +599,7 @@ class DOX(Process):
         # rcb = BWc / BWd per Phase 9.B audit (Fortran modDOX.f90:144 +
         # v1 processes.py:3057-3078). Prior v3 used ``self.BWc`` directly.
         rcb = self.BWc / self.BWd
-        return self.roc * rcb * ab_resp * self.Fb / depth
+        return collapse_groups(self.roc * rcb * ab_resp * self.Fb / depth)
 
     def _nitrification_flux(
         self,
@@ -629,6 +651,29 @@ class DOX(Process):
             return 0
         doc_dic = getattr(self.carbon_process, "doc_dic_oxidation_rate", 0)
         return self.roc * doc_dic
+
+    def _methane_sulfide_o2_sink(self) -> ArrayLike:
+        """CH4 + HS oxidation O2 sink (mg-O2/L/d). S4-4: CH4/HxS are
+        O2-equivalent (D-MS-2), so the MethaneSulfide-cached
+        ``ch4_oxidation_rate`` / ``hs_oxidation_rate`` ARE the O2
+        demand directly (no stoichiometric factor). 0 when the
+        MethaneSulfide process is absent or use_CH4=use_HxS=False ->
+        bit-identical to 9e3d157.
+        """
+        if not (
+            self.use_methane_sulfide
+            and self.methane_sulfide_process is not None
+        ):
+            return 0
+        ch4_ox = getattr(
+            self.methane_sulfide_process, "ch4_oxidation_rate", 0
+        )
+        hs_ox = getattr(
+            self.methane_sulfide_process, "hs_oxidation_rate", 0
+        )
+        return (ch4_ox if ch4_ox is not None else 0) + (
+            hs_ox if hs_ox is not None else 0
+        )
 
     def _cbod_oxidation_flux(self) -> ArrayLike:
         """CBOD oxidation O2 sink (mg/L/d). v1 ``DOX_CBOD_oxidation``.
@@ -727,27 +772,16 @@ class DOX(Process):
         else:
             pressure_mb = self.pressure_mb
 
-        # --- NSM1-DOX-F1 (spec C3): freshwater DO-saturation guard ---
-        # ``dox_sat_apha`` computes the *freshwater* APHA saturation (the
-        # salinity correction is intentionally omitted; matches v1 and is
-        # exact for fresh water, ~factor 1.0). If the registry carries a
-        # nonzero salinity, the freshwater assumption is violated and
-        # DOsat is overstated (~18% at 35 ppt). Warn once rather than let
-        # brackish input pass silently. The salinity-corrected APHA form
-        # is a documented deferral (audit C6 / NSM2 scope); no numeric
-        # change here for fresh water.
-        if not self._salinity_freshwater_warned and "salinity" in registry:
-            _sal = registry.get_at_time("salinity", time)
-            if bool(np.any(np.asarray(_sal) > 0.0)):
-                logger.warning(
-                    "DOX: nonzero 'salinity' present in the registry, but "
-                    "the APHA DO-saturation (dox_sat_apha) applies the "
-                    "FRESHWATER form only (no salinity correction; "
-                    "NSM1-DOX-F1 / audit C6, deferred). DOsat is "
-                    "overstated for brackish/marine water (~18%% at 35 "
-                    "ppt). This warning is emitted once per process."
-                )
-                self._salinity_freshwater_warned = True
+        # --- S4-2.5: salinity forcing (retires NSM1-DOX-F1 / audit-C6).
+        # ``dox_sat_apha`` now applies the NSM2-Fortran-faithful Benson &
+        # Krause salinity correction. Absent ``salinity`` -> 0.0
+        # (freshwater) -> exp(-0*corr)=1 -> byte-unchanged -> the prior
+        # freshwater behavior is preserved exactly; the one-time
+        # freshwater-assumption warning is no longer needed.
+        if "salinity" in registry:
+            salinity = registry.get_at_time("salinity", time)
+        else:
+            salinity = 0.0
 
         # --- Fused rate composition (pattern B) ---
         delta_dox, rate, components = self._change_with_components(
@@ -756,6 +790,7 @@ class DOX(Process):
             depth=depth,
             ammonium=ammonium,
             pressure_mb=pressure_mb,
+            salinity=salinity,
         )
 
         # --- Cache step-scoped rates on ``self.<name>`` (pattern F) ---
@@ -801,6 +836,7 @@ class DOX(Process):
         depth: ArrayLike,
         ammonium: ArrayLike,
         pressure_mb: ArrayLike,
+        salinity: ArrayLike = 0.0,
     ) -> tuple[ArrayLike, ArrayLike, dict]:
         """Compute ``(delta_dox, rate, components)``.
 
@@ -817,8 +853,8 @@ class DOX(Process):
         on ``self.dox_rate`` for downstream debugging.
 
         """
-        # --- O2 saturation (APHA / Benson-Krause) ---
-        dox_sat = dox_sat_apha(t_water_c, pressure_mb)
+        # --- O2 saturation (APHA / Benson-Krause, S4-2.5 salinity) ---
+        dox_sat = dox_sat_apha(t_water_c, pressure_mb, salinity)
 
         # --- Effective reaeration coefficient ka_tc (1/d) ---
         # Mirrors the N2 fast path: when both menu options are
@@ -902,8 +938,12 @@ class DOX(Process):
         doc_sink   = sanitize_rate(self._doc_oxidation_flux())
         cbod_sink  = sanitize_rate(self._cbod_oxidation_flux())
         sod_sink   = sanitize_rate(self._sod_flux(t_water_c, depth, dox))
+        ms_sink    = sanitize_rate(self._methane_sulfide_o2_sink())
 
         # --- Net rate (mg/L/d). Mirrors v1 ``dDOXdt`` (line 3119) ---
+        # ``ms_sink`` (S4-4 CH4/HS oxidation) is 0 unless use_CH4/use_HxS
+        # and a MethaneSulfide process is wired -> the additional term
+        # is byte-0 at the default -> bit-identical to 9e3d157.
         rate = (
             atm_reaer
             + algal_grow
@@ -914,6 +954,7 @@ class DOX(Process):
             - doc_sink
             - cbod_sink
             - sod_sink
+            - ms_sink
         )
 
         # NaN/inf guard (final defense-in-depth, in addition to per-sub-flux

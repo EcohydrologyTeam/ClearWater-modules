@@ -2,7 +2,7 @@
 
 Originally captured 2026-05-13 against commit `186b5c4` ("Add v3 NSM1 pattern alignment specification") on branch `streaming`.
 
-**Active baseline: `6c10f36`** (terminal gold-standard baseline, re-baselined 2026-05-16, incorporating NSM1-CA-1, NSM1-SCI-N1, NSM1-SCI-A3 and NSM1-SCI-A2 — the trajectory-perturbing gate changes; the remaining gate items C2–C5 and D do not perturb the coupled-demo trajectory; see "Re-baseline log" below). The `3a8c188` (through SCI-A3), `b51df71` (CA-1+SCI-N1), `624ed7c` (CA-1 only) and `186b5c4` (pre-fix) artifacts are retained in the tree for auditability and are no longer the active reference.
+**Active baseline: `9e3d157`** (re-baselined 2026-05-18 for **NSM1-SCI-A1**, the S4-3 carbon-routed → N-flux algal/benthic alkalinity correction — Todd-signed-off; an **`alkalinity`-only** trajectory change, every other state variable bit-identical to `6c10f36`; the NSM1-CA-1 / NSM1-SCI-N1 precedent; see "Re-baseline log" below). `6c10f36` (CA-1+SCI-N1+SCI-A3+SCI-A2), `3a8c188`, `b51df71`, `624ed7c` and `186b5c4` artifacts are retained in the tree for auditability and are no longer the active reference.
 
 These artifacts are the **gold reference** for the zero-regression contract in `design/clearwater_modules_v3_nsm1_pattern_alignment_specification.md` §11. Every per-Process phase commit (Phase 1 through Phase 10) of the pattern-alignment work must reproduce them bit-identically when no `REGISTRY_DIAGNOSTICS` names are pre-registered.
 
@@ -10,7 +10,8 @@ These artifacts are the **gold reference** for the zero-regression contract in `
 
 | File | Purpose |
 |---|---|
-| `baseline_coupled_trajectory_6c10f36.nc` | **ACTIVE (terminal).** 4,320-substep coupled NSM1 demo trajectory at the NSM1-CA-1 + NSM1-SCI-N1 + NSM1-SCI-A3 + NSM1-SCI-A2 fixes. Same shape/contract as `186b5c4`; differs from `3a8c188` broadly (the SCI-A2 carbon-routing cascade). **Load-bearing for §11.2.** |
+| `baseline_coupled_trajectory_9e3d157.nc` | **ACTIVE.** 4,320-substep coupled NSM1 demo trajectory at S4-3 (NSM1-SCI-A1 N-flux algal/benthic alkalinity). Differs from `6c10f36` in **`alkalinity` only** (every other state variable bit-identical); same shape/contract. **Load-bearing for §11.2.** |
+| `baseline_coupled_trajectory_6c10f36.nc` | Superseded by `9e3d157` (NSM1-SCI-A1; `alkalinity`-only delta). Was the CA-1 + SCI-N1 + SCI-A3 + SCI-A2 terminal baseline. Retained for auditability. |
 | `baseline_coupled_trajectory_3a8c188.nc` | Superseded (through SCI-A3; encodes the SCI-A2 0.5 mortality-C mis-routing). 4,320-substep coupled NSM1 demo trajectory. Retained for auditability. |
 | `baseline_coupled_trajectory_b51df71.nc` | Superseded (CA-1+SCI-N1; encodes the SCI-A3 algae total-shortwave defect). 4,320-substep coupled NSM1 demo trajectory. Retained for auditability. |
 | `baseline_coupled_trajectory_624ed7c.nc` | Superseded (CA-1 only; encodes the SCI-N1 4× denitrification-alkalinity defect). Retained for auditability. |
@@ -59,6 +60,36 @@ Only when one of the following changes:
 Re-baselining is a separate, signed-off commit with its own short hash in the filenames. The old baseline files are not overwritten — they remain in the tree so the history of references is auditable.
 
 ## Re-baseline log
+
+### `9e3d157` — 2026-05-18 — NSM1-SCI-A1 (N-flux algal alkalinity; S4-3)
+
+Trigger: a deliberate kinetics correction (gold-standard spec C5 /
+NSM2 plan §4.B, Todd-signed-off 2026-05-18). Commit `9e3d157` (S4-3)
+reformulated the algal/benthic alkalinity term from the carbon-routed
+basis (shared by v1 **and** the NSM2 Fortran) to the nitrogen-flux
+basis (CE-QUAL-W2 `water-quality.f90:3150-3171` + Stumm & Morgan 1996
+Table 4.5), retiring the ~2% off-Redfield basis error deferred from
+the v3 1.0 gate.
+
+**`alkalinity`-only.** Parity of the post-`9e3d157` demo vs `6c10f36`:
+exactly one state variable diverges — `alkalinity` (21,600 cells,
+`max|diff| ≈ 0.349` mg-CaCO3/L over 4,320 substeps); every other
+variable is bit-identical. The S4-3 carbonate solver, `f_CO2`, and
+salinity paths are gated off by default and do not perturb the
+trajectory (the `use_pH_solver=false` / `*_limitation_option=1` /
+`salinity=0` defaults). This is the exact disposition of the
+NSM1-CA-1 (`624ed7c`) and NSM1-SCI-N1 precedents — each a deliberate
+alkalinity-only kinetics correction with a single-variable
+re-baseline.
+
+Two-commit workflow (the `624ed7c` → `d16a2ea` precedent): commit
+`9e3d157` is the fix (`test_baseline_parity_bit_identical` is red
+there, against the superseded `6c10f36`); this re-baseline commit
+adds `baseline_coupled_trajectory_9e3d157.nc` and repoints
+`check_baseline_parity.py` / `test_coupled_demo_parity.py`, turning
+it green. JUnit/Tier-1 XML sidecars are not regenerated (not
+load-bearing for §11.2; the trajectory `.nc` is the contract);
+`6c10f36` sidecars retained for reference.
 
 ### `6c10f36` — 2026-05-16 — NSM1-SCI-A2 (terminal gold-standard baseline)
 

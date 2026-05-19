@@ -240,3 +240,168 @@ def test_nsm1_default_yaml_declares_all_11_processes():
         "alkalinity",
     }
     assert process_names == expected
+
+
+# ---------------------------------------------------------------------------
+# Step-4 multi-pool organic-matter demo
+# ---------------------------------------------------------------------------
+
+
+_MULTIPOOL_STATES = {
+    "RPOC", "LPOC", "RDOC", "LDOC",
+    "RPON", "LPON", "DON",
+    "RPOP", "LPOP", "DOP",
+}
+_LUMPED_ORGANICS = {
+    "poc", "doc", "organic_nitrogen", "organic_phosphorus",
+}
+
+
+def test_default_initial_conditions_lumped_path_unchanged():
+    """``multipool_om=False`` (default) must be byte-for-byte the
+    pre-Step-4 lumped IC set: same keys, same values. This is the IC
+    side of the bit-identical 6c10f36 gate."""
+    ic = default_initial_conditions()
+    assert _LUMPED_ORGANICS.issubset(ic.keys())
+    assert not (_MULTIPOOL_STATES & set(ic.keys()))
+    assert float(ic["poc"].values[0]) == 4.0
+    assert float(ic["doc"].values[0]) == 1.0
+    assert float(ic["organic_nitrogen"].values[0]) == 1.726
+    assert float(ic["organic_phosphorus"].values[0]) == 0.24
+    assert float(ic["dic"].values[0]) == 1.0
+
+
+def test_multipool_initial_conditions_swaps_pools():
+    """``multipool_om=True`` swaps the four lumped organics for the ten
+    multi-pool states; per-pool ICs sum to the lumped totals; the
+    inorganic states are unchanged."""
+    ic = default_initial_conditions(multipool_om=True)
+
+    assert _MULTIPOOL_STATES.issubset(ic.keys())
+    assert not (_LUMPED_ORGANICS & set(ic.keys()))
+    # Inorganic + non-OM states retained.
+    for keep in ("dic", "tip", "ammonium", "nitrate", "pom", "cbod"):
+        assert keep in ic
+
+    v = lambda name: float(ic[name].values[0])  # noqa: E731
+    # Mass-comparable to the lumped demo (poc 4.0 + doc 1.0; orgN
+    # 1.726; orgP 0.24).
+    assert v("RPOC") + v("LPOC") == 4.0
+    assert v("RDOC") + v("LDOC") == 1.0
+    assert abs((v("RPON") + v("LPON") + v("DON")) - 1.726) < 1e-12
+    assert abs((v("RPOP") + v("LPOP") + v("DOP")) - 0.24) < 1e-12
+
+
+def test_build_nsm1_demo_multipool_run_60_substeps_stable():
+    """End-to-end coupled ``multipool_om=True`` demo: all three
+    pool-processes take the ``_run_multipool`` path, the ten new states
+    evolve, and every registry variable stays finite over a 5-hour
+    run."""
+    demo = build_nsm1_demo(multipool_om=True)
+    start = datetime(2026, 1, 1, 0, 0, 0)
+
+    # Snapshot the ten pools before running.
+    before = {n: demo.registry.get(n).copy() for n in _MULTIPOOL_STATES}
+
+    snaps = demo.run(start, n_steps=60, snapshot_every=60)
+
+    # All three pool-processes actually took the multipool branch.
+    by_type = {type(p).__name__: p for p in demo.processes}
+    assert by_type["Carbon"].multipool_om is True
+    assert by_type["Nitrogen"].multipool_om is True
+    assert by_type["Phosphorus"].multipool_om is True
+
+    # The lumped organics are absent; the ten pools are present.
+    assert _MULTIPOOL_STATES.issubset(set(demo.registry.keys()))
+    assert not (_LUMPED_ORGANICS & set(demo.registry.keys()))
+
+    # Every variable finite (NaN/Inf propagation guard).
+    for name in demo.registry.keys():
+        da = demo.registry.get(name)
+        assert np.isfinite(da.values).all(), (
+            f"Variable {name!r} non-finite after 60 multipool substeps"
+        )
+
+    # Kinetics genuinely active: at least one pool moved off its IC
+    # (hydrolysis/mineralization/algal coupling are all live here).
+    moved = any(
+        not np.array_equal(
+            demo.registry.get(n).values, before[n].values
+        )
+        for n in _MULTIPOOL_STATES
+    )
+    assert moved, "No multi-pool state evolved over 60 substeps"
+    assert len(snaps) == 1
+
+
+def test_build_nsm1_demo_multipool_two_group_seam_stable():
+    """Step-1<->Step-4 seam under REAL 2-group algae producers: a
+    coupled ``multipool_om=True`` demo with ``nal=2``/``nalb=2`` runs
+    finite, the algae states carry their group dims, and the ten
+    multi-pool states stay group-free (collapse_groups fans per-group
+    death into the pools correctly)."""
+    demo = build_nsm1_demo(multipool_om=True, nal=2, nalb=2)
+    start = datetime(2026, 1, 1, 0, 0, 0)
+
+    before = {n: demo.registry.get(n).copy() for n in _MULTIPOOL_STATES}
+    demo.run(start, n_steps=60)
+
+    # Real per-group producers: algae states keep their group dims.
+    assert "algae_group" in demo.registry.get("algae_floating").dims
+    assert "balgae_group" in demo.registry.get("benthic_algae").dims
+
+    for name in _MULTIPOOL_STATES:
+        da = demo.registry.get(name)
+        # The collapse seam must leave NO group dim on the pools.
+        assert "algae_group" not in da.dims
+        assert "balgae_group" not in da.dims
+        assert np.isfinite(da.values).all(), (
+            f"{name!r} non-finite after 60 two-group multipool substeps"
+        )
+
+    moved = any(
+        not np.array_equal(
+            demo.registry.get(n).values, before[n].values
+        )
+        for n in _MULTIPOOL_STATES
+    )
+    assert moved, "No multi-pool state evolved (2-group seam inert)"
+
+
+# ---------------------------------------------------------------------------
+# S4-2 silica demo
+# ---------------------------------------------------------------------------
+
+
+def test_build_nsm1_demo_use_silica_run_60_substeps_stable():
+    """Coupled use_silica=True demo: the Silica Process is in the firing
+    order, DSi/PBSi evolve, every variable stays finite over a 5-hour
+    run; use_silica=False -> Silica/DSi absent (bit-identical gating)."""
+    demo = build_nsm1_demo(use_silica=True)
+    start = datetime(2026, 1, 1, 0, 0, 0)
+
+    names = [type(p).__name__ for p in demo.processes]
+    assert "Silica" in names
+    # Silica fires after the OM consumers (Carbon/Phosphorus), before N2.
+    assert names.index("Silica") > names.index("Phosphorus")
+    assert names.index("Silica") < names.index("N2")
+
+    dsi0 = demo.registry.get("DSi").copy()
+    pbsi0 = demo.registry.get("PBSi").copy()
+    demo.run(start, n_steps=60)
+
+    for name in demo.registry.keys():
+        da = demo.registry.get(name)
+        assert np.isfinite(da.values).all(), (
+            f"{name!r} non-finite after 60 use_silica substeps"
+        )
+    # Reversible dissolution is active (DSi < Sis=40 -> PBSi -> DSi).
+    assert not np.array_equal(
+        demo.registry.get("PBSi").values, pbsi0.values
+    ), "PBSi did not evolve"
+
+    bare = build_nsm1_demo(use_silica=False)
+    bare_names = [type(p).__name__ for p in bare.processes]
+    assert "Silica" not in bare_names
+    assert "DSi" not in bare.registry.keys()
+    assert "PBSi" not in bare.registry.keys()

@@ -30,11 +30,18 @@ from .conftest import InMemoryRegistry
 
 
 # --- Independently hardcoded reference constants (no shared symbol). ---
-R_ALKAA = 14.0 / 106.0 / 12.0 / 1000.0   # eq/mg-C, NH4 photosynthesis
-R_ALKAN = 18.0 / 106.0 / 12.0 / 1000.0   # eq/mg-C, NO3 photosynthesis
-RCA_INTENSIVE = 40.0 / 1000.0            # CA-1: AWc/AWa = 0.04 mg-C/ug-Chla
 R_ALKDEN = 1.0 / 14.0 / 1000.0           # SCI-N1: 1 eq alkalinity / mol NO3-N
 EQ_TO_MG_CACO3 = 50000.0
+# NSM1-SCI-A1 (S4-3): algal alk on the N-FLUX basis (W2 / Stumm &
+# Morgan), replacing the carbon-routed rca term. Independently
+# hardcoded literals; the CA-1 intensive-vs-raw guard now applies to
+# rna = AWn/AWa.
+R_ALKN_NH4 = 14.0 / 16.0
+R_ALKN_NO3 = 18.0 / 16.0
+CACO3_PER_EQ_N = 50.044 / 14.00674
+AWN_RAW = 7.2
+AWA_RAW = 1000.0
+RNA_INTENSIVE = AWN_RAW / AWA_RAW        # 0.0072 mg-N/ug-Chla
 DT = timedelta(minutes=5)
 DT_DAYS = DT.total_seconds() / 86400.0
 
@@ -66,17 +73,21 @@ def test_ca1_scin1_joint_closed_system_alkalinity_balance():
 
     # --- Independent (v1-mirror) expectation, hardcoded literals ---
     # dAlk/dt = denit_source - algal_growth_sink + algal_resp_source
-    denit_source = R_ALKDEN * denit_flux * EQ_TO_MG_CACO3
+    denit_source = R_ALKDEN * denit_flux * EQ_TO_MG_CACO3  # SCI-N1 (unchanged)
+    # SCI-A1 N-flux algal terms (replace the carbon-routed rca terms).
     algal_growth_sink = (
-        (R_ALKAA * fnh4 - R_ALKAN * (1.0 - fnh4))
-        * ap_growth * RCA_INTENSIVE * EQ_TO_MG_CACO3
+        CACO3_PER_EQ_N
+        * (R_ALKN_NH4 * fnh4 - R_ALKN_NO3 * (1.0 - fnh4))
+        * RNA_INTENSIVE * ap_growth
     )
-    algal_resp_source = ap_resp * R_ALKAA * RCA_INTENSIVE * EQ_TO_MG_CACO3
+    algal_resp_source = (
+        CACO3_PER_EQ_N * R_ALKN_NH4 * RNA_INTENSIVE * ap_resp
+    )
     expected_rate = denit_source - algal_growth_sink + algal_resp_source
     expected_delta = expected_rate * DT_DAYS
 
-    # Pre-fix counterfactuals (must NOT match): CA-1 raw weight (rca=40,
-    # 1000x) and SCI-N1 4-eq (r_alkden=4/14/1000).
+    # Pre-fix / pre-SCI counterfactuals (must NOT match): CA-1-on-N
+    # raw weight (rna -> AWn, 1000x) and SCI-N1 4-eq (r_alkden 4x).
     raw_growth_sink = algal_growth_sink * 1000.0
     raw_resp_source = algal_resp_source * 1000.0
     fourx_denit = denit_source * 4.0

@@ -91,6 +91,53 @@ def khn2_tc(t_water_k: ArrayLike) -> ArrayLike:
     return 0.00065 * np.exp(1300.0 * (1.0 / t_water_k - 1.0 / 298.15))
 
 
+def khn2_tc_saline(
+    t_water_c: ArrayLike,
+    salinity: ArrayLike = 0.0,
+) -> ArrayLike:
+    """Salinity-corrected N2 Henry's-law constant (mol/L/atm).
+
+    S4-2.5b. Keeps the existing T-only Van't Hoff ``khn2_tc`` as the
+    S=0 limit (UNMODIFIED) and multiplies the Hamme & Emerson (2004)
+    multiplicative salting-out factor, exactly 1 at S=0::
+
+        Ks_N2(T,S) = exp( S * [ B0 + B1*Ts + B2*Ts^2 ] )
+            Ts = ln[ (298.15 - t_degC) / (273.15 + t_degC) ]
+            B0 = -7.44129e-3,  B1 = -8.02566e-3,  B2 = -1.46775e-2
+            S in PSU/permil
+
+    **Canonical extension beyond NSM2 (Tier-6 cross-check), and beyond
+    W2/QUAL2Kw/WASP** -- none of which carry an N2 gas-Henry path.
+    Weiss (1970) originated the Van't Hoff + Setschenow form for N2,
+    but Weiss (1970)'s own N2 Setschenow coefficients are not
+    recoverable to every digit from any open-access source; the N2
+    salting-out therefore adopts **Hamme & Emerson (2004)**, Deep-Sea
+    Res. I 51:1517-1528, Table 4 (the current oceanographic standard,
+    used by TEOS-10 GSW / gas_toolbox / marelac). This is a ratified
+    substitution flagged here and in the spec. Provenance + the
+    traceability problem + the Tier-6 anchor (500.885 umol/kg at
+    t=10 degC, S=35): ``design/s4_2_5b_weiss_salinity_research.md``
+    (Sec. 2, 4.2, 4.3).
+
+    ``salinity`` defaults to 0.0 (freshwater). ``exp(0.0) == 1.0`` and
+    ``x * 1.0 == x`` are IEEE-exact, so at the default ``salinity = 0``
+    the result is byte-identical to ``khn2_tc(_kelvin(t_water_c))`` ->
+    bit-identical to the terminal Phase-0 baseline (the S4-2.5b
+    structural gate; same discipline as the S4-2.5 DOX O2sat salinity
+    term).
+
+    Args:
+        t_water_c | degC | water temperature.
+        salinity  | PSU  | practical salinity (default 0.0 = freshwater).
+    """
+    kh_fresh = khn2_tc(_kelvin(t_water_c))
+    ts = np.log((298.15 - t_water_c) / (273.15 + t_water_c))
+    ks_n2 = np.exp(
+        salinity * (-7.44129e-3 - 8.02566e-3 * ts - 1.46775e-2 * ts**2)
+    )
+    return kh_fresh * ks_n2
+
+
 def pwv(t_water_k: ArrayLike) -> ArrayLike:
     """Partial pressure of water vapor (atm), empirical fit.
 
@@ -307,12 +354,22 @@ class N2(Process):
         else:
             pressure_mb = self.pressure_mb
 
+        # --- S4-2.5b: salinity forcing for the N2 Henry salting-out
+        # (Hamme & Emerson 2004). Absent ``salinity`` -> 0.0 ->
+        # khn2_tc_saline returns the T-only khn2_tc value byte-for-byte
+        # -> bit-identical. Same registry-read pattern as DOX S4-2.5.
+        if "salinity" in registry:
+            salinity = registry.get_at_time("salinity", time)
+        else:
+            salinity = 0.0
+
         # --- Fused rate composition (pattern B) ---
         rate, components = self._change_with_components(
             n2_state=n2_state,
             t_water_c=t_water_c,
             depth=depth,
             pressure_mb=pressure_mb,
+            salinity=salinity,
         )
 
         # --- Forward Euler integration (pattern C) ---
@@ -363,6 +420,7 @@ class N2(Process):
         t_water_c: ArrayLike,
         depth: ArrayLike,
         pressure_mb: ArrayLike,
+        salinity: ArrayLike = 0.0,
     ) -> tuple[ArrayLike, dict]:
         """Compute ``(rate, components)`` for N2 (without TDG; TDG is
         computed post-integrator-step in ``run`` because it depends on
@@ -379,8 +437,11 @@ class N2(Process):
         guard preserved verbatim.
         """
         # --- Henry's-law saturation ---
+        # S4-2.5b: salinity-corrected N2 Henry constant (Hamme & Emerson
+        # 2004 salting-out). salinity=0.0 -> byte-identical to the T-only
+        # khn2_tc(t_water_k) -> bit-identical at the freshwater default.
         t_water_k = _kelvin(t_water_c)
-        khn2 = khn2_tc(t_water_k)
+        khn2 = khn2_tc_saline(t_water_c, salinity)
         pwv_atm = pwv(t_water_k)
         n2_sat = n2sat_henry(khn2, pressure_mb, pwv_atm)
 

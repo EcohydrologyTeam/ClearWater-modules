@@ -5,10 +5,11 @@ import numpy as np
 import xarray as xr
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
-from clearwater_modules_v3.utils.numerics import clip_negative_state
+from clearwater_modules_v3.utils.numerics import clip_negative_state, sanitize_rate
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +307,194 @@ class Nitrogen(Process):
         if model_diagnostics is not None:
             self.diagnostics = model_diagnostics
 
+    def _run_multipool(self, time: datetime, registry: VariableRegistry) -> None:
+        """Step-4 NSM2 multi-pool organic nitrogen (RPON/LPON/DON).
+
+        Reached only when ``multipool_om=true`` (the ``run`` guard). The
+        legacy lumped NH4/NO3/OrgN body is byte-unchanged and never runs
+        here, so ``multipool_om=false`` stays bit-identical to 6c10f36.
+
+        NH4 and NO3 are computed exactly as the lumped path via
+        ``change_ammonium`` / ``change_nitrate`` with one substitution:
+        the single-pool OrgN->NH4 ammonification term is suppressed by
+        passing ``organic_nitrogen=0`` (so ``change_ammonium``'s
+        ``orgn_to_nh4`` source is exactly zero), and DON->NH4
+        mineralization (``don_min``) is added in its place. OrgN is
+        replaced by RPON/LPON/DON. There is no D2-style defect for N: a
+        single dissolved pool means no refractory/labile crossover is
+        possible. Constants come only from ``parameters/nitrogen.py``
+        (verbatim from ``design/nsm2_multipool_om_fortran_extraction.md``;
+        the multipool N theta = 1.02, distinct from the lumped
+        ``kon_theta=1.047``). The load-bearing cross-process flux caches
+        ``nitrification_flux_rate`` / ``denitrification_flux_rate`` (read
+        by DOX / Alkalinity / N2, and by Carbon for ``LDOC_Denit``) are
+        computed identically to the lumped path.
+        """
+        nitrate = registry.get_at_time("nitrate", time)
+        ammonium = registry.get_at_time("ammonium", time)
+        temperature = registry.get_at_time("water_temperature", time)
+        depth = registry.get_at_time("depth", time)
+        oxygen_dissolved = registry.get_at_time("oxygen_dissolved", time)
+        rpon = registry.get_at_time("RPON", time)
+        lpon = registry.get_at_time("LPON", time)
+        don = registry.get_at_time("DON", time)
+
+        zero_orgn = (
+            xr.zeros_like(ammonium) if hasattr(ammonium, "dims") else 0.0
+        )
+
+        # --- NH4 / NO3 budgets: identical to the lumped path except the
+        # single-pool ammonification is suppressed (organic_nitrogen=0)
+        # and replaced by DON mineralization below. ---
+        ammonium_rate_no_ammonification = self.change_ammonium(
+            nitrate,
+            ammonium,
+            temperature,
+            depth,
+            oxygen_dissolved,
+            organic_nitrogen=zero_orgn,
+        )
+        nitrate_rate = self.change_nitrate(
+            nitrate,
+            ammonium,
+            temperature,
+            depth,
+            oxygen_dissolved,
+        )
+
+        # Preserved cross-process flux caches (computed identically to
+        # the lumped _change_with_components; DOX / Alkalinity / N2 /
+        # Carbon-LDOC_Denit read these attribute names by getattr).
+        nitrification_flux = self.ammonium_nitrification(
+            ammonium, temperature, oxygen_dissolved
+        )
+        denitrification_flux = self.nitrate_denitrification(
+            oxygen_dissolved, self.KsOxdn, nitrate, temperature
+        )
+
+        # --- Multi-pool organic-N kinetics (mg-N/L/d) ---
+        krpon_tc = arrhenius_correction(
+            temperature, self.krpon_20, self.krpon_theta
+        )
+        klpon_tc = arrhenius_correction(
+            temperature, self.klpon_20, self.klpon_theta
+        )
+        kdon_tc = arrhenius_correction(
+            temperature, self.kdon_20, self.kdon_theta
+        )
+        f_oxmn = oxygen_dissolved / (self.KsOxmn + oxygen_dissolved)
+
+        rpon_hyd = krpon_tc * rpon            # -> DON
+        lpon_hyd = klpon_tc * lpon            # -> DON
+        don_min = f_oxmn * kdon_tc * don      # -> NH4 (ammonification analogue)
+        rpon_settling = self.vsr / depth * rpon
+        lpon_settling = self.vsl / depth * lpon
+
+        # Algal / benthic N death -> pool fan-out. The Step-1 caches
+        # already carry the *total* algal/benthic N death (the helpers
+        # collapse_groups over algae groups).
+        algal_n_death = (
+            self.organic_nitrogen_from_floating_algae_mortality()
+        )
+        balgae_n_death = (
+            self.organic_nitrogen_from_benthic_algae_mortality()
+        )
+        algae_don_res = 1.0 - self.Frponp - self.Flponp
+        benth_don_res = 1.0 - self.Frponb - self.Flponb
+        algae_rpon = self.Frponp * algal_n_death
+        algae_lpon = self.Flponp * algal_n_death
+        algae_don = algae_don_res * algal_n_death     # residual -> DON
+        benth_rpon = self.Frponb * balgae_n_death
+        benth_lpon = self.Flponb * balgae_n_death
+        benth_don = benth_don_res * balgae_n_death     # residual -> DON
+
+        # --- State rates ---
+        ammonium_rate = ammonium_rate_no_ammonification + don_min
+        d_rpon = algae_rpon + benth_rpon - rpon_hyd - rpon_settling
+        d_lpon = algae_lpon + benth_lpon - lpon_hyd - lpon_settling
+        d_don = (
+            algae_don + benth_don + rpon_hyd + lpon_hyd - don_min
+        )
+
+        ammonium_rate = sanitize_rate(ammonium_rate)
+        nitrate_rate = sanitize_rate(nitrate_rate)
+        d_rpon = sanitize_rate(d_rpon)
+        d_lpon = sanitize_rate(d_lpon)
+        d_don = sanitize_rate(d_don)
+
+        # --- Diagnostic caches. The two load-bearing names are bit-
+        # identical to the lumped path; orgn_hydrolysis/settling carry
+        # their multi-pool analogues (DON mineralization / particulate
+        # settling). ---
+        if self.use_floating_algae:
+            float_algae_growth = getattr(
+                self.floating_algae_process, "algal_growth_rate", 0
+            )
+        else:
+            float_algae_growth = 0
+        if self.use_benthic_algae:
+            benthic_algae_growth = getattr(
+                self.benthic_algae_process, "balgae_growth_rate", 0
+            )
+        else:
+            benthic_algae_growth = 0
+        components = {
+            "nitrification_flux_rate": nitrification_flux,
+            "denitrification_flux_rate": denitrification_flux,
+            "nh4_from_bed": self.ammonium_from_bed(
+                depth=depth, temperature=temperature
+            ),
+            "no3_from_bed_denit": self.nitrate_bed_denitrification(
+                depth, nitrate, temperature
+            ),
+            "orgn_hydrolysis_rate": sanitize_rate(don_min),
+            "orgn_settling_rate": sanitize_rate(
+                rpon_settling + lpon_settling
+            ),
+            "nh4_algal_growth_rate": (
+                self.ammonium_floating_growth()
+                + self.ammonium_benthic_growth()
+            ),
+            "no3_algal_growth_rate": (
+                self.nitrate_uptake_floating_algae(
+                    nitrate, ammonium, float_algae_growth
+                )
+                + self.nitrate_uptake_benthic_algae(
+                    nitrate, ammonium, benthic_algae_growth, depth
+                )
+            ),
+            "nh4_algal_resp_rate": self.ammonium_floating_respiration(),
+            "nh4_balgae_resp_rate": self.ammonium_benthic_respiration(),
+        }
+        for name in self.REGISTRY_DIAGNOSTICS:
+            setattr(self, name, components[name])
+
+        # --- Forward Euler, clip-with-log, persist ---
+        dt_days = self.time_step.total_seconds() / 86400.0
+        ammonium_new = clip_negative_state(
+            ammonium + ammonium_rate * dt_days, "ammonium", self.diagnostics
+        )
+        nitrate_new = clip_negative_state(
+            nitrate + nitrate_rate * dt_days, "nitrate", self.diagnostics
+        )
+        rpon_new = clip_negative_state(
+            rpon + d_rpon * dt_days, "RPON", self.diagnostics
+        )
+        lpon_new = clip_negative_state(
+            lpon + d_lpon * dt_days, "LPON", self.diagnostics
+        )
+        don_new = clip_negative_state(
+            don + d_don * dt_days, "DON", self.diagnostics
+        )
+        registry.set_at_time("ammonium", time, ammonium_new)
+        registry.set_at_time("nitrate", time, nitrate_new)
+        registry.set_at_time("RPON", time, rpon_new)
+        registry.set_at_time("LPON", time, lpon_new)
+        registry.set_at_time("DON", time, don_new)
+        for name in self.REGISTRY_DIAGNOSTICS:
+            if name in registry:
+                registry.set_at_time(name, time, components[name])
+
     def run(self, time: datetime, registry: VariableRegistry) -> None:
         """Run the Nitrogen process for one time step.
 
@@ -327,6 +516,14 @@ class Nitrogen(Process):
         Alkalinity, and N2 already consume them via ``getattr`` and
         renaming would silently break sibling reads.
         """
+        # Step-4 multi-pool OM seam: when ``multipool_om`` is enabled the
+        # organic-N state is RPON/LPON/DON (NH4/NO3 unchanged) and the
+        # legacy lumped NH4/NO3/OrgN body below does not run. At the
+        # default ``multipool_om=false`` this guard is False and the
+        # existing body executes verbatim -> bit-identical to 6c10f36
+        # (Tier-2 gate, structural; same discipline as carbon 2a).
+        if getattr(self, "multipool_om", False):
+            return self._run_multipool(time, registry)
         # --- State and forcing reads (pattern A) ---
         nitrate = registry.get_at_time("nitrate", time)
         ammonium = registry.get_at_time("ammonium", time)
@@ -591,22 +788,22 @@ class Nitrogen(Process):
     def ammonium_floating_respiration(self) -> ArrayLike:
         if not self.use_floating_algae:
             return 0
-        return self.floating_algae_process.ammonium_respiration()
+        return collapse_groups(self.floating_algae_process.ammonium_respiration())
 
     def ammonium_benthic_respiration(self) -> ArrayLike:
         if not self.use_benthic_algae:
             return 0
-        return self.benthic_algae_process.ammonium_respiration()
+        return collapse_groups(self.benthic_algae_process.ammonium_respiration())
 
     def ammonium_floating_growth(self) -> ArrayLike:
         if not self.use_floating_algae:
             return 0
-        return self.floating_algae_process.ammonium_growth()
+        return collapse_groups(self.floating_algae_process.ammonium_growth())
 
     def ammonium_benthic_growth(self) -> ArrayLike:
         if not self.use_benthic_algae:
             return 0
-        return self.benthic_algae_process.ammonium_growth()
+        return collapse_groups(self.benthic_algae_process.ammonium_growth())
 
     def change_nitrate(
         self,
@@ -853,7 +1050,7 @@ class Nitrogen(Process):
 
         # rna = AWn / AWa (mg-N/ug-Chla).
         rna = self.floating_algae_nitrogen_weight / self.algal_chlorophyll
-        return rna * algea_growth_rate * algal_no3_uptake_fraction
+        return collapse_groups(rna * algea_growth_rate * algal_no3_uptake_fraction)
 
     def nitrate_uptake_benthic_algae(
         self,
@@ -918,7 +1115,9 @@ class Nitrogen(Process):
         # Fb from BenthicAlgae (default 0.9).
         fb = getattr(self.benthic_algae_process, "Fb", 0.9)
 
-        return balgae_no3_uptake_fraction * rnb * fb * algea_growth_rate / depth
+        return collapse_groups(
+            balgae_no3_uptake_fraction * rnb * fb * algea_growth_rate / depth
+        )
 
     def nitrification_inhibition(self, oxygen_dissolved: ArrayLike) -> ArrayLike:
         if not self.use_nitrate:
@@ -987,9 +1186,9 @@ class Nitrogen(Process):
         """
         if not self.use_floating_algae:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.floating_algae_process, "algal_orgn_from_mortality_rate", 0.0
-        )
+        ))
 
     def organic_nitrogen_from_benthic_algae_mortality(self) -> ArrayLike:
         """Benthic-algal-mortality OrgN source (mg-N/L/d). v1 ``AbDeath_OrgN``.
@@ -999,9 +1198,9 @@ class Nitrogen(Process):
         """
         if not self.use_benthic_algae:
             return 0.0
-        return getattr(
+        return collapse_groups(getattr(
             self.benthic_algae_process, "balgae_orgn_from_mortality_rate", 0.0
-        )
+        ))
 
     def change_organic_nitrogen(
         self,

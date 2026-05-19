@@ -12,10 +12,12 @@ v3 Process and this "v1-mirror" reference therefore do not share the
 constant or code path under test -- the structural defect that let
 CA-1 escape the existing parity suite.
 
-Acceptance (spec A1): floating-algae alkalinity flux at default
-stoichiometry is the intensive-ratio value (~9.172e-4 mg-CaCO3/L per
-5-min step under the synthetic bloom below), NOT the raw-weight value
-(~9.172e-1, exactly 1000x larger); benthic terms 100x; and a synthetic
+NSM1-SCI-A1 update (S4-3): the algal/benthic alkalinity term is now
+the N-FLUX value (W2 / Stumm & Morgan), a deliberate documented
+divergence from the retired carbon-routed CA-1 formula (the
+NSM1-SCI-N1 precedent). The CA-1 anti-regression is retained on the N
+basis -- the term must use the intensive ``rna = AWn/AWa`` /
+``rnb = BWn/BWd``, NOT the raw weight (1000x / 100x); a synthetic
 bloom does not trigger silent negative-clip events.
 """
 from __future__ import annotations
@@ -46,6 +48,21 @@ RCA_INTENSIVE = AWC_RAW / AWA_RAW   # 0.04 mg-C/ug-Chla  (correct)
 RCB_INTENSIVE = BWC_RAW / BWD_RAW   # 0.40 mg-C/mg-D     (correct)
 EQ_TO_MG_CACO3 = 50000.0
 
+# --- NSM1-SCI-A1 (S4-3): the algal/benthic alkalinity term is now on
+# the N-FLUX basis (W2 water-quality.f90:3150-3171 + Stumm & Morgan
+# 1996 Table 4.5), a deliberate documented divergence from the retired
+# carbon-routed v1/Fortran formula (the NSM1-SCI-N1 precedent). The
+# CA-1 intensive-vs-raw concern now applies to the intensive N ratio
+# ``rna = AWn/AWa`` (``rnb = BWn/BWd``). Independently hardcoded
+# literals (non-shared-path contract preserved). ---
+R_ALKN_NH4 = 14.0 / 16.0            # eq-alk/mol-N, NH4 uptake (sink) / resp (source)
+R_ALKN_NO3 = 18.0 / 16.0            # eq-alk/mol-N, NO3 uptake (source)
+CACO3_PER_EQ_N = 50.044 / 14.00674  # (mg-CaCO3/eq)/(mg-N/mol-N)
+AWN_RAW = 7.2     # mg-N per stoichiometric unit (floating)
+BWN_RAW = 7.2     # mg-N per stoichiometric unit (benthic)
+RNA_INTENSIVE = AWN_RAW / AWA_RAW   # 0.0072 mg-N/ug-Chla (correct)
+RNB_INTENSIVE = BWN_RAW / BWD_RAW   # 0.072  mg-N/mg-D    (correct)
+
 DT = timedelta(minutes=5)
 DT_DAYS = DT.total_seconds() / 86400.0
 
@@ -75,31 +92,40 @@ def _registry(alk0: float) -> InMemoryRegistry:
 
 
 def test_ca1_floating_growth_uses_intensive_ratio_not_raw_weight():
-    """Synthetic bloom: ApGrowth = 12 ug-Chla/L/d, all-NH4 uptake.
+    """NSM1-SCI-A1 (N-flux) + the CA-1 intensive-vs-raw guard.
 
-    Intensive ratio  -> flux ~ 9.172e-4 mg-CaCO3/L per 5-min step.
-    Raw weight (bug)  -> flux ~ 9.172e-1 (exactly 1000x larger).
+    Synthetic bloom: ApGrowth = 12 ug-Chla/L/d, all-NH4 uptake. The
+    algal alkalinity term is the SCI-A1 N-flux value (a deliberate
+    divergence from the retired carbon-routed CA-1 formula -- the
+    NSM1-SCI-N1 precedent). The CA-1 anti-regression survives on the
+    N basis: it must use the intensive ``rna = AWn/AWa``, NOT the raw
+    weight ``AWn`` (a 1000x error).
     """
     ap_growth = 12.0
     fnh4 = 1.0
 
-    # Independently computed expectation (v1-mirror, hardcoded literals).
+    # Independently computed SCI-A1 expectation (non-shared-path
+    # literals: W2 / Stumm & Morgan N-flux convention).
     expected_rate = (
-        (R_ALKAA * fnh4 - R_ALKAN * (1.0 - fnh4))
+        CACO3_PER_EQ_N
+        * (R_ALKN_NH4 * fnh4 - R_ALKN_NO3 * (1.0 - fnh4))
+        * RNA_INTENSIVE
         * ap_growth
-        * RCA_INTENSIVE
-        * EQ_TO_MG_CACO3
     )
     raw_weight_rate = (
-        (R_ALKAA * fnh4 - R_ALKAN * (1.0 - fnh4))
+        CACO3_PER_EQ_N
+        * (R_ALKN_NH4 * fnh4 - R_ALKN_NO3 * (1.0 - fnh4))
+        * AWN_RAW            # the CA-1 defect on the N basis: raw, not AWn/AWa
         * ap_growth
-        * AWC_RAW            # the pre-fix defect: raw weight, not AWc/AWa
-        * EQ_TO_MG_CACO3
     )
-    # Sanity on the spec's stated magnitudes (spec A1: "~9.172e-4 ...
-    # not 9.172e-1"; the precise check is the rtol=1e-12 assert below).
+    # ~9.38e-4 mg-CaCO3/L per 5-min step (~2% above the retired
+    # carbon-routed 9.172e-4 -- the documented off-Redfield basis
+    # correction). Precise check is the rtol=1e-9 assert below
+    # (1e-9, not 1e-12: the independent N-flux reference's operand
+    # order differs from the implementation -> float-reassociation
+    # noise ~1e-12; this is the non-shared-path contract).
     np.testing.assert_allclose(
-        abs(expected_rate * DT_DAYS), 9.172e-4, rtol=1e-3
+        abs(expected_rate * DT_DAYS), 9.38e-4, rtol=2e-2
     )
     np.testing.assert_allclose(raw_weight_rate, 1000.0 * expected_rate,
                                rtol=1e-12)
@@ -117,7 +143,7 @@ def test_ca1_floating_growth_uses_intensive_ratio_not_raw_weight():
     alk.run(datetime(2026, 5, 16), reg)
 
     flux = np.asarray(alk.alk_algal_growth_rate)
-    np.testing.assert_allclose(flux, expected_rate, rtol=1e-12)
+    np.testing.assert_allclose(flux, expected_rate, rtol=1e-9)
     # Hard anti-regression: must NOT be the raw-weight (1000x) value.
     assert np.all(np.abs(flux - raw_weight_rate) > 1.0)
 
@@ -125,12 +151,13 @@ def test_ca1_floating_growth_uses_intensive_ratio_not_raw_weight():
     # over one 5-min step, NOT ~9.172e-1.
     alk_final = np.asarray(reg.get_at_time("alkalinity", datetime(2026, 5, 16)))
     delta = alk_final - 100.0
-    np.testing.assert_allclose(delta, -expected_rate * DT_DAYS, rtol=1e-12)
+    np.testing.assert_allclose(delta, -expected_rate * DT_DAYS, rtol=1e-9)
     assert np.all(np.abs(delta) < 1.0e-2)  # pre-fix would be ~0.92
 
 
 def test_ca1_benthic_growth_uses_intensive_ratio_not_raw_weight():
-    """Benthic coupling uses rcb = BWc/BWd (100x anti-regression)."""
+    """SCI-A1 N-flux benthic term; CA-1 anti-regression on the N
+    basis uses rnb = BWn/BWd (100x), not raw BWn."""
     ab_growth = 5.0  # g-D/m^2/d
     fnh4 = 1.0
     fb = 0.9
@@ -138,19 +165,19 @@ def test_ca1_benthic_growth_uses_intensive_ratio_not_raw_weight():
 
     expected_rate = (
         (1.0 / depth)
-        * (R_ALKBA * fnh4 - R_ALKAN * (1.0 - fnh4))
+        * CACO3_PER_EQ_N
+        * (R_ALKN_NH4 * fnh4 - R_ALKN_NO3 * (1.0 - fnh4))
+        * RNB_INTENSIVE
         * ab_growth
         * fb
-        * RCB_INTENSIVE
-        * EQ_TO_MG_CACO3
     )
     raw_weight_rate = (
         (1.0 / depth)
-        * (R_ALKBA * fnh4 - R_ALKAN * (1.0 - fnh4))
+        * CACO3_PER_EQ_N
+        * (R_ALKN_NH4 * fnh4 - R_ALKN_NO3 * (1.0 - fnh4))
+        * BWN_RAW            # CA-1 defect on the N basis: raw, not BWn/BWd
         * ab_growth
         * fb
-        * BWC_RAW            # pre-fix defect
-        * EQ_TO_MG_CACO3
     )
     np.testing.assert_allclose(raw_weight_rate, 100.0 * expected_rate,
                                rtol=1e-12)
@@ -168,7 +195,7 @@ def test_ca1_benthic_growth_uses_intensive_ratio_not_raw_weight():
     alk.run(datetime(2026, 5, 16), reg)
 
     flux = np.asarray(alk.alk_benthic_algae_growth_rate)
-    np.testing.assert_allclose(flux, expected_rate, rtol=1e-12)
+    np.testing.assert_allclose(flux, expected_rate, rtol=1e-9)
     assert np.all(np.abs(flux - raw_weight_rate) > 1.0)
 
 

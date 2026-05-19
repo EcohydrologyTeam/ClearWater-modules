@@ -91,6 +91,22 @@ V1_ALGAL_RESP_REFERENCE = np.array([
     0.0220125786163522,
 ])
 
+# NSM1-SCI-A1 (S4-3): the algal alkalinity term is reformulated from
+# the carbon-routed basis (the V1_ALGAL_* references above) to the
+# N-FLUX basis (W2 water-quality.f90:3150-3171 + Stumm & Morgan 1996
+# Table 4.5). This is a DELIBERATE documented divergence from v1 --
+# the exact disposition as the SCI-N1 denitrification divergence in
+# this file. The algal-growth/respiration parity tests below now
+# assert the SCI-A1 N-flux value (computed from independently
+# hardcoded literals -- non-shared-path) and additionally assert it
+# diverges from the retained v1 carbon-routed reference.
+SCI_A1_R_ALKN_NH4 = 14.0 / 16.0
+SCI_A1_R_ALKN_NO3 = 18.0 / 16.0
+SCI_A1_CACO3_PER_EQ_N = 50.044 / 14.00674
+SCI_A1_AWN = 7.2       # mg-N per stoich unit
+SCI_A1_AWA = 1000.0    # ug-Chla per stoich unit
+SCI_A1_RNA = SCI_A1_AWN / SCI_A1_AWA   # 0.0072 mg-N/ug-Chla
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -232,13 +248,13 @@ def test_alk_denitrification_source_matches_v1(
 def test_alk_algal_growth_term_matches_v1(
     water_temp_5cell, depth_5cell, alk_5cell
 ):
-    """v3 ``alk_algal_growth_rate`` matches frozen v1 reference."""
-    algal_growth = xr.DataArray(
-        np.array([0.5, 0.6, 0.7, 0.8, 1.0]), dims="cell"
-    )
-    nh4_uptake_fr = xr.DataArray(
-        np.array([0.2, 0.4, 0.5, 0.6, 0.8]), dims="cell"
-    )
+    """v3 ``alk_algal_growth_rate`` is the NSM1-SCI-A1 N-flux value
+    (a deliberate documented divergence from the v1 carbon-routed
+    reference -- the SCI-N1 precedent)."""
+    g = np.array([0.5, 0.6, 0.7, 0.8, 1.0])
+    pn = np.array([0.2, 0.4, 0.5, 0.6, 0.8])
+    algal_growth = xr.DataArray(g, dims="cell")
+    nh4_uptake_fr = xr.DataArray(pn, dims="cell")
     mock_algae = _MockFloatingAlgae(
         algal_growth_rate=algal_growth,
         algal_respiration_rate=xr.zeros_like(algal_growth),
@@ -252,20 +268,30 @@ def test_alk_algal_growth_term_matches_v1(
     registry = _build_registry(alk_5cell, water_temp_5cell, depth_5cell)
     alk_proc.run(datetime(2026, 1, 1), registry)
 
-    np.testing.assert_allclose(
-        np.asarray(alk_proc.alk_algal_growth_rate),
-        V1_ALGAL_GROWTH_REFERENCE,
-        rtol=1e-6,
+    # SCI-A1 N-flux expectation (independently hardcoded literals).
+    expected = (
+        SCI_A1_CACO3_PER_EQ_N
+        * (SCI_A1_R_ALKN_NH4 * pn - SCI_A1_R_ALKN_NO3 * (1.0 - pn))
+        * SCI_A1_RNA
+        * g
     )
+    np.testing.assert_allclose(
+        np.asarray(alk_proc.alk_algal_growth_rate), expected, rtol=1e-9
+    )
+    # Deliberate divergence from the retired v1 carbon-routed basis.
+    assert not np.allclose(
+        expected, V1_ALGAL_GROWTH_REFERENCE, rtol=1e-3
+    ), "SCI-A1 must diverge from the v1 carbon-routed reference"
 
 
 def test_alk_algal_respiration_source_matches_v1(
     water_temp_5cell, depth_5cell, alk_5cell
 ):
-    """v3 ``alk_algal_respiration_rate`` matches frozen v1 reference."""
-    algal_respiration = xr.DataArray(
-        np.array([0.5, 0.6, 0.7, 0.8, 1.0]), dims="cell"
-    )
+    """v3 ``alk_algal_respiration_rate`` is the NSM1-SCI-A1 N-flux
+    value (deliberate documented divergence from the v1 carbon-routed
+    reference -- the SCI-N1 precedent)."""
+    rsp = np.array([0.5, 0.6, 0.7, 0.8, 1.0])
+    algal_respiration = xr.DataArray(rsp, dims="cell")
     mock_algae = _MockFloatingAlgae(
         algal_growth_rate=xr.zeros_like(algal_respiration),
         algal_respiration_rate=algal_respiration,
@@ -279,8 +305,15 @@ def test_alk_algal_respiration_source_matches_v1(
     registry = _build_registry(alk_5cell, water_temp_5cell, depth_5cell)
     alk_proc.run(datetime(2026, 1, 1), registry)
 
+    # SCI-A1 N-flux: respiration -> NH4 -> Alk source at r_alkn_nh4.
+    expected = (
+        SCI_A1_CACO3_PER_EQ_N * SCI_A1_R_ALKN_NH4 * SCI_A1_RNA * rsp
+    )
     np.testing.assert_allclose(
         np.asarray(alk_proc.alk_algal_respiration_rate),
-        V1_ALGAL_RESP_REFERENCE,
-        rtol=1e-6,
+        expected,
+        rtol=1e-9,
     )
+    assert not np.allclose(
+        expected, V1_ALGAL_RESP_REFERENCE, rtol=1e-3
+    ), "SCI-A1 must diverge from the v1 carbon-routed reference"

@@ -41,6 +41,7 @@ from clearwater_data.custom_types import ArrayLike
 from .floating_algae import FloatingAlgae
 
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
+from clearwater_modules_v3.utils.multigroup import collapse_groups
 from clearwater_modules_v3.utils.numerics import clip_negative_state
 
 
@@ -105,6 +106,11 @@ class BenthicAlgae(FloatingAlgae):
     # on first instantiation to avoid the v2 <-> v3 circular import.
     DEFAULTS: dict[str, float | int | bool] = {}
 
+    # Step-1 multi-group: benthic per-group parameters live on the
+    # ``balgae_group`` dim (independent of FloatingAlgae's
+    # ``algae_group``). Reuses ``FloatingAlgae._resolve_group_params``.
+    _GROUP_DIM: str = "balgae_group"
+
     # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
     # surface BenthicAlgae exposes via the opportunistic-write loop in
     # ``run``. Each name maps to a ``self.<name>`` cache attribute set
@@ -157,7 +163,8 @@ class BenthicAlgae(FloatingAlgae):
 
     def __init__(
         self,
-        parameters: dict | None = None,
+        parameters: dict | list[dict] | None = None,
+        nalb: int = 1,
         *args,
         density_michaelis_menton_constant: float | None = None,
         **kwargs,
@@ -210,22 +217,23 @@ class BenthicAlgae(FloatingAlgae):
                 ]
             type(self).DEFAULTS = composed
 
-        user_params = parameters or {}
-        unknown_keys = set(user_params) - set(self.DEFAULTS)
-        for key in sorted(unknown_keys):
-            logger.warning(
-                "BenthicAlgae: unknown parameter %r in 'parameters' dict; "
-                "ignoring (not in BALGAE_DEFAULTS).",
-                key,
-            )
-        merged = {**self.DEFAULTS, **user_params}
-        for k, v in merged.items():
-            setattr(self, k, v)
+        # Step-1 Phase 4: resolve per-group benthic parameters via the
+        # shared FloatingAlgae resolver, using the ``balgae_group`` dim
+        # (``_GROUP_DIM``). nalb==1 is the exact scalar path -- the
+        # coupled demo includes BenthicAlgae, so this stays bit-identical
+        # to the terminal gold-standard baseline (plan Section 1.1).
+        # This also fixes a pre-existing latent bug: BenthicAlgae used to
+        # merge ``parameters`` overrides here and then
+        # ``FloatingAlgae.__init__(parameters=None)`` reset every attr to
+        # the benthic DEFAULTS, silently discarding the overrides.
+        # Routing through ``_resolve_group_params`` (plus the guard in
+        # ``FloatingAlgae.__init__``) honors them.
+        self._resolve_group_params(parameters, nalb)
 
         # Inline partitioning / routing defaults from non-balgae groups.
         for k, v in _BENTHIC_FDP_DEFAULTS.items():
             if not hasattr(self, k):
-                setattr(self, k, user_params.get(k, v))
+                setattr(self, k, self._group0_overrides.get(k, v))
 
         # FloatingAlgae.__init__ does NOT take a `parameters` kwarg here;
         # we already applied the BALGAE_DEFAULTS merge above. Pass
@@ -253,6 +261,7 @@ class BenthicAlgae(FloatingAlgae):
         self.balgae_nh4_uptake_fraction: ArrayLike = 0.5
         self.balgae_orgn_from_mortality_rate: ArrayLike = 0.0
         self.balgae_orgp_from_mortality_rate: ArrayLike = 0.0
+        self.balgae_si_from_mortality_rate: ArrayLike = 0.0  # S4-2 D-Si-3; 0 at BWsi=0
         self.balgae_poc_from_mortality_rate: ArrayLike = 0.0
         self.balgae_doc_from_mortality_rate: ArrayLike = 0.0
         # Phase 3.5 inter-process coupling: POM consumer reads this
@@ -325,6 +334,21 @@ class BenthicAlgae(FloatingAlgae):
             )
         depth = registry.get_at_time("depth", time)
         water_temperature = registry.get_at_time("water_temperature", time)
+        # S4-2 lagged silica coupling: previous sub-step DSi (Silica
+        # fires after the algae processes). Absent when use_silica=false
+        # -> None -> f_Si unused (si_limitation_option=1 default also
+        # skips it) -> bit-identical.
+        self._lagged_dsi = (
+            registry.get_at_time("DSi", time) if "DSi" in registry else None
+        )
+        # S4-3 lagged CO2 coupling: previous sub-step [CO2*] from the
+        # Alkalinity carbonate solver. Absent when use_pH_solver=false
+        # -> None -> f_CO2 unused (co2_limitation_option=1 default also
+        # skips it) -> bit-identical.
+        self._lagged_co2star = (
+            registry.get_at_time("CO2_star", time)
+            if "CO2_star" in registry else None
+        )
         # ``solar_radiation`` is total broadband shortwave (W/m^2);
         # benthic photosynthesis responds to PAR and ``KLb`` is PAR-scale.
         # Convert at the process boundary (mirrors NSM1 v1 PAR = q_solar *
@@ -507,9 +531,18 @@ class BenthicAlgae(FloatingAlgae):
         fw = self.Fw
         fb = self.Fb
 
+        # S4-2 D-Si-3: benthic-algae Si mortality flux (mg-Si/L/d),
+        # same Fw*Fb/depth convention as orgn/orgp. rsib_si = BWsi/BWd
+        # uses the Step-1 reserved per-group hook ``BWsi`` (default 0.0
+        # -> this cache is 0 -> bit-identical to 6c10f36; the Silica
+        # Process is the only consumer). Documented v3 extension BEYOND
+        # the floating-only NSM2 Fortran modSilica.
+        rsib_si = self.BWsi / self.BWd  # mg-Si/mg-D
+
         self.balgae_death_rate = ab_death
         self.balgae_orgn_from_mortality_rate = rnb * fw * fb * ab_death / depth
         self.balgae_orgp_from_mortality_rate = rpb * fw * fb * ab_death / depth
+        self.balgae_si_from_mortality_rate = rsib_si * fw * fb * ab_death / depth
         self.balgae_poc_from_mortality_rate = (
             self.f_pocb * fb * fw * rcb * ab_death / depth
         )
@@ -561,9 +594,18 @@ class BenthicAlgae(FloatingAlgae):
         fw = self.Fw
         fb = self.Fb
 
+        # S4-2 D-Si-3: benthic-algae Si mortality flux (mg-Si/L/d),
+        # same Fw*Fb/depth convention as orgn/orgp. rsib_si = BWsi/BWd
+        # uses the Step-1 reserved per-group hook ``BWsi`` (default 0.0
+        # -> this cache is 0 -> bit-identical to 6c10f36; the Silica
+        # Process is the only consumer). Documented v3 extension BEYOND
+        # the floating-only NSM2 Fortran modSilica.
+        rsib_si = self.BWsi / self.BWd  # mg-Si/mg-D
+
         self.balgae_death_rate = ab_death
         self.balgae_orgn_from_mortality_rate = rnb * fw * fb * ab_death / depth
         self.balgae_orgp_from_mortality_rate = rpb * fw * fb * ab_death / depth
+        self.balgae_si_from_mortality_rate = rsib_si * fw * fb * ab_death / depth
         self.balgae_poc_from_mortality_rate = (
             self.f_pocb * fb * fw * rcb * ab_death / depth
         )
@@ -634,6 +676,62 @@ class BenthicAlgae(FloatingAlgae):
             - self.rate_respiration(algae, water_temperature)
         )
 
+    def _fold_extra_limiters(
+        self,
+        rate: ArrayLike,
+        growth_rate: ArrayLike,
+        lp: ArrayLike,
+        ln: ArrayLike,
+        ll: ArrayLike,
+        limit_density: ArrayLike,
+    ) -> ArrayLike:
+        """Benthic override of the Step-4 extra-limiter fold (Si:
+        D-Si-1; CO2: D-A-5). Benthic has 2 ``growth_rate_option``s
+        (1 multiplicative, 2 limiting-nutrient), the ``limit_density``
+        space factor, and no harmonic. A group's factor binds only
+        where its ``*_limitation_option == 2`` (neutral 1.0 elsewhere
+        -- the exact no-op for x / min). No active extra -> ``rate``
+        returned unchanged (bit-identical to 6c10f36); reproduces the
+        S4-2 benthic Si-only behavior exactly. Inherits
+        ``_compute_f_si`` / ``_compute_f_co2`` from FloatingAlgae.
+        """
+        si_opt = getattr(self, "si_limitation_option", 1)
+        co2_opt = getattr(self, "co2_limitation_option", 1)
+        si_on = isinstance(si_opt, xr.DataArray) or si_opt != 1
+        co2_on = isinstance(co2_opt, xr.DataArray) or co2_opt != 1
+        if not (si_on or co2_on):
+            return rate
+
+        si_b = (si_opt == 2)
+        co2_b = (co2_opt == 2)
+        f_si = (
+            xr.where(si_b, self._compute_f_si(), 1.0) if si_on else 1.0
+        )
+        f_co2 = (
+            xr.where(co2_b, self._compute_f_co2(), 1.0) if co2_on else 1.0
+        )
+
+        mult = (
+            growth_rate * lp * ln * ll * limit_density * f_si * f_co2
+        )
+        m = xr.where(lp > ln, ln, lp)
+        m = xr.where(f_si < m, f_si, m)
+        m = xr.where(f_co2 < m, f_co2, m)
+        lim = growth_rate * m * ll * limit_density
+
+        opt = self.growth_rate_option
+        if isinstance(opt, xr.DataArray):
+            rate_x = xr.where(opt == 1, mult, lim)
+        elif opt == 1:
+            rate_x = mult
+        elif opt == 2:
+            rate_x = lim
+        else:
+            raise ValueError("Invalid growth rate option")
+
+        any_extra = si_b | co2_b
+        return xr.where(any_extra, rate_x, rate)
+
     def rate_growth(
         self,
         algae: ArrayLike,
@@ -651,8 +749,33 @@ class BenthicAlgae(FloatingAlgae):
             self.growth_rate_correction,
         )
 
+        # Per-group selector (nalb>1): compute every candidate and
+        # select per group. Scalar nalb=1 branches below are
+        # byte-unchanged (bit-identical).
+        if isinstance(self.growth_rate_option, xr.DataArray):
+            _opt = self.growth_rate_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2}
+            if _bad:
+                raise ValueError(
+                    f"Invalid growth rate option(s): {sorted(_bad)}"
+                )
+            _mult = (
+                growth_rate
+                * limit_phosphorus
+                * limit_nitrogen
+                * limit_light
+                * limit_density
+            )
+            _lim = xr.where(
+                limit_phosphorus > limit_nitrogen,
+                growth_rate * limit_nitrogen * limit_light * limit_density,
+                growth_rate * limit_phosphorus * limit_light * limit_density,
+            )
+            rate = xr.where(_opt == 1, _mult, _lim)
         # Multiplicative
-        if self.growth_rate_option == 1:
+        elif self.growth_rate_option == 1:
             rate = (
                 growth_rate
                 * limit_phosphorus
@@ -669,6 +792,19 @@ class BenthicAlgae(FloatingAlgae):
             )
         else:
             raise ValueError("Invalid growth rate option")
+
+        # --- S4-2/S4-3 extra growth limiters (Si: D-Si-1; CO2: D-A-5),
+        # folded symmetric with N/P per growth_rate_option (benthic:
+        # 2 options + limit_density, no harmonic). Skipped when no
+        # group activates option 2 -> bit-identical to 6c10f36. ---
+        rate = self._fold_extra_limiters(
+            rate,
+            growth_rate,
+            limit_phosphorus,
+            limit_nitrogen,
+            limit_light,
+            limit_density,
+        )
 
         result = rate * algae
         # Cache for downstream consumers (Q10 GS-rates pattern).
@@ -712,8 +848,57 @@ class BenthicAlgae(FloatingAlgae):
 
         light_at_depth_coefficent = np.exp(-self.light_attenuation_coefficient * depth)
 
+        # Per-group selector (nalb>1): compute every light-model
+        # candidate and select per group. Scalar nalb=1 branches below
+        # are byte-unchanged (bit-identical).
+        if isinstance(self.light_limitation_option, xr.DataArray):
+            _opt = self.light_limitation_option
+            _bad = set(
+                int(v) for v in np.unique(np.asarray(_opt.values))
+            ) - {1, 2, 3}
+            if _bad:
+                raise ValueError(
+                    f"Invalid light limitation option(s): {sorted(_bad)}"
+                )
+            _rr1 = (
+                surface_light_intensity
+                * light_at_depth_coefficent
+                / (
+                    self.light_limitation_constant
+                    + surface_light_intensity * light_at_depth_coefficent
+                )
+            )
+            _rr2 = (
+                surface_light_intensity
+                * light_at_depth_coefficent
+                / (
+                    (
+                        self.light_limitation_constant**2
+                        + (surface_light_intensity * light_at_depth_coefficent) ** 2
+                    )
+                    ** 0.5
+                )
+            )
+            _rr3 = xr.where(
+                abs(self.light_limitation_constant) < 1e-10,
+                0,
+                (
+                    surface_light_intensity
+                    * light_at_depth_coefficent
+                    / self.light_limitation_constant
+                    * np.exp(
+                        1.0
+                        - surface_light_intensity
+                        * light_at_depth_coefficent
+                        / self.light_limitation_constant
+                    )
+                ),
+            )
+            raw_rate = xr.where(
+                _opt == 1, _rr1, xr.where(_opt == 2, _rr2, _rr3)
+            )
         # Half-saturation light limitation
-        if self.light_limitation_option == 1:
+        elif self.light_limitation_option == 1:
             raw_rate = (
                 surface_light_intensity
                 * light_at_depth_coefficent
@@ -772,8 +957,26 @@ class BenthicAlgae(FloatingAlgae):
         """Compute the limiting density for benthic algae.
 
         Matches v1 ``FSb(Ab, Ksb) = 1 - Ab / (Ab + Ksb)``.
+
+        Multi-group: benthic groups occupy the *same* bottom area, so
+        the space (density) limitation is a shared-per-cell resource and
+        uses the **total** benthic biomass across ``balgae_group``
+        (``collapse_groups``), not the per-group biomass. Using per-group
+        biomass would under-state crowding (each group would only "see"
+        its own biomass), breaking the group-additivity contract
+        (multi-group spec Tier 3; surfaced by the Phase-5 end-to-end
+        2-group-identical vs 1-group-doubled check). At ``nalb == 1``
+        there is no group dim and ``collapse_groups`` is the identity, so
+        this stays bit-identical to the single-group path (plan
+        Section 1.1). Independent per-group kinetics (growth/death/
+        respiration/light/nutrient) remain per-group; only this
+        shared-resource term is collapsed.
         """
-        limit_raw = 1.0 - (algae / (algae + self.density_michaelis_menton_constant))
+        total_algae = collapse_groups(algae)
+        limit_raw = 1.0 - (
+            total_algae
+            / (total_algae + self.density_michaelis_menton_constant)
+        )
         limit = xr.where(limit_raw > 1, 1, limit_raw)
         # Bug fix: x == np.nan is always False per IEEE 754. Use isnull.
         if isinstance(limit, xr.DataArray):

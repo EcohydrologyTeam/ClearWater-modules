@@ -87,6 +87,8 @@ from clearwater_modules_v3.processes.nitrogen import Nitrogen
 from clearwater_modules_v3.processes.pathogen import Pathogen
 from clearwater_modules_v3.processes.phosphorus import Phosphorus
 from clearwater_modules_v3.processes.pom import POM
+from clearwater_modules_v3.processes.silica import Silica
+from clearwater_modules_v3.processes.methane_sulfide import MethaneSulfide
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 # Default mesh dimension for the synthetic demo. Five cells matches the
@@ -155,7 +157,16 @@ def _da(values: list[float], dim: str = "cell") -> xr.DataArray:
     return xr.DataArray(np.asarray(values, dtype=float), dims=dim)
 
 
-def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.DataArray]:
+def default_initial_conditions(
+    n_cells: int = N_CELLS_DEFAULT,
+    nal: int = 1,
+    nalb: int = 1,
+    multipool_om: bool = False,
+    use_silica: bool = False,
+    salinity: float = 0.0,
+    use_CH4: bool = False,
+    use_HxS: bool = False,
+) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
     Values are physically reasonable for a mesotrophic stream and
@@ -164,23 +175,46 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
     cross-comparable. Forcings are encoded as cell-aligned constants so
     the demo can reuse the same registry plumbing as the state
     variables.
+
+    When ``multipool_om`` is True (Step-4 NSM2 multi-pool organic
+    matter), the four lumped organic states (``poc``, ``doc``,
+    ``organic_nitrogen``, ``organic_phosphorus``) are replaced by the
+    ten multi-pool states (RPOC/LPOC/RDOC/LDOC, RPON/LPON/DON,
+    RPOP/LPOP/DOP). The inorganic states (``dic``, ``tip``,
+    ``ammonium``, ``nitrate``) and every non-OM state/forcing are
+    unchanged. Per-pool ICs sum to the same totals as the lumped values
+    they replace, so the multipool demo is mass-comparable to the
+    lumped demo. ``poc`` is intentionally absent in multipool mode:
+    POM's ``if "poc" in registry`` POC->sediment source then degrades
+    to zero, which is the conservative (non-double-counting) behavior
+    given that RPOC/LPOC water-column settling is handled inside
+    ``Carbon._run_multipool`` and the Step-3<->Step-4 deposition
+    reconciliation is a deferred post-both adapter (S4-0 plan §5), not
+    S4-1 scope.
     """
 
     def const(value: float) -> xr.DataArray:
         return _da([value] * n_cells)
 
-    return {
+    def grouped(value: float, ngroups: int, group_dim: str) -> xr.DataArray:
+        """Per-group IC. ``ngroups == 1`` returns the exact ``(cell,)``
+        single-group array (bit-identical path); ``ngroups > 1`` returns
+        ``(cell, group_dim)`` with the value broadcast across groups."""
+        if ngroups == 1:
+            return const(value)
+        return xr.DataArray(
+            np.full((n_cells, ngroups), value, dtype=float),
+            dims=("cell", group_dim),
+        )
+
+    ic: dict[str, xr.DataArray] = {
         # --- Nitrogen ---
         "ammonium":           const(0.05),    # mg-N/L
         "nitrate":            const(5.0),     # mg-N/L
-        "organic_nitrogen":   const(1.726),   # mg-N/L
         "n2":                 const(1.0),     # mg-N/L
         # --- Phosphorus (canonical v3 name "tip") ---
         "tip":                const(0.07),    # mg-P/L
-        "organic_phosphorus": const(0.24),    # mg-P/L
         # --- Carbon ---
-        "poc":                const(4.0),     # mg-C/L
-        "doc":                const(1.0),     # mg-C/L
         "dic":                const(1.0),     # mg-C/L
         # --- Particulate organic matter ---
         "pom":                const(10.0),    # mg/L
@@ -193,14 +227,71 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
         # --- Alkalinity ---
         "alkalinity":         const(1.0),     # mg-CaCO3/L (small for visibility)
         # --- Algae ---
-        "algae_floating":     const(40.0),    # ug-Chla/L
-        "benthic_algae":      const(24.0),    # g-D/m^2
+        "algae_floating":     grouped(40.0, nal, "algae_group"),   # ug-Chla/L
+        "benthic_algae":      grouped(24.0, nalb, "balgae_group"), # g-D/m^2
         # --- Forcings ---
         "water_temperature":   const(20.0),    # deg C
         "depth":               const(1.5),     # m
         "solar_radiation":     const(250.0),   # W/m^2
         "atmospheric_pressure": const(1013.25), # mb
     }
+    if multipool_om:
+        # Step-4: ten multi-pool organic states replace the four lumped
+        # organics. Per-pool ICs sum to the lumped totals (organic-N
+        # 1.726 mg-N/L; organic-P 0.24 mg-P/L; POC 4.0 + DOC 1.0
+        # mg-C/L) so the multipool demo is mass-comparable to the
+        # lumped demo. Refractory-heavy splits reflect a mesotrophic
+        # stream's slowly-cycling organic pool.
+        ic.update({
+            # Carbon: RPOC+LPOC = 4.0; RDOC+LDOC = 1.0 (mg-C/L)
+            "RPOC": const(3.0),
+            "LPOC": const(1.0),
+            "RDOC": const(0.5),
+            "LDOC": const(0.5),
+            # Nitrogen: RPON+LPON+DON = 1.726 (mg-N/L)
+            "RPON": const(0.86),
+            "LPON": const(0.69),
+            "DON":  const(0.176),
+            # Phosphorus: RPOP+LPOP+DOP = 0.24 (mg-P/L)
+            "RPOP": const(0.12),
+            "LPOP": const(0.10),
+            "DOP":  const(0.02),
+        })
+    else:
+        ic.update({
+            "organic_nitrogen":   const(1.726),   # mg-N/L
+            "organic_phosphorus": const(0.24),    # mg-P/L
+            "poc":                const(4.0),     # mg-C/L
+            "doc":                const(1.0),     # mg-C/L
+        })
+    if use_silica:
+        # S4-2: DSi (dissolved available silica) + PBSi (particulate
+        # biogenic silica / opal). Reasonable mesotrophic-stream values
+        # (DSi well below the Sis=40 mg-Si/L saturation -> dissolution
+        # drives DSi up). Additive: coexist with the lumped/multipool
+        # organic states.
+        ic.update({
+            "DSi":  const(2.0),    # mg-Si/L
+            "PBSi": const(0.5),    # mg-Si/L
+        })
+    # S4-2.5: the model-wide salinity forcing (practical salinity, PSU)
+    # is registered ONLY for a brackish/estuary run (salinity != 0).
+    # Freshwater (the default) registers no `salinity` variable -> the
+    # trajectory variable set is unchanged -> bit-identical to 6c10f36
+    # (the use_silica / multipool_om feature-off discipline; DOX's
+    # ``"salinity" in registry`` else-0.0 fallback keeps the freshwater
+    # path byte-identical).
+    if salinity != 0.0:
+        ic["salinity"] = const(salinity)
+    # S4-4: CH4 / HxS registered ONLY when their flag is on (the
+    # feature-off-no-new-variable discipline -> bit-identical to
+    # 9e3d157 at the defaults). O2-equivalent mg-O2/L (D-MS-2);
+    # small mesotrophic-river values.
+    if use_CH4:
+        ic["CH4"] = const(0.1)    # mg-O2/L (O2-equivalent)
+    if use_HxS:
+        ic["HxS"] = const(0.05)   # mg-O2/L (O2-equivalent, total sulfide)
+    return ic
 
 
 def default_process_parameters() -> dict[str, dict[str, Any]]:
@@ -334,8 +425,17 @@ class Nsm1Demo:
 def build_nsm1_demo(
     time_step: timedelta = timedelta(minutes=5),
     n_cells: int = N_CELLS_DEFAULT,
+    nal: int = 1,
+    nalb: int = 1,
     initial_conditions: dict[str, xr.DataArray] | None = None,
     process_parameters: dict[str, dict[str, Any]] | None = None,
+    multipool_om: bool = False,
+    use_silica: bool = False,
+    salinity: float | None = None,
+    specific_conductance: float | None = None,
+    use_pH_solver: bool = False,
+    use_CH4: bool = False,
+    use_HxS: bool = False,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -362,6 +462,23 @@ def build_nsm1_demo(
             parameter-override dicts. Missing class names fall back to
             :func:`default_process_parameters`. Pass ``{"DOX": {}}``
             to disable the hydraulic-reaeration override.
+        multipool_om: When True, builds the Step-4 NSM2 multi-pool
+            organic-matter demo: ``multipool_om=True`` is merged into
+            the Carbon / Nitrogen / Phosphorus parameter dicts (so all
+            three take the ``_run_multipool`` path consistently), and
+            (unless ``initial_conditions`` is supplied explicitly) the
+            default ICs swap the four lumped organics for the ten
+            multi-pool states. Default False -> the verbatim lumped
+            demo, bit-identical to the 6c10f36 baseline.
+        use_silica: When True (S4-2), adds the ``Silica`` Process to
+            the firing order (after the OM consumers, before N2/DOX)
+            and (unless ``initial_conditions`` is supplied) registers
+            DSi/PBSi ICs. The per-group algal f_Si term still defaults
+            off via the reserved ``si_limitation_option=1`` hook, so a
+            bare ``use_silica=True`` demo perturbs the algal trajectory
+            only if a group sets ``si_limitation_option=2`` (and
+            ``AWsi``). Default False -> no Silica process, no DSi/PBSi,
+            bit-identical to 6c10f36.
 
     Returns:
         :class:`Nsm1Demo` with the populated registry, the 11 Process
@@ -370,10 +487,22 @@ def build_nsm1_demo(
     """
     # --- Registry ---
     registry = InMemoryRegistry()
+    # S4-2.5 both-configurable salinity (D-SAL-2): practical salinity
+    # (PSU) takes precedence; else convert specific conductance; else
+    # 0.0 (freshwater -> bit-identical).
+    from clearwater_modules_v3.utils.salinity import resolve_salinity
+    resolved_salinity = float(
+        resolve_salinity(salinity, specific_conductance)
+    )
     ic = (
         dict(initial_conditions)
         if initial_conditions is not None
-        else default_initial_conditions(n_cells=n_cells)
+        else default_initial_conditions(
+            n_cells=n_cells, nal=nal, nalb=nalb,
+            multipool_om=multipool_om, use_silica=use_silica,
+            salinity=resolved_salinity,
+            use_CH4=use_CH4, use_HxS=use_HxS,
+        )
     )
     for name, da in ic.items():
         registry.register(name, da)
@@ -387,9 +516,39 @@ def build_nsm1_demo(
         # semantics where the caller passes a complete parameter dict.
         base_params[k] = v
 
+    # Step-4: thread the global multipool_om flag into the three
+    # pool-processes consistently. Merged (not clobbered) so any
+    # caller-supplied Carbon/Nitrogen/Phosphorus params are preserved;
+    # an explicit caller multipool_om wins (``{**flag, **caller}``).
+    if multipool_om:
+        for proc in ("Carbon", "Nitrogen", "Phosphorus"):
+            base_params[proc] = {
+                "multipool_om": True,
+                **base_params.get(proc, {}),
+            }
+
+    # S4-3: thread the carbonate-solver flag. OFF (default) -> solver
+    # inert, no pH/[CO2*]/... variables -> non-`alkalinity` state
+    # bit-identical (the SCI-A1 `alkalinity` change is unconditional).
+    # ON -> Alkalinity runs the pH/speciation solver.
+    if use_pH_solver:
+        base_params["Alkalinity"] = {
+            "use_pH_solver": True,
+            **base_params.get("Alkalinity", {}),
+        }
+
+    # S4-4: thread the independent CH4/HxS flags into the
+    # MethaneSulfide process params (merged, caller wins).
+    if use_CH4 or use_HxS:
+        base_params["MethaneSulfide"] = {
+            "use_CH4": use_CH4,
+            "use_HxS": use_HxS,
+            **base_params.get("MethaneSulfide", {}),
+        }
+
     # --- Processes ---
-    floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], time_step=time_step)
-    benthic_algae  = BenthicAlgae(parameters=base_params["BenthicAlgae"],   time_step=time_step)
+    floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], nal=nal, time_step=time_step)
+    benthic_algae  = BenthicAlgae(parameters=base_params["BenthicAlgae"],   nalb=nalb, time_step=time_step)
     nitrogen       = Nitrogen(parameters=base_params["Nitrogen"],           time_step=time_step)
     phosphorus     = Phosphorus(parameters=base_params["Phosphorus"],       time_step=time_step)
     carbon         = Carbon(parameters=base_params["Carbon"],               time_step=time_step)
@@ -416,6 +575,31 @@ def build_nsm1_demo(
         pathogen,          # standalone
         alkalinity,        # consumes nitrogen + algae rates
     ]
+
+    # S4-2: the Silica Process consumes the algae per-group rate caches
+    # and updates DSi/PBSi. It fires after the OM consumers (Carbon /
+    # Phosphorus) and before N2 so the algae processes, which fire
+    # first, read the *previous* sub-step DSi (lagged f_Si coupling).
+    if use_silica:
+        silica = Silica(
+            parameters=base_params.get("Silica", {}), time_step=time_step
+        )
+        process_order.insert(
+            process_order.index(phosphorus) + 1, silica
+        )
+
+    # S4-4: MethaneSulfide fires AFTER Carbon, BEFORE DOX (§5 order):
+    # DOX consumes its O2-sink caches same-step; Carbon reads its
+    # ch4_oxidation_rate lagged (Carbon is earlier in the list). Only
+    # when use_CH4/use_HxS -> default off -> bit-identical to 9e3d157.
+    if use_CH4 or use_HxS:
+        methane_sulfide = MethaneSulfide(
+            parameters=base_params.get("MethaneSulfide", {}),
+            time_step=time_step,
+        )
+        process_order.insert(
+            process_order.index(carbon) + 1, methane_sulfide
+        )
 
     # --- Model stand-in + init_process wiring ---
     model = _DemoModel(process_order)
