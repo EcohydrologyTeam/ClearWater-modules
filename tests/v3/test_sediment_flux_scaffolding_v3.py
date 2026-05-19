@@ -186,12 +186,14 @@ def test_sedflux_run_publishes_present_symbols_only():
     assert "JNO3" not in reg  # absent symbol left untouched
 
 
-def test_sedflux_ditoro_run_requires_deposition_wiring():
-    """S3-1: SedFlux(ditoro).run with no deposition wired (S3-3
-    boundary) surfaces the contract ValueError, not a silent wrong
-    answer or crash. The demo path never runs SedFlux (still inert)."""
+def test_sedflux_ditoro_run_requires_multipool_om():
+    """Post-J-1: SedFlux(ditoro).run computes the live deposition
+    routing from the Step-4 multi-pool OM pools. If those pools are
+    missing from the registry (multipool_om=False or pre-Step-4
+    config), surface a clear RuntimeError directing the user to
+    enable multipool_om — not a silent wrong answer or generic crash."""
     reg = _FakeRegistry({"water_temperature": 20.0, "depth": 1.0,
                          "SOD": None})
-    with pytest.raises(ValueError, match="JPOC"):
+    with pytest.raises(RuntimeError, match="multi-pool OM"):
         SedFlux(parameters={"provider": "ditoro"},
                 time_step=TS).run(datetime(2026, 5, 17), reg)

@@ -362,7 +362,15 @@ class SedFlux(Process):
     #: NaN-masked on dry cells. Step-4 consumers read these flux symbols.
     output_variables: list[str] = list(SedimentFluxes.symbols())
 
-    DEFAULTS: dict[str, object] = {"provider": "parameterized"}
+    DEFAULTS: dict[str, object] = {
+        "provider": "parameterized",
+        # Process-level OM settling velocities used by the J-1 live
+        # deposition routing (extraction §4 / modSedFlux SedimentPOM).
+        # Canonical NSM2 modGlobalParam values; should match the Step-4
+        # carbon/nitrogen/phosphorus per-process ``vsl``/``vsr``.
+        "vsl": 0.01,    # m/d, labile particulate OM settling
+        "vsr": 0.01,    # m/d, refractory particulate OM settling
+    }
 
     def __init__(
         self,
@@ -377,6 +385,9 @@ class SedFlux(Process):
                 f"SedFlux: unknown provider {provider_name!r}; "
                 f"expected one of {sorted(_PROVIDERS)}."
             )
+        # Process-level params (kept on self, not passed to the provider).
+        self.vsl = float(user_params.pop("vsl", self.DEFAULTS["vsl"]))
+        self.vsr = float(user_params.pop("vsr", self.DEFAULTS["vsr"]))
         self.provider_name = provider_name
         self.provider: SedimentFluxProvider = _PROVIDERS[provider_name](**user_params)
 
@@ -418,17 +429,89 @@ class SedFlux(Process):
             if v in registry
         }
 
+        # J-1 live deposition routing: when the Di Toro provider is
+        # selected, compute JPOC/JPON/JPOP G1/G2/G3 from Step-4
+        # multi-pool OM (registry RPOC/LPOC/RPON/LPON/RPOP/LPOP) per
+        # extraction §4. The parameterized provider ignores deposition
+        # (spec §3.2) so the routing is skipped — keeps the
+        # parameterized path byte-unchanged.
+        deposition = None
+        if isinstance(self.provider, DiToroProvider):
+            deposition = self._compute_deposition_from_registry(registry, time)
+
         fluxes = self.provider.compute(
             overlying=overlying,
             water_temperature=water_temperature,
             depth=depth,
-            deposition=None,  # R6 deposition wiring is S3-1
+            deposition=deposition,
             time_step=self.time_step,
         )
 
         for symbol in SedimentFluxes.symbols():
             if symbol in registry:
                 registry.set_at_time(symbol, time, getattr(fluxes, symbol))
+
+    def _compute_deposition_from_registry(
+        self, registry: VariableRegistry, time: datetime,
+    ) -> dict:
+        """J-1 — route Step-4 multi-pool OM particulate settling to the
+        reactivity-class ``JPOC``/``JPON``/``JPOP`` G1/G2/G3 arrays the
+        Di Toro kernel consumes. Mirrors the Fortran ``SedimentPOM``
+        particulate block (extraction §4 / modSedFlux.f90:944-952):
+
+            JPOC[0] = vsl·FLPOC1·LPOC + vsr·FRPOC1·RPOC                (G1)
+            JPOC[1] = vsl·(1-FLPOC1)·LPOC + vsr·FRPOC2·RPOC            (G2)
+            JPOC[2] = vsr·(1-FRPOC1-FRPOC2)·RPOC                       (G3)
+
+        Analogous JPON (FLPON1/FRPON1/FRPON2) and JPOP. Labile
+        particulate contributes nothing to G3 (Fortran convention).
+
+        **Deferred to J-1b (flagged spec/source divergence).** The
+        Fortran additionally adds direct-to-bed contributions from
+        algae settling (``vsap·Ap``), CBOD sedimentation
+        (``ksbod_tc·CBOD/roc``), and benthic-algae death
+        (``BenthicDeath·(1-Fw)·rcb``). In Step-4 (§4.A) algal mortality
+        already routes through ``RPOC``/``LPOC``/``RPON``/``LPON``/``RPOP``/``LPOP``
+        via the multi-pool OM machinery — adding the additional direct
+        path here without first coordinating against Step-4's
+        mortality-routing intent would risk double-counting. J-1 ships
+        the unambiguous particulate path; J-1b reconciles the
+        algae/CBOD/benthic-algae paths against Step-4's design and
+        adds them if needed.
+        """
+        required = ("RPOC", "LPOC", "RPON", "LPON", "RPOP", "LPOP")
+        missing = [p for p in required if p not in registry]
+        if missing:
+            raise RuntimeError(
+                "SedFlux: J-1 live deposition routing requires the "
+                "Step-4 multi-pool OM pools in the registry "
+                f"(missing: {missing}). Enable ``multipool_om=True`` "
+                "on the Carbon/Nitrogen/Phosphorus processes, or pass "
+                "routed ``deposition={'JPOC','JPON','JPOP'}`` "
+                "explicitly via a direct provider call."
+            )
+        RPOC = np.asarray(registry.get_at_time("RPOC", time), dtype=np.float64)
+        LPOC = np.asarray(registry.get_at_time("LPOC", time), dtype=np.float64)
+        RPON = np.asarray(registry.get_at_time("RPON", time), dtype=np.float64)
+        LPON = np.asarray(registry.get_at_time("LPON", time), dtype=np.float64)
+        RPOP = np.asarray(registry.get_at_time("RPOP", time), dtype=np.float64)
+        LPOP = np.asarray(registry.get_at_time("LPOP", time), dtype=np.float64)
+
+        P = self.provider.params   # DiagenesisParameters: FLPO*/FRPO* fractions
+        vsl, vsr = self.vsl, self.vsr
+
+        def _route(L, R, FL1, FR1, FR2):
+            return np.stack([
+                vsl * FL1 * L + vsr * FR1 * R,
+                vsl * (1.0 - FL1) * L + vsr * FR2 * R,
+                vsr * (1.0 - FR1 - FR2) * R,
+            ])
+
+        return {
+            "JPOC": _route(LPOC, RPOC, P.FLPOC1, P.FRPOC1, P.FRPOC2),
+            "JPON": _route(LPON, RPON, P.FLPON1, P.FRPON1, P.FRPON2),
+            "JPOP": _route(LPOP, RPOP, P.FLPOP1, P.FRPOP1, P.FRPOP2),
+        }
 
 
 __all__ = [
