@@ -472,18 +472,37 @@ class SedFlux(Process):
         Analogous JPON (FLPON1/FRPON1/FRPON2) and JPOP. Labile
         particulate contributes nothing to G3 (Fortran convention).
 
-        **Deferred to J-1b (flagged spec/source divergence).** The
-        Fortran additionally adds direct-to-bed contributions from
-        algae settling (``vsap·Ap``), CBOD sedimentation
+        **J-1b audit conclusion — Fortran direct-to-bed terms
+        intentionally absent.** The Fortran ``SedimentPOM`` adds three
+        direct-to-bed contributions beyond the LPOC/RPOC particulate
+        block above: algae settling (``vsap·Ap``), CBOD sedimentation
         (``ksbod_tc·CBOD/roc``), and benthic-algae death
-        (``BenthicDeath·(1-Fw)·rcb``). In Step-4 (§4.A) algal mortality
-        already routes through ``RPOC``/``LPOC``/``RPON``/``LPON``/``RPOP``/``LPOP``
-        via the multi-pool OM machinery — adding the additional direct
-        path here without first coordinating against Step-4's
-        mortality-routing intent would risk double-counting. J-1 ships
-        the unambiguous particulate path; J-1b reconciles the
-        algae/CBOD/benthic-algae paths against Step-4's design and
-        adds them if needed.
+        (``BenthicDeath·(1-Fw)·rcb``) — modSedFlux.f90:956-990.
+
+        The J-1b audit (``design/nsm2_sediment_diagenesis_j1b_audit.md``)
+        established that **these terms are NOT needed in v3 Step-4's
+        "parallel" architecture (Decision #1):**
+
+        * Algae settling and benthic-algae death route through the v3
+          *legacy POM Process* (``floating_algae`` /
+          ``benthic_algae`` cache ``algal_pom_from_settling_rate`` /
+          ``balgae_pom_from_mortality_rate`` consumed by
+          ``pom.py``'s ``run``). The legacy POM is active in the NSM2
+          demo (verified live). Adding the Fortran direct terms here
+          would **double-count against the legacy POM**.
+        * CBOD sedimentation is a separate Step-4 mass leak
+          (``cbod.py:340`` subtracts settling from CBOD but does not
+          route the mass anywhere) — flagged for separate work, not a
+          J-1b concern.
+
+        The Fortran NSM2 combined these flows into one Di Toro
+        accounting because Fortran has no parallel legacy POM. v3's
+        parallel architecture routes the same physical mass flows
+        through two distinct bed-OM models (Di Toro + legacy POM),
+        by deliberate design. **Therefore this method intentionally
+        ships only the LPOC/RPOC particulate path** — the structural
+        invariant is asserted by
+        ``tests/v3/test_sediment_diagenesis_j1b_v3.py``.
         """
         required = ("RPOC", "LPOC", "RPON", "LPON", "RPOP", "LPOP")
         missing = [p for p in required if p not in registry]
