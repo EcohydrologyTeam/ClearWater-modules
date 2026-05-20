@@ -516,6 +516,19 @@ class Nitrogen(Process):
         Alkalinity, and N2 already consume them via ``getattr`` and
         renaming would silently break sibling reads.
         """
+        # SedFlux wiring — HOISTED above the multipool_om dispatch in
+        # J-2. Must execute regardless of which OM path is taken
+        # because both ``run`` (legacy) and ``_run_multipool`` consume
+        # the same gated primitives ``ammonium_from_bed`` /
+        # ``nitrate_bed_denitrification`` (which read self._sed_jnh4 /
+        # self._sed_jno3). Skipping when use_SedFlux=False preserves
+        # byte-identity; pre-J-2 the block lived after the legacy
+        # forcing reads and never fired on the multipool path -> that
+        # was a latent J-2 bug (smoke-test caught: NoneType / depth).
+        if self.use_SedFlux:
+            self._sed_jnh4 = registry.get_at_time("JNH4", time)
+            self._sed_jno3 = registry.get_at_time("JNO3", time)
+
         # Step-4 multi-pool OM seam: when ``multipool_om`` is enabled the
         # organic-N state is RPON/LPON/DON (NH4/NO3 unchanged) and the
         # legacy lumped NH4/NO3/OrgN body below does not run. At the
@@ -530,14 +543,6 @@ class Nitrogen(Process):
         temperature = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
         oxygen_dissolved = registry.get_at_time("oxygen_dissolved", time)
-
-        # S3-3 SedFlux wiring: when enabled, read the SedFlux-provided
-        # sediment-water fluxes (SedFlux runs first in the NSM2 order,
-        # spec §5). Skipped entirely when use_SedFlux=False -> the
-        # parameterized path is byte-identical (Tier-2 contract).
-        if self.use_SedFlux:
-            self._sed_jnh4 = registry.get_at_time("JNH4", time)
-            self._sed_jno3 = registry.get_at_time("JNO3", time)
 
         # OrgN may not be present in legacy v2 registries; fall back to
         # zeros-like(ammonium) so the integrator and rate calculations

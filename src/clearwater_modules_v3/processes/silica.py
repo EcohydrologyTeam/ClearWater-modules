@@ -112,17 +112,14 @@ class Silica(Process):
         user_params = parameters or {}
 
         # Phase-9.F.C convention: the sediment-flux path requires the
-        # Step-3 NSM2 diagenesis model. Refuse use_SedFlux=True
-        # explicitly rather than silently producing partial behavior;
-        # the parameterized rsi_20 (default 0) is the constant-release
-        # knob until Step-3 lands.
-        if user_params.get("use_SedFlux", False):
-            raise NotImplementedError(
-                "Silica: use_SedFlux=True is not implemented. The "
-                "mechanistic DSi sediment flux requires the Step-3 NSM2 "
-                "diagenesis model. Set rsi_20 directly for a constant "
-                "sediment release rate (without use_SedFlux)."
-            )
+        # J-2 (post-Step-3): the NSM2 SedFlux mechanistic DSi bed flux
+        # now exists. When ``use_SedFlux=True`` the JSi registry flux
+        # supersedes the parameterized rsi_20 term in ``run``. When
+        # False (default) the parameterized path runs byte-unchanged —
+        # Tier-2 9e3d157 bit-identical contract. Phase-9.F.C guard
+        # retired.
+        self.use_SedFlux = bool(user_params.get("use_SedFlux", False))
+        self._sed_jsi = None
 
         allowed = set(self.DEFAULTS) | {"use_SedFlux"}
         for key in sorted(set(user_params) - allowed):
@@ -233,6 +230,12 @@ class Silica(Process):
         t_water_c = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
 
+        # J-2 SedFlux wiring: when enabled, read JSi from registry
+        # (SedFlux runs first per spec §5). Skipped when
+        # use_SedFlux=False -> parameterized rsi_20 path byte-identical.
+        if self.use_SedFlux:
+            self._sed_jsi = registry.get_at_time("JSi", time) if "JSi" in registry else None
+
         # --- Temperature corrections ---
         kbsi_tc = arrhenius_correction(t_water_c, self.kbsi_20, self.kbsi_theta)
         rsi_tc = arrhenius_correction(t_water_c, self.rsi_20, self.rsi_theta)
@@ -263,9 +266,14 @@ class Silica(Process):
         # --- PBSi settling ---
         bsi_settling = self.vbsi / depth * pbsi
 
-        # --- DSi from bed (rsi_20=0 default -> 0; use_SedFlux guarded
-        # off in __init__, so always the parameterized branch). ---
-        dsi_from_bed = rsi_tc / depth
+        # --- DSi from bed ---
+        # When use_SedFlux=True, the SedFlux JSi (g-Si/m^2/d) supersedes
+        # the parameterized rsi_20 term; /depth -> mg-Si/L/d source.
+        # When False -> parameterized path byte-unchanged.
+        if self.use_SedFlux and self._sed_jsi is not None:
+            dsi_from_bed = self._sed_jsi / depth
+        else:
+            dsi_from_bed = rsi_tc / depth
 
         # --- Rates (mg-Si/L/d) ---
         d_pbsi = algae_bsi - bsi_dsi - bsi_settling

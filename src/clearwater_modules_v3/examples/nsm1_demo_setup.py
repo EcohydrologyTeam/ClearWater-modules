@@ -436,6 +436,7 @@ def build_nsm1_demo(
     use_pH_solver: bool = False,
     use_CH4: bool = False,
     use_HxS: bool = False,
+    use_SedFlux: bool = False,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -507,6 +508,19 @@ def build_nsm1_demo(
     for name, da in ic.items():
         registry.register(name, da)
 
+    # J-2: pre-register the 8 SedFlux output symbols so SedFlux.run's
+    # ``set_at_time`` writes succeed and consumers' ``get_at_time``
+    # reads find a slot. Zero-initialized to a depth-shape DataArray.
+    # Skipped when use_SedFlux=False -> registry byte-unchanged ->
+    # Tier-2 9e3d157 bit-identical.
+    if use_SedFlux:
+        from clearwater_modules_v3.processes.sediment_flux import SedimentFluxes
+        if "depth" in registry:
+            _depth_da = registry.get("depth")
+            for _sym in SedimentFluxes.symbols():
+                if _sym not in registry:
+                    registry.register(_sym, xr.zeros_like(_depth_da))
+
     # --- Process parameters ---
     base_params = default_process_parameters()
     user_params = dict(process_parameters) if process_parameters else {}
@@ -545,6 +559,18 @@ def build_nsm1_demo(
             "use_HxS": use_HxS,
             **base_params.get("MethaneSulfide", {}),
         }
+
+    # J-2: thread use_SedFlux=True into the consumers whose bed terms
+    # are gated. Carbon already composes use_SedFlux (S3-3);
+    # Nitrogen/Phosphorus/DOX acquired the gate in S3-3;
+    # MethaneSulfide/Silica acquired it in J-2. Merged-caller-wins.
+    if use_SedFlux:
+        for _proc in ("Carbon", "Nitrogen", "Phosphorus", "DOX",
+                      "MethaneSulfide", "Silica"):
+            base_params[_proc] = {
+                "use_SedFlux": True,
+                **base_params.get(_proc, {}),
+            }
 
     # --- Processes ---
     floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], nal=nal, time_step=time_step)
@@ -601,6 +627,20 @@ def build_nsm1_demo(
             process_order.index(carbon) + 1, methane_sulfide
         )
 
+    # J-2: SedFlux runs FIRST per spec §5 so JNH4/JNO3/JDIP/SOD/JDIC/
+    # JCH4/JH2S/JSi are available to every consumer in the same
+    # sub-step. Consumers see the previous sub-step's values for the
+    # first substep (operator-split lag, spec §6 / R7). Default
+    # use_SedFlux=False -> SedFlux not in the order -> bit-identical
+    # to 9e3d157.
+    if use_SedFlux:
+        from clearwater_modules_v3.processes.sediment_flux import SedFlux
+        sed_flux = SedFlux(
+            parameters=base_params.get("SedFlux", {}),
+            time_step=time_step,
+        )
+        process_order.insert(0, sed_flux)
+
     # --- Model stand-in + init_process wiring ---
     model = _DemoModel(process_order)
     for process in process_order:
@@ -614,10 +654,59 @@ def build_nsm1_demo(
     )
 
 
+def build_nsm2_demo(
+    time_step: timedelta = timedelta(minutes=5),
+    n_cells: int = N_CELLS_DEFAULT,
+    nal: int = 1,
+    nalb: int = 1,
+    initial_conditions: dict[str, xr.DataArray] | None = None,
+    process_parameters: dict[str, dict[str, Any]] | None = None,
+    salinity: float | None = None,
+    specific_conductance: float | None = None,
+    use_pH_solver: bool = False,
+) -> Nsm1Demo:
+    """Convenience wrapper: a runnable headless v3 NSM2 demo with the
+    full integrated sediment-diagenesis path.
+
+    Equivalent to :func:`build_nsm1_demo` with the Step-4 multi-pool
+    OM, silica, methane/sulfide stack ON, plus Step-3
+    ``use_SedFlux=True`` for the mechanistic Di Toro sediment flux.
+    SedFlux runs first per spec §5; consumers
+    (Carbon/Nitrogen/Phosphorus/DOX/MethaneSulfide/Silica) read its
+    JNH4/JNO3/JDIP/SOD/JDIC/JCH4/JH2S/JSi fluxes from the registry
+    (the latter three in O₂-equivalents per Decision #8 / D-F1).
+    The carbonate-solver (S4-3) defaults off — opt in via the
+    ``use_pH_solver`` flag.
+
+    The SedFlux provider defaults to ``"ditoro"`` here (the
+    mechanistic Di Toro two-layer multi-G kernel that consumes the
+    Step-4 multi-pool OM); callers can override via
+    ``process_parameters={"SedFlux": {"provider": "parameterized",
+    ...}}`` if a constant-flux comparison is wanted.
+    """
+    pp = dict(process_parameters or {})
+    # Default the SedFlux provider to ``ditoro`` (the mechanistic
+    # path) while letting any caller-supplied SedFlux keys win.
+    pp["SedFlux"] = {"provider": "ditoro", **pp.get("SedFlux", {})}
+    return build_nsm1_demo(
+        time_step=time_step, n_cells=n_cells, nal=nal, nalb=nalb,
+        initial_conditions=initial_conditions,
+        process_parameters=pp,
+        multipool_om=True,
+        use_silica=True,
+        use_CH4=True, use_HxS=True,
+        use_pH_solver=use_pH_solver,
+        salinity=salinity,
+        specific_conductance=specific_conductance,
+        use_SedFlux=True,
+    )
+
+
 __all__ = [
     "InMemoryRegistry",
     "Nsm1Demo",
     "build_nsm1_demo",
+    "build_nsm2_demo",
     "default_initial_conditions",
     "default_process_parameters",
     "N_CELLS_DEFAULT",

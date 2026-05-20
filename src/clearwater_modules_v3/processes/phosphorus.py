@@ -486,6 +486,17 @@ class Phosphorus(Process):
         (G).
 
         """
+        # SedFlux wiring — HOISTED above the multipool_om dispatch in
+        # J-2. Must execute regardless of which OM path is taken: both
+        # ``run`` (legacy) and ``_run_multipool`` (Step-4 multipool)
+        # compute ``dip_from_bed`` inline with a ``self._sed_jdip``
+        # reference, so the registry-read must already have populated
+        # ``self._sed_jdip`` when either path runs. Skipping when
+        # use_SedFlux=False preserves byte-identity (the False path
+        # never reads JDIP).
+        if self.use_SedFlux:
+            self._sed_jdip = registry.get_at_time("JDIP", time)
+
         # Step-4 multi-pool OM seam: when ``multipool_om`` is enabled the
         # organic-P state is RPOP/LPOP/DOP (TIP unchanged) and the legacy
         # lumped TIP/OrgP body below does not run. At the default
@@ -499,12 +510,6 @@ class Phosphorus(Process):
         orgp = registry.get_at_time("organic_phosphorus", time)
         water_temperature = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
-
-        # S3-3 SedFlux wiring: when enabled, read the SedFlux-provided
-        # phosphate flux (SedFlux runs first, spec §5). Skipped when
-        # use_SedFlux=False -> parameterized path byte-identical.
-        if self.use_SedFlux:
-            self._sed_jdip = registry.get_at_time("JDIP", time)
 
         # --- Fused rate composition (pattern B) ---
         dtip_dt, dorgp_dt, components = self._change_with_components(

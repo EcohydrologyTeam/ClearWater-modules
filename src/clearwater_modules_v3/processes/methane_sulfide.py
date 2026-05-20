@@ -134,18 +134,16 @@ class MethaneSulfide(Process):
 
         user_params = parameters or {}
 
-        # Phase-9.F.C convention: the mechanistic bed flux requires the
-        # Step-3 NSM2 diagenesis model. Refuse use_SedFlux=True; the
-        # parameterized rch4_20 / rh2s_20 (default 0) is the constant-
-        # release knob until Step-3 lands (the §4.E swap interface).
-        if user_params.get("use_SedFlux", False):
-            raise NotImplementedError(
-                "MethaneSulfide: use_SedFlux=True is not implemented. The "
-                "mechanistic CH4/H2S sediment flux requires the Step-3 "
-                "NSM2 diagenesis model. Set rch4_20 / rh2s_20 directly "
-                "for a constant sediment release rate (without "
-                "use_SedFlux)."
-            )
+        # J-2 (post-Step-3): the NSM2 SedFlux mechanistic CH4/H2S bed
+        # flux now exists. When ``use_SedFlux=True`` the JCH4/JH2S
+        # registry fluxes (g-O2/m^2/d, O2-equivalents per Decision #8
+        # / D-F1) supersede the parameterized rch4_20/rh2s_20 terms in
+        # ``run``. When False (default) the parameterized path runs
+        # byte-unchanged — Decision #1 "parallel" / the Tier-2
+        # 9e3d157 bit-identical contract. Phase-9.F.C guard retired.
+        self.use_SedFlux = bool(user_params.get("use_SedFlux", False))
+        self._sed_jch4 = None
+        self._sed_jh2s = None
 
         allowed = set(self.DEFAULTS) | {"use_SedFlux"}
         for key in sorted(set(user_params) - allowed):
@@ -245,6 +243,13 @@ class MethaneSulfide(Process):
         """
         t_water_c = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
+        # J-2 SedFlux wiring: when enabled, read the SedFlux-provided
+        # CH4/H2S sediment-water fluxes (SedFlux runs first per spec §5).
+        # Skipped when use_SedFlux=False -> parameterized rch4_20/rh2s_20
+        # path byte-identical to 9e3d157.
+        if self.use_SedFlux:
+            self._sed_jch4 = registry.get_at_time("JCH4", time) if "JCH4" in registry else None
+            self._sed_jh2s = registry.get_at_time("JH2S", time) if "JH2S" in registry else None
         if "oxygen_dissolved" in registry:
             dox = registry.get_at_time("oxygen_dissolved", time)
         else:
@@ -270,7 +275,14 @@ class MethaneSulfide(Process):
             )
             ch4_atm = ka * self.ch4_gas_factor * ch4
             ch4_ox = dox / (self.KsOch4 + dox) * kch4_tc * ch4
-            ch4_bed = rch4_tc / depth
+            if self.use_SedFlux and self._sed_jch4 is not None:
+                # SedFlux JCH4 = escaping aqueous methane in
+                # g-O2/m^2/d (O2-equivalents; Decision #8 / D-F1).
+                # /depth -> mg-O2/L/d source (same volumetric-rate
+                # convention as the parameterized term it replaces).
+                ch4_bed = self._sed_jch4 / depth
+            else:
+                ch4_bed = rch4_tc / depth
             d_ch4 = sanitize_rate(-ch4_atm - ch4_ox + ch4_bed)
             ch4_new = clip_negative_state(
                 ch4 + d_ch4 * dt_days, "CH4", self.diagnostics
@@ -294,7 +306,12 @@ class MethaneSulfide(Process):
             hs_ox = (
                 dox / (self.KsOhs + dox) * khs_tc * hxs * (1.0 - fh2s)
             )
-            h2s_bed = rh2s_tc / depth
+            if self.use_SedFlux and self._sed_jh2s is not None:
+                # SedFlux JH2S = escaping aqueous sulfide in
+                # g-O2/m^2/d (O2-equivalents; Decision #8 / D-F1).
+                h2s_bed = self._sed_jh2s / depth
+            else:
+                h2s_bed = rh2s_tc / depth
             d_hxs = sanitize_rate(-h2s_atm - hs_ox + h2s_bed)
             hxs_new = clip_negative_state(
                 hxs + d_hxs * dt_days, "HxS", self.diagnostics
