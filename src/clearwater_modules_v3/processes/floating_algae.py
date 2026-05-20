@@ -68,7 +68,10 @@ from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
-from clearwater_modules_v3.utils.numerics import clip_negative_state
+from clearwater_modules_v3.utils.numerics import (
+    clip_negative_state,
+    record_floor_seed_injection,
+)
 
 
 def _sanitize_cache(value):
@@ -363,6 +366,18 @@ class FloatingAlgae(Process):
         self.algal_growth_rate: ArrayLike = 0.0
         self.algal_respiration_rate: ArrayLike = 0.0
         self.algal_death_rate: ArrayLike = 0.0
+        # H2-2 N-fixation cross-process caches (default -> the
+        # DIN-drawing growth equals the full growth, nothing fixed/sunk
+        # -> Nitrogen/N2 byte-unchanged -> bit-identical).
+        self.algal_din_growth_rate: ArrayLike = 0.0
+        self.algal_n_fixation_rate: ArrayLike = 0.0
+        self.algal_n2_fixation_sink: ArrayLike = 0.0
+        # H2-2 low-DO: persisted per-(group,cell) continuous-low-DO
+        # clock + the run()-computed elevated-mortality mask / DOX the
+        # DO3 respiration gate consults. None -> inactive (default).
+        self._low_do_clock = None
+        self._low_do_mortality_active = None
+        self._dox_for_lowdo = None
         self.algal_settling_rate: ArrayLike = 0.0
         self.algal_nh4_uptake_fraction: ArrayLike = 0.5
         self.algal_orgn_from_mortality_rate: ArrayLike = 0.0
@@ -380,6 +395,12 @@ class FloatingAlgae(Process):
         # for the same circular-import reason as ALGAE_DEFAULTS.
         from clearwater_modules_v3.utils.numerics import Diagnostics
         self.diagnostics = Diagnostics()
+
+        # H2-5: persisted per-(cell[,group]) previous-wet state for the
+        # rewet-seed dry->wet transition detector (the _low_do_clock
+        # persisted-state precedent). None until the first run().
+        # Inherited by BenthicAlgae (its __init__ calls this one).
+        self._prev_wet = None
 
         Process.__init__(self, time_step)
 
@@ -526,6 +547,21 @@ class FloatingAlgae(Process):
         solar_shortwave = registry.get_at_time("solar_radiation", time)
         solar = solar_shortwave * self.Fr_PAR
 
+        # --- H2-2 low-DO algal response (gated; default-off
+        # short-circuits -> no-op -> bit-identical). Advances the
+        # persisted per-(group,cell) continuous-low-DO clock ONCE per
+        # substep here, and sets the elevated-mortality mask + the DOX
+        # the DO3 respiration gate consults (rate_death /
+        # rate_respiration self-consult these). ``oxygen_dissolved`` is
+        # an OPTIONAL read (lagged-style; not in ``variables``) so the
+        # default algae trajectory and wet-mask set are unchanged. ---
+        dox_lowdo = (
+            registry.get_at_time("oxygen_dissolved", time)
+            if "oxygen_dissolved" in registry
+            else None
+        )
+        self._update_low_do_state(dox_lowdo, depth)
+
         # --- Fused rate composition (pattern B) ---
         rate, components = self._change_with_components(
             algae=algae,
@@ -548,6 +584,15 @@ class FloatingAlgae(Process):
         for name in self.REGISTRY_DIAGNOSTICS:
             setattr(self, name, components[name])
 
+        # --- H2-2 N-fixation cross-process caches (gated). Uses the
+        # finalized ``self.algal_growth_rate``. ``algal_n_fixation_rate``
+        # = the bypassed-N demand the group does NOT draw from DIN
+        # (Nitrogen subtracts it from algal DIN uptake; options 1 & 2);
+        # ``algal_n2_fixation_sink`` = the part N2 sinks (option 2 only,
+        # so total N closes). Default option 0 -> both 0 -> Nitrogen/N2
+        # byte-unchanged -> bit-identical. ---
+        self._cache_n_fixation(nitrate, ammonium)
+
         # --- Forward Euler in days (pattern C; Bug #4) ---
         dt_days = self.time_step.total_seconds() / 86400.0
         algae_new = algae + rate * dt_days
@@ -558,6 +603,15 @@ class FloatingAlgae(Process):
         # (Phase 0.6 Q1); import is module-level (Phase 1.C).
         algae_new = clip_negative_state(
             algae_new, "algae_floating", self.diagnostics
+        )
+
+        # --- H2-5 biomass floor + rewet seeding (gated; default off
+        # short-circuits -> object unchanged -> bit-identical). After
+        # clip, before persist, so the persisted state carries the
+        # floor (spec §2.7). Non-conservative by design; the injected
+        # mass is ledgered to Diagnostics (the contract). ---
+        algae_new = self._apply_biomass_floor_and_rewet(
+            algae_new, depth, "algae_floating"
         )
 
         # --- Persist primary output (pattern E; Bug #16) ---
@@ -906,6 +960,213 @@ class FloatingAlgae(Process):
         any_extra = si_b | co2_b
         return xr.where(any_extra, rate_x, rate)
 
+    # ------------------------------------------------------------------
+    # H2-1 D-HAB-T: 4-coefficient Thornton-Lessem temperature response
+    # (W2 w2modules.F90:375-384 FR/FF; water-quality.f90:241-245
+    # ATRMR/ATRMF/ATRM). Gated per-group by ``t_response_option``
+    # (0 = legacy arrhenius f_T, default). The ``_t_response_active``
+    # short-circuit reproduces the ``_fold_extra_limiters`` precedent:
+    # when no group activates option 1 the existing arrhenius path is
+    # byte-unchanged -> bit-identical, and the (potentially degenerate
+    # for placeholder defaults) FR/FF math is never evaluated.
+    # ------------------------------------------------------------------
+    def _t_response_active(self) -> bool:
+        opt = self.t_response_option
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _t_response_factor(self, water_temperature: ArrayLike):
+        """Return ``(ATRM, ATRMR, ATRMF)`` -- the Thornton-Lessem
+        rising/falling-limb temperature factors (W2 verbatim)."""
+        t = water_temperature
+        # FR (rising limb): w2modules.F90:375-379.
+        lam1 = self.ak1 * np.exp(
+            np.log(self.ak2 * (1.0 - self.ak1) / (self.ak1 * (1.0 - self.ak2)))
+            / (self.at2 - self.at1) * (t - self.at1)
+        )
+        # FF (falling limb): w2modules.F90:380-384.
+        lam2 = self.ak4 * np.exp(
+            np.log(self.ak3 * (1.0 - self.ak4) / (self.ak4 * (1.0 - self.ak3)))
+            / (self.at4 - self.at3) * (self.at4 - t)
+        )
+        atrmr = lam1 / (1.0 + lam1 - self.ak1)
+        atrmf = lam2 / (1.0 + lam2 - self.ak4)
+        return atrmr * atrmf, atrmr, atrmf
+
+    def _apply_t_response(
+        self,
+        legacy_rate: ArrayLike,
+        base_20: ArrayLike,
+        water_temperature: ArrayLike,
+        *,
+        mortality: bool = False,
+    ) -> ArrayLike:
+        """Per-group select between the existing arrhenius-corrected
+        ``legacy_rate`` (t_response_option == 0) and the Thornton-Lessem
+        rate. Growth/respiration use ``ATRM * base_20``; mortality uses
+        the double-limb ``(ATRMR + 1 - ATRMF) * base_20`` (W2
+        water-quality.f90:701). Short-circuits to ``legacy_rate``
+        (byte-unchanged) when no group activates -> bit-identical."""
+        if not self._t_response_active():
+            return legacy_rate
+        atrm, atrmr, atrmf = self._t_response_factor(water_temperature)
+        tl_rate = (
+            (atrmr + 1.0 - atrmf) * base_20 if mortality else atrm * base_20
+        )
+        return xr.where(self.t_response_option == 0, legacy_rate, tl_rate)
+
+    # ------------------------------------------------------------------
+    # H2-2 D-HAB-NFIX / D-HAB-LOWDO / D-H22-DO3 (all per-group,
+    # default-off, short-circuited -> bit-identical). Cyanobacterial
+    # N-fixation (W2 uptake-bypass wq.f90:691-694,1505,1579) and the
+    # W2 low-DO algal response (elevated-mortality clock + anoxic DO3
+    # respiration gate, wq.f90:298-305,700-702).
+    # ------------------------------------------------------------------
+    def _n_fix_any(self) -> bool:
+        opt = getattr(self, "n_fixation_option", 0)
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _low_do_any(self) -> bool:
+        opt = getattr(self, "low_do_option", 0)
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    # ------------------------------------------------------------------
+    # H2-5 (D1 / D-HAB-FLOOR-LEDGER): biomass floor + rewet seeding.
+    # NON-CONSERVATIVE-BY-DESIGN calibration device (W2 ALG_MIN
+    # precedent -- ALG_MIN is NOT in the in-use W2 tree, so a
+    # prior-W2-version precedent, not a Tier-5 oracle; rewet seed is
+    # v3-native). The injected mass is ledgered to Diagnostics; that
+    # ledger IS the contract (NOT closure). Enforced AFTER the
+    # Forward-Euler + clip and BEFORE the registry persist, so the
+    # persisted state already carries the floor (spec §2.7). Inherited
+    # by BenthicAlgae. Both params 0.0 default -> short-circuit (the
+    # algae_new object is returned unchanged) -> bit-identical.
+    # ------------------------------------------------------------------
+    def _floor_seed_any(self) -> bool:
+        bf = getattr(self, "biomass_floor", 0.0)
+        rs = getattr(self, "rewet_seed", 0.0)
+        return (
+            isinstance(bf, xr.DataArray) or bf != 0.0
+            or isinstance(rs, xr.DataArray) or rs != 0.0
+        )
+
+    def _apply_biomass_floor_and_rewet(
+        self, algae_new: ArrayLike, depth: ArrayLike, name: str
+    ) -> ArrayLike:
+        """Enforce ``biomass >= biomass_floor`` on wet cells and reseed
+        to ``rewet_seed`` on a dry->wet transition; ledger the injected
+        mass. ``wet = depth > 1e-8`` (the v3 dry-cell signal, the
+        ``_update_low_do_state`` ``is_dry = depth<=1e-8`` precedent).
+        No floor/seed set -> the input object is returned unchanged ->
+        byte-for-byte the integrated base."""
+        if not self._floor_seed_any():
+            return algae_new
+        wet = depth > 1.0e-8
+        prev = self._prev_wet
+        if prev is None or np.shape(np.asarray(prev)) != np.shape(
+            np.asarray(wet)
+        ):
+            # First call / shape change: no transition on this step
+            # (the IC is the start biomass, not a rewet event).
+            prev = wet
+        rewet = (~prev) & wet
+        self._prev_wet = wet
+
+        bf = self.biomass_floor
+        rs = self.rewet_seed
+        before = algae_new
+        # Floor: max(biomass, biomass_floor) where the cell is wet.
+        floored = xr.where(
+            wet, xr.where(algae_new < bf, bf, algae_new), algae_new
+        )
+        # Rewet seed: max(biomass, rewet_seed) on dry->wet only.
+        seeded = xr.where(
+            rewet, xr.where(floored < rs, rs, floored), floored
+        )
+        record_floor_seed_injection(
+            name, "floor", floored - before, self.diagnostics
+        )
+        record_floor_seed_injection(
+            name, "rewet", seeded - floored, self.diagnostics
+        )
+        return seeded
+
+    def _n_fix_active(self, nitrate: ArrayLike, ammonium: ArrayLike):
+        """Per-group/cell N-fixation-active mask: option!=0 &
+        is_n_fixer & TIN < crit_tin (W2 wq.f90:692-694). ``None`` when
+        no group enables N-fixation (caller short-circuits)."""
+        if not self._n_fix_any():
+            return None
+        tin = nitrate + ammonium
+        return (
+            (self.n_fixation_option != 0)
+            & (self.is_n_fixer)
+            & (tin < self.crit_tin)
+        )
+
+    def _update_low_do_state(self, dox: ArrayLike, depth: ArrayLike):
+        """Advance the persisted continuous-low-DO clock ONCE per
+        substep (W2 ``DELT_LOW_DO = (DELT_LOW_DO + DLT)*DO4``,
+        wq.f90:300-305) and set the elevated-mortality mask. The clock
+        is zeroed where DO recovers (W2) AND where the cell is dry
+        (depth<=eps; v3 dry-cell-robustness contract -- W2 has no dry
+        handling). Short-circuits (state stays None) when no group
+        enables the low-DO response -> rate_death/rate_respiration are
+        byte-unchanged -> bit-identical."""
+        if not self._low_do_any() or dox is None:
+            self._low_do_mortality_active = None
+            self._dox_for_lowdo = None
+            return
+        dt_days = self.time_step.total_seconds() / 86400.0
+        zeros = dox * 0.0
+        clock = self._low_do_clock
+        if clock is None or np.shape(np.asarray(clock)) != np.shape(
+            np.asarray(dox)
+        ):
+            clock = zeros
+        is_low = dox < self.o2lim          # W2 DO4 (1 when O2<ALG_O2LIM)
+        is_dry = depth <= 1.0e-8           # v3 dry-cell signal
+        clock = xr.where(
+            is_dry, 0.0, (clock + dt_days) * xr.where(is_low, 1.0, 0.0)
+        )
+        self._low_do_clock = clock
+        self._low_do_mortality_active = (
+            (self.low_do_option != 0) & (clock > self.crit_t_low_do)
+        )
+        self._dox_for_lowdo = dox
+
+    def _cache_n_fixation(
+        self, nitrate: ArrayLike, ammonium: ArrayLike
+    ) -> None:
+        """Cache the bypassed-N demand for the cross-process N
+        accounting (uses the finalized ``self.algal_growth_rate``).
+        ``algal_n_fixation_rate`` = growth N demand the group does NOT
+        draw from DIN (Nitrogen subtracts it; options 1 & 2);
+        ``algal_n2_fixation_sink`` = the part N2 sinks (option 2 only).
+        Default option 0 -> mask None -> both 0 -> bit-identical."""
+        mask = self._n_fix_active(nitrate, ammonium)
+        if mask is None:
+            # Default / no N-fixer: DIN-drawing growth == full growth
+            # (byte-identical), nothing fixed.
+            self.algal_din_growth_rate = self.algal_growth_rate
+            self.algal_n_fixation_rate = 0.0
+            self.algal_n2_fixation_sink = 0.0
+            return
+        rna = self.AWn / self.AWa  # mg-N/ug-Chla
+        # The growth that still draws DIN (0 for the fixing fraction):
+        # ammonium_growth() and Nitrogen's NO3 uptake both consume this,
+        # so the DIN debit and the bypassed-N demand below are
+        # algebraically the same quantity -> conservation closes by
+        # construction. Biomass still grows at the full algal_growth_rate
+        # (DOX/Carbon/P consumers are unaffected).
+        self.algal_din_growth_rate = xr.where(
+            mask, 0.0, self.algal_growth_rate
+        )
+        demand = self.algal_growth_rate * rna  # bypassed-N demand
+        self.algal_n_fixation_rate = xr.where(mask, demand, 0.0)
+        self.algal_n2_fixation_sink = xr.where(
+            mask & (self.n_fixation_option == 2), demand, 0.0
+        )
+
     def rate_growth(
         self,
         algae: ArrayLike,
@@ -920,6 +1181,11 @@ class FloatingAlgae(Process):
             water_temperature,
             self.growth_rate_max,
             self.growth_rate_correction,
+        )
+        # H2-1 D-HAB-T: per-group Thornton-Lessem swap (no-op /
+        # byte-unchanged at the default t_response_option == 0).
+        growth_rate = self._apply_t_response(
+            growth_rate, self.growth_rate_max, water_temperature
         )
 
         # Per-group selector (nal>1): the option is a per-group array;
@@ -1013,6 +1279,25 @@ class FloatingAlgae(Process):
             self.death_rate,
             self.death_rate_correction_factor,
         )
+        # H2-1 D-HAB-T: double-limb mortality (ATRMR+1-ATRMF)*kdp_20
+        # when t_response_option == 1; byte-unchanged at default 0.
+        corrected_death_rate = self._apply_t_response(
+            corrected_death_rate,
+            self.death_rate,
+            water_temperature,
+            mortality=True,
+        )
+        # H2-2 D-HAB-LOWDO: once the continuous-low-DO clock exceeds
+        # crit_t_low_do the group's mortality switches to the elevated
+        # am_low_do (W2 wq.f90:701-702). Self-consults the
+        # run()-computed mask; None (default / no low_do group) ->
+        # byte-unchanged -> bit-identical.
+        if self._low_do_mortality_active is not None:
+            corrected_death_rate = xr.where(
+                self._low_do_mortality_active,
+                self.am_low_do,
+                corrected_death_rate,
+            )
         return _sanitize_cache(algae * corrected_death_rate)
 
     def rate_respiration(
@@ -1024,6 +1309,26 @@ class FloatingAlgae(Process):
             self.repiration_rate,
             self.repiration_rate_correction_factor,
         )
+        # H2-1 D-HAB-T: ATRM*krp_20 when t_response_option == 1;
+        # byte-unchanged at default 0. (W2 also gates respiration by a
+        # low-DO anoxia switch DO3 -- that is H2-2 scope, not H2-1.)
+        corrected_respiration_rate = self._apply_t_response(
+            corrected_respiration_rate,
+            self.repiration_rate,
+            water_temperature,
+        )
+        # H2-2 D-H22-DO3: anoxic-respiration gate -- zero dark
+        # respiration where low_do_option is active AND the cell is
+        # anoxic (W2 DO3 = step(O2>1e-10); ARR=ATRM*AR*DO3,
+        # wq.f90:298,700). Self-consults the run()-computed DOX; None
+        # (default / no low_do group) -> byte-unchanged -> bit-identical.
+        if self._dox_for_lowdo is not None:
+            corrected_respiration_rate = corrected_respiration_rate * xr.where(
+                (self.low_do_option != 0)
+                & (self._dox_for_lowdo <= 1.0e-10),
+                0.0,
+                1.0,
+            )
         result = algae * corrected_respiration_rate
         # See ``rate_growth`` — sanitize NaN at the cache source.
         result = _sanitize_cache(result)
@@ -1090,7 +1395,59 @@ class FloatingAlgae(Process):
         # any rates > 1 are limiting
         rate = xr.where(rate > 1, 1, rate)
 
+        # H2-2 D-HAB-NFIX: a diazotroph below its critical TIN is not
+        # N-limited (W2 wq.f90:692-694 forces ANLIM ~ 1). f_N -> 1
+        # where N-fixation is active. Short-circuits (mask None) when
+        # no group enables N-fixation -> byte-unchanged -> bit-identical.
+        nfix = self._n_fix_active(nitrate, ammonium)
+        if nfix is not None:
+            rate = xr.where(nfix, 1.0, rate)
+
         return rate
+
+    # ------------------------------------------------------------------
+    # H2-1 D-HAB-BUOY (Q1 (a)): buoyant-cyanobacteria surface-light
+    # sub-model. A group with (is_buoyant and surface_light_option==1)
+    # has its depth-integrated light factor evaluated over the top
+    # ``f_surf`` fraction of the depth only. Short-circuits to the
+    # original ``depth`` object when no group activates -> the existing
+    # formulas are byte-unchanged -> bit-identical. Vertical migration
+    # (Q1 (b)) is excluded (transport). Floating algae only.
+    # ------------------------------------------------------------------
+    def _surface_light_active(self) -> bool:
+        opt = getattr(self, "surface_light_option", 0)
+        return isinstance(opt, xr.DataArray) or opt != 0
+
+    def _effective_light_depth(self, depth: ArrayLike) -> ArrayLike:
+        if not self._surface_light_active():
+            return depth  # same object -> byte-unchanged at default
+        gate = (self.is_buoyant) & (self.surface_light_option == 1)
+        return xr.where(gate, self.f_surf * depth, depth)
+
+    # H2-1 D-H21-PI/D-H21-PJ: Platt-Jassby (light option 4). No
+    # elementary closed-form depth integral over the Beer-Lambert
+    # profile (cf. the closed-form options 1-3), so the depth-averaged
+    # factor is a fixed n-point midpoint quadrature of the instantaneous
+    # Platt & Jassby (1976) factor (1 - e^{-alpha*I})*e^{-beta*I} over
+    # the light profile I(z) = I_surf * e^{-lambda*z}, z in [0, depth].
+    # Selected only when a group sets light_limitation_option == 4.
+    _PJ_QUAD_N: int = 25
+
+    def _platt_jassby(
+        self,
+        depth: ArrayLike,
+        surface_light_intensity: ArrayLike,
+    ) -> ArrayLike:
+        lam = self.light_attenuation_coefficient
+        n = self._PJ_QUAD_N
+        acc = 0.0
+        for i in range(n):
+            z = ((i + 0.5) / n) * depth
+            i_z = surface_light_intensity * np.exp(-lam * z)
+            acc = acc + (1.0 - np.exp(-self.alpha_pi * i_z)) * np.exp(
+                -self.beta_pi * i_z
+            )
+        return acc / n
 
     def limit_light(
         self,
@@ -1099,6 +1456,9 @@ class FloatingAlgae(Process):
         surface_light_intensity: ArrayLike,
     ) -> ArrayLike:
         """Compute the limiting light for floating algae."""
+        # H2-1 (a): top-f_surf weighting for buoyant groups (no-op /
+        # same object at the default -> bit-identical).
+        depth = self._effective_light_depth(depth)
 
         # Per-group selector (nal>1): compute every light-model
         # candidate and select per group. Scalar nal=1 branches below
@@ -1107,7 +1467,7 @@ class FloatingAlgae(Process):
             _opt = self.light_limitation_option
             _bad = set(
                 int(v) for v in np.unique(np.asarray(_opt.values))
-            ) - {1, 2, 3}
+            ) - {1, 2, 3, 4}
             if _bad:
                 raise ValueError(
                     f"Invalid light limitation option(s): {sorted(_bad)}"
@@ -1169,7 +1529,10 @@ class FloatingAlgae(Process):
                 abs(self.light_limitation_constant) < 1e-10,
                 0,
                 (
-                    (2.718 / (self.light_attenuation_coefficient * depth))
+                    # H2-1 D-H21-E: W2 / exact e (was the truncated
+                    # 2.718; default light option is 1 so the coupled-
+                    # demo trajectory is unaffected -> bit-identical).
+                    (np.e / (self.light_attenuation_coefficient * depth))
                     * (
                         np.exp(
                             -surface_light_intensity
@@ -1182,8 +1545,16 @@ class FloatingAlgae(Process):
                     )
                 ),
             )
+            # H2-1 D-H21-PI/PJ: option 4 = Platt-Jassby (quadrature).
+            _rr4 = self._platt_jassby(depth, surface_light_intensity)
             raw_rate = xr.where(
-                _opt == 1, _rr1, xr.where(_opt == 2, _rr2, _rr3)
+                _opt == 1,
+                _rr1,
+                xr.where(
+                    _opt == 2,
+                    _rr2,
+                    xr.where(_opt == 3, _rr3, _rr4),
+                ),
             )
         # Half-saturation light limitation
         # Phase 9.A.1 audit F5: the ``np.log`` argument must be the
@@ -1253,7 +1624,10 @@ class FloatingAlgae(Process):
                 abs(self.light_limitation_constant) < 1e-10,
                 0,
                 (
-                    (2.718 / (self.light_attenuation_coefficient * depth))
+                    # H2-1 D-H21-E: W2 / exact e (was 2.718). Default
+                    # light option is 1, so the coupled-demo trajectory
+                    # is unaffected -> bit-identical gate holds.
+                    (np.e / (self.light_attenuation_coefficient * depth))
                     * (
                         np.exp(
                             -surface_light_intensity
@@ -1266,6 +1640,9 @@ class FloatingAlgae(Process):
                     )
                 ),
             )
+        # Platt-Jassby Model (H2-1 D-H21-PI/PJ; numerical quadrature)
+        elif self.light_limitation_option == 4:
+            raw_rate = self._platt_jassby(depth, surface_light_intensity)
         else:
             raise ValueError("Invalid light limitation option")
 
@@ -1329,7 +1706,13 @@ class FloatingAlgae(Process):
         ``algal_nh4_uptake_fraction`` written by ``run``.
         """
         rna = self.AWn / self.AWa  # mg-N/ug-Chla
-        return self.algal_nh4_uptake_fraction * rna * self.algal_growth_rate
+        # H2-2: the NH4 draw uses the DIN-drawing growth (== full
+        # growth at default -> byte-identical; 0 for the N-fixing
+        # fraction so a diazotroph draws no DIN -- the W2 bypass).
+        din_growth = getattr(
+            self, "algal_din_growth_rate", self.algal_growth_rate
+        )
+        return self.algal_nh4_uptake_fraction * rna * din_growth
 
     # ------------------------------------------------------------------
     # Algal mortality routing helpers (Q10 GS-rates contract)

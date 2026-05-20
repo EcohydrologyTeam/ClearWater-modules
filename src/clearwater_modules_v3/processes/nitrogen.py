@@ -281,6 +281,10 @@ class Nitrogen(Process):
         # via getattr instead of an AttributeError.
         self.nitrification_flux_rate: ArrayLike = 0.0
         self.denitrification_flux_rate: ArrayLike = 0.0
+        # H2-2: explicit fallback so the property below is shadowed to
+        # 0.0 only if a subclass/test deletes the algae handles; the
+        # property is the live value (see its docstring).
+        self._n2_fixation_sink_fallback: ArrayLike = 0.0
 
     @ProcessFactory.register("nitrogen")
     @staticmethod
@@ -427,14 +431,24 @@ class Nitrogen(Process):
         # their multi-pool analogues (DON mineralization / particulate
         # settling). ---
         if self.use_floating_algae:
+            # H2-2: NO3 uptake uses the DIN-drawing growth (== full
+            # growth at default -> byte-identical; 0 for the N-fixing
+            # fraction so a diazotroph draws no NO3 -- the W2 bypass).
             float_algae_growth = getattr(
-                self.floating_algae_process, "algal_growth_rate", 0
+                self.floating_algae_process,
+                "algal_din_growth_rate",
+                getattr(self.floating_algae_process, "algal_growth_rate", 0),
             )
         else:
             float_algae_growth = 0
         if self.use_benthic_algae:
+            # H2-2: NO3 uptake uses the benthic DIN-drawing growth
+            # (== full growth at default -> byte-identical; 0 for the
+            # N-fixing fraction).
             benthic_algae_growth = getattr(
-                self.benthic_algae_process, "balgae_growth_rate", 0
+                self.benthic_algae_process,
+                "balgae_din_growth_rate",
+                getattr(self.benthic_algae_process, "balgae_growth_rate", 0),
             )
         else:
             benthic_algae_growth = 0
@@ -705,14 +719,24 @@ class Nitrogen(Process):
         )
 
         if self.use_floating_algae:
+            # H2-2: NO3 uptake uses the DIN-drawing growth (== full
+            # growth at default -> byte-identical; 0 for the N-fixing
+            # fraction so a diazotroph draws no NO3 -- the W2 bypass).
             float_algae_growth = getattr(
-                self.floating_algae_process, "algal_growth_rate", 0
+                self.floating_algae_process,
+                "algal_din_growth_rate",
+                getattr(self.floating_algae_process, "algal_growth_rate", 0),
             )
         else:
             float_algae_growth = 0
         if self.use_benthic_algae:
+            # H2-2: NO3 uptake uses the benthic DIN-drawing growth
+            # (== full growth at default -> byte-identical; 0 for the
+            # N-fixing fraction).
             benthic_algae_growth = getattr(
-                self.benthic_algae_process, "balgae_growth_rate", 0
+                self.benthic_algae_process,
+                "balgae_din_growth_rate",
+                getattr(self.benthic_algae_process, "balgae_growth_rate", 0),
             )
         else:
             benthic_algae_growth = 0
@@ -795,8 +819,23 @@ class Nitrogen(Process):
             return 0
         return collapse_groups(self.floating_algae_process.ammonium_respiration())
 
+    def _benthic_droop_n_active(self) -> bool:
+        """H2-4 D-HAB-LUXP: benthic Droop-N (p_luxury_option == 2) is
+        running. ``_droop_qn is None`` (feature off / option 0|1) ->
+        False -> the existing fixed-stoich path -> bit-identical."""
+        return (
+            self.use_benthic_algae
+            and getattr(self.benthic_algae_process, "_droop_qn", None)
+            is not None
+        )
+
     def ammonium_benthic_respiration(self) -> ArrayLike:
         if not self.use_benthic_algae:
+            return 0
+        # H2-4: respiration is NOT a quota sink (QUAL2Kw
+        # classIntegral.f90:4301-4302); under Droop-N the respired N
+        # stays in the internal quota -> no respiration->NH4 release.
+        if self._benthic_droop_n_active():
             return 0
         return collapse_groups(self.benthic_algae_process.ammonium_respiration())
 
@@ -808,7 +847,51 @@ class Nitrogen(Process):
     def ammonium_benthic_growth(self) -> ArrayLike:
         if not self.use_benthic_algae:
             return 0
+        # H2-4 D-HAB-LUXP / D-H24-CONS: under Droop-N the NH4 draw is the
+        # NH4 share of the cached Droop uptake ``balgae_n_uptake`` (=
+        # collapse(U_areal*Fb/depth)) the quota gained -- the
+        # NH4(=frac) + NO3(=1-frac) split sums to EXACTLY
+        # ``balgae_n_uptake``, conserving total N by construction (the
+        # P-side cached-flux precedent). Single benthic group (nalb=1,
+        # the locked-test scope): ``balgae_nh4_uptake_fraction`` is
+        # per-cell so the split is exact. Feature off -> existing path,
+        # byte-identical default.
+        if self._benthic_droop_n_active():
+            frac = getattr(
+                self.benthic_algae_process,
+                "balgae_nh4_uptake_fraction", 0.5,
+            )
+            n_uptake = getattr(
+                self.benthic_algae_process, "balgae_n_uptake", 0.0
+            )
+            return collapse_groups(frac * n_uptake)
         return collapse_groups(self.benthic_algae_process.ammonium_growth())
+
+    @property
+    def n2_fixation_sink_rate(self) -> ArrayLike:
+        """H2-2 D-HAB-NFIX option 2: the mass-conservative N drawn from
+        the atmospheric N2 pool by diazotrophs (mg-N/L/d). The N2
+        Process subtracts this (mirrors the ``denitrification_flux_rate``
+        coupling). Sum of the floating + benthic option-2 fixation
+        sinks the algae cached this step; 0 when N-fixation is off or
+        option 1 (W2-faithful, non-conservative) -> N2 byte-unchanged
+        -> bit-identical. A property (not a step cache) so it is
+        correct regardless of which Nitrogen update path ran and reads
+        the already-finalized algae caches (algae fire before N2)."""
+        total = self._n2_fixation_sink_fallback
+        if self.use_floating_algae:
+            s = getattr(
+                self.floating_algae_process, "algal_n2_fixation_sink", 0.0
+            )
+            if isinstance(s, xr.DataArray):
+                total = total + collapse_groups(s)
+        if self.use_benthic_algae:
+            s = getattr(
+                self.benthic_algae_process, "balgae_n2_fixation_sink", 0.0
+            )
+            if isinstance(s, xr.DataArray):
+                total = total + collapse_groups(s)
+        return total
 
     def change_nitrate(
         self,
@@ -827,14 +910,24 @@ class Nitrogen(Process):
         # the algae module is disabled or when ``run`` has not yet been
         # called this step.
         if self.use_floating_algae:
+            # H2-2: NO3 uptake uses the DIN-drawing growth (== full
+            # growth at default -> byte-identical; 0 for the N-fixing
+            # fraction so a diazotroph draws no NO3 -- the W2 bypass).
             float_algae_growth = getattr(
-                self.floating_algae_process, "algal_growth_rate", 0
+                self.floating_algae_process,
+                "algal_din_growth_rate",
+                getattr(self.floating_algae_process, "algal_growth_rate", 0),
             )
         else:
             float_algae_growth = 0
         if self.use_benthic_algae:
+            # H2-2: NO3 uptake uses the benthic DIN-drawing growth
+            # (== full growth at default -> byte-identical; 0 for the
+            # N-fixing fraction).
             benthic_algae_growth = getattr(
-                self.benthic_algae_process, "balgae_growth_rate", 0
+                self.benthic_algae_process,
+                "balgae_din_growth_rate",
+                getattr(self.benthic_algae_process, "balgae_growth_rate", 0),
             )
         else:
             benthic_algae_growth = 0
@@ -1110,6 +1203,18 @@ class Nitrogen(Process):
             self.benthic_algae_process, "balgae_nh4_uptake_fraction", 0.5
         )
         balgae_no3_uptake_fraction = 1.0 - balgae_nh4_uptake_fraction
+
+        # H2-4 D-HAB-LUXP / D-H24-CONS: under Droop-N the NO3 draw is the
+        # NO3 share (1-frac) of the cached Droop uptake
+        # ``balgae_n_uptake``; NH4(frac) + NO3(1-frac) sum to EXACTLY
+        # ``balgae_n_uptake`` -> total N conserved by construction.
+        # Feature off (``_droop_qn`` None) -> the existing rpb-based
+        # path below, byte-identical default.
+        if self._benthic_droop_n_active():
+            n_uptake = getattr(
+                self.benthic_algae_process, "balgae_n_uptake", 0.0
+            )
+            return collapse_groups(balgae_no3_uptake_fraction * n_uptake)
 
         # rnb = BWn / BWd (mg-N/mg-D); read directly from BenthicAlgae
         # for parity with the NH4 path (benthic_algae.py:508).

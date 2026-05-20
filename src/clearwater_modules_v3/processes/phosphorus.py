@@ -748,6 +748,17 @@ class Phosphorus(Process):
         """
         if not self.use_benthic_algae:
             return 0.0
+        # H2-4 D-HAB-LUXP / D-H24-CONS: when benthic Droop-P is active,
+        # TIP is debited by EXACTLY the cached Droop uptake flux
+        # ``balgae_p_uptake`` (= collapse(U_areal*Fb/depth)) that the
+        # quota gained -- conservation by construction (the H2-2
+        # cached-flux precedent), NOT the fixed-stoich rpb*growth.
+        # ``_droop_qp is None`` (feature off) -> the existing path,
+        # byte-identical default.
+        if getattr(self.benthic_algae_process, "_droop_qp", None) is not None:
+            return getattr(
+                self.benthic_algae_process, "balgae_p_uptake", 0.0
+            )
         balgae_growth = getattr(
             self.benthic_algae_process, "balgae_growth_rate", 0.0
         )
@@ -761,6 +772,14 @@ class Phosphorus(Process):
         v1 ``DIP_AbRespiration = rpb * Fb * AbRespiration / depth``.
         """
         if not self.use_benthic_algae:
+            return 0.0
+        # H2-4 D-HAB-LUXP: respiration is NOT a quota sink (QUAL2Kw
+        # classIntegral.f90:4301-4302 -- only uptake / death / excretion
+        # touch INb/IPb). Under Droop-P the respired P stays in the
+        # internal quota, so there is no respiration->TIP release.
+        # ``_droop_qp is None`` (feature off) -> existing path,
+        # byte-identical default.
+        if getattr(self.benthic_algae_process, "_droop_qp", None) is not None:
             return 0.0
         balgae_resp = getattr(
             self.benthic_algae_process, "balgae_respiration_rate", 0.0

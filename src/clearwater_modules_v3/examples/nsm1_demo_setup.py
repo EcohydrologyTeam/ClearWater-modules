@@ -89,6 +89,10 @@ from clearwater_modules_v3.processes.phosphorus import Phosphorus
 from clearwater_modules_v3.processes.pom import POM
 from clearwater_modules_v3.processes.silica import Silica
 from clearwater_modules_v3.processes.methane_sulfide import MethaneSulfide
+from clearwater_modules_v3.processes.toxin import Toxin
+from clearwater_modules_v3.processes.attribution_tracer import (
+    AttributionTracer,
+)
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 # Default mesh dimension for the synthetic demo. Five cells matches the
@@ -166,6 +170,9 @@ def default_initial_conditions(
     salinity: float = 0.0,
     use_CH4: bool = False,
     use_HxS: bool = False,
+    n_toxins: int = 0,
+    p_luxury_option: int = 0,
+    n_attrib_tracers: int = 0,
 ) -> dict[str, xr.DataArray]:
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
@@ -291,6 +298,49 @@ def default_initial_conditions(
         ic["CH4"] = const(0.1)    # mg-O2/L (O2-equivalent)
     if use_HxS:
         ic["HxS"] = const(0.05)   # mg-O2/L (O2-equivalent, total sulfide)
+    # H2-3 (D-H23-COUNT/STATE): toxin state registered ONLY when
+    # n_toxins>0 (feature-off-no-new-variable -> bit-identical at the
+    # default). Group-aggregated -> dims (cell, toxin); zero-initialized
+    # (a fresh water column carries no cyanotoxin).
+    if n_toxins > 0:
+        zeros_ct = xr.DataArray(
+            np.zeros((n_cells, n_toxins), dtype=float),
+            dims=("cell", "toxin"),
+        )
+        ic["toxin_intra"] = zeros_ct.copy()
+        ic["toxin_extra"] = zeros_ct.copy()
+    # H2-4 (D-HAB-LUXP / D-H24-SCOPE): the benthic Droop internal-quota
+    # state is registered ONLY when p_luxury_option>0 (the
+    # feature-off-no-new-variable discipline -> bit-identical at the
+    # default). VOLUMETRIC mg-P|N/L (the bulletproof conservation
+    # basis), per ``balgae_group``. Seeded at the Redfield-equivalent
+    # quota (q == rpb / rnb) so the run starts at a physically sensible
+    # internal store (QUAL2Kw's biomass=0 Redfield fallback), not an
+    # empty-cell artifact: from q = intra_vol*depth/(Fb*biomass),
+    # intra_vol|_{q=r} = r*Fb*biomass/depth.
+    if p_luxury_option > 0:
+        from clearwater_modules_v3.parameters.balgae import (
+            DEFAULTS as _BAL,
+        )
+        _fb = _BAL["Fb"]
+        _bd = _BAL["BWd"]
+        _ba = ic["benthic_algae"]
+        _dp = ic["depth"]
+        _rpb = _BAL["BWp"] / _bd
+        ic["balgae_intra_p"] = _rpb * _fb * _ba / _dp
+        if p_luxury_option == 2:
+            _rnb = _BAL["BWn"] / _bd
+            ic["balgae_intra_n"] = _rnb * _fb * _ba / _dp
+    # H2-5 (D-HAB-ATTRIB): source-attribution / water-age tracer state
+    # registered ONLY when n_attrib_tracers>0 (feature-off-no-new-
+    # variable -> bit-identical at the default). Dims (cell,
+    # attrib_tracer); zero-initialized (a fresh water column carries no
+    # tagged tracer / zero age) -- the H2-3 toxin precedent.
+    if n_attrib_tracers > 0:
+        ic["attrib_tracer"] = xr.DataArray(
+            np.zeros((n_cells, n_attrib_tracers), dtype=float),
+            dims=("cell", "attrib_tracer"),
+        )
     return ic
 
 
@@ -437,6 +487,9 @@ def build_nsm1_demo(
     use_CH4: bool = False,
     use_HxS: bool = False,
     use_SedFlux: bool = False,
+    n_toxins: int = 0,
+    p_luxury_option: int = 0,
+    n_attrib_tracers: int = 0,
 ) -> Nsm1Demo:
     """Build a runnable headless v3 NSM1 demo.
 
@@ -503,6 +556,9 @@ def build_nsm1_demo(
             multipool_om=multipool_om, use_silica=use_silica,
             salinity=resolved_salinity,
             use_CH4=use_CH4, use_HxS=use_HxS,
+            n_toxins=n_toxins,
+            p_luxury_option=p_luxury_option,
+            n_attrib_tracers=n_attrib_tracers,
         )
     )
     for name, da in ic.items():
@@ -572,6 +628,35 @@ def build_nsm1_demo(
                 **base_params.get(_proc, {}),
             }
 
+    # H2-3: thread n_toxins into the Toxin process (merged, caller
+    # wins). n_toxins == 0 (default) -> Toxin not wired, no toxin
+    # state -> bit-identical to the integrated base.
+    if n_toxins > 0:
+        base_params["Toxin"] = {
+            "n_toxins": n_toxins,
+            **base_params.get("Toxin", {}),
+        }
+
+    # H2-4 (D-HAB-LUXP): thread the benthic Droop p_luxury_option into
+    # the BenthicAlgae process params (merged, caller wins).
+    # p_luxury_option == 0 (default) -> no quota state registered, the
+    # external-Monod + fixed-stoich path -> bit-identical.
+    if p_luxury_option > 0:
+        base_params["BenthicAlgae"] = {
+            "p_luxury_option": p_luxury_option,
+            **base_params.get("BenthicAlgae", {}),
+        }
+
+    # H2-5 (D-HAB-ATTRIB): thread n_attrib_tracers into the
+    # AttributionTracer process (merged, caller wins).
+    # n_attrib_tracers == 0 (default) -> AttributionTracer not wired,
+    # no tracer state -> bit-identical to the integrated base.
+    if n_attrib_tracers > 0:
+        base_params["AttributionTracer"] = {
+            "n_attrib_tracers": n_attrib_tracers,
+            **base_params.get("AttributionTracer", {}),
+        }
+
     # --- Processes ---
     floating_algae = FloatingAlgae(parameters=base_params["FloatingAlgae"], nal=nal, time_step=time_step)
     benthic_algae  = BenthicAlgae(parameters=base_params["BenthicAlgae"],   nalb=nalb, time_step=time_step)
@@ -640,6 +725,34 @@ def build_nsm1_demo(
             time_step=time_step,
         )
         process_order.insert(0, sed_flux)
+
+    # H2-3: the Toxin tracer reads FloatingAlgae's biomass +
+    # algal_death_rate cache (set when FloatingAlgae fires first), so
+    # it goes after the algae; placed just before Alkalinity so the
+    # carbonate/pH solver stays strictly last (the Section-5
+    # contract). n_toxins==0 (default) -> not wired -> bit-identical.
+    if n_toxins > 0:
+        toxin = Toxin(
+            parameters=base_params.get("Toxin", {}), time_step=time_step
+        )
+        process_order.insert(
+            process_order.index(alkalinity), toxin
+        )
+
+    # H2-5: the AttributionTracer is a decoupled passive/first-order/
+    # water-age constituent (reads only its own state +
+    # water_temperature -> order-independent); placed just before
+    # Alkalinity (the H2-3 Toxin slot) so the carbonate/pH solver
+    # stays strictly §5-last. n_attrib_tracers==0 (default) -> not
+    # wired -> bit-identical.
+    if n_attrib_tracers > 0:
+        attribution_tracer = AttributionTracer(
+            parameters=base_params.get("AttributionTracer", {}),
+            time_step=time_step,
+        )
+        process_order.insert(
+            process_order.index(alkalinity), attribution_tracer
+        )
 
     # --- Model stand-in + init_process wiring ---
     model = _DemoModel(process_order)
