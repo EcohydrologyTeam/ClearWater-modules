@@ -55,6 +55,65 @@ logger = logging.getLogger(__name__)
 _DOX_FALLBACK_MG_PER_L = 8.0
 
 
+# ---------------------------------------------------------------------------
+# K-2: salinity-aware CH4 / H2S salting-out factors. Canonical extension
+# beyond NSM2 (Fortran has no salinity term for CH4/H2S). Source choices
+# and Tier-6 anchors documented in ``design/k2_ch4_h2s_salinity_research.md``.
+# Both factors are exactly 1.0 at salinity=0 (the S=0 carve-out, same
+# discipline as S4-2.5 DOX O2sat / S4-2.5b N2/CO2 Henry).
+# ---------------------------------------------------------------------------
+
+def ch4_salinity_factor(
+    t_water_c: ArrayLike,
+    salinity: ArrayLike = 0.0,
+) -> ArrayLike:
+    """CH4 multiplicative salting-out factor — Setschenow form anchored
+    to Wiesenburg & Guinasso (1979) seawater solubility.
+
+    Returns ``Ks_CH4(S) = exp(−kS_CH4 · S)`` with ``kS_CH4 = 0.00862
+    PSU⁻¹``, anchored so that ``Ks_CH4(S=35 PSU) ≈ 0.74`` matches
+    Wiesenburg & Guinasso 1979 Table III seawater solubility reduction
+    (≈26%) at 25 °C. The T-dependence of the full W&G 1979 multi-term
+    form (``B1 + B2(T/100) + B3(T/100)²``) is mild over 0–30 °C; this
+    first-order Setschenow approximation is T-independent and captures
+    the dominant salinity direction. **A T-dependent refinement using
+    the verified W&G 1979 Table II coefficients (primary source) is a
+    documented follow-up** — flagged in
+    ``k2_ch4_h2s_salinity_research.md`` §3.
+
+    ``Ks_CH4 = 1.0`` exactly at S=0 (``exp(0)`` is IEEE-exact) →
+    bit-identical to the pre-K-2 freshwater path.
+
+    Args:
+        t_water_c | °C  | water temperature (unused in this first-order
+            form; kept in the signature for the T-dependent refinement).
+        salinity  | PSU | practical salinity (default 0.0 = freshwater).
+    """
+    del t_water_c  # T-dependence is a documented follow-up; see docstring.
+    return np.exp(-0.00862 * np.asarray(salinity, dtype=np.float64))
+
+
+def h2s_salinity_factor(salinity: ArrayLike = 0.0) -> ArrayLike:
+    """H2S multiplicative salting-out factor — Setschenow form anchored
+    to Hershey et al. (1988).
+
+    Returns ``Ks_H2S(S) = exp(−kS_H2S · S)`` with ``kS_H2S = 0.00168
+    PSU⁻¹``, anchored so that ``Ks_H2S(S=35 PSU) ≈ 0.943`` matches
+    the Hershey et al. 1988 figure 2 trend at 25 °C (≈5.7% salting-
+    out — H2S is more polar / more soluble in salt water than CH4).
+    T-independent first implementation; a T-dependent refinement is a
+    follow-up if Lake Pontchartrain / ACTIONS calibration shows H2S
+    sensitivity. See ``k2_ch4_h2s_salinity_research.md`` §4.
+
+    ``Ks_H2S = 1.0`` exactly at S=0 → bit-identical to the pre-K-2
+    freshwater path.
+
+    Args:
+        salinity | PSU | practical salinity (default 0.0 = freshwater).
+    """
+    return np.exp(-0.00168 * np.asarray(salinity, dtype=np.float64))
+
+
 class MethaneSulfide(Process):
     """NSM2 methane (``CH4``) + sulfide (``HxS``) cycle.
 
@@ -243,6 +302,14 @@ class MethaneSulfide(Process):
         """
         t_water_c = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
+        # K-2: salinity forcing for CH4/H2S salting-out (Wiesenburg &
+        # Guinasso 1979 / Hershey et al. 1988). Absent ``salinity`` ->
+        # 0.0 -> factors return 1.0 exactly -> degassing terms
+        # byte-identical to the pre-K-2 freshwater path.
+        if "salinity" in registry:
+            salinity = registry.get_at_time("salinity", time)
+        else:
+            salinity = 0.0
         # J-2 SedFlux wiring: when enabled, read the SedFlux-provided
         # CH4/H2S sediment-water fluxes (SedFlux runs first per spec §5).
         # Skipped when use_SedFlux=False -> parameterized rch4_20/rh2s_20
@@ -273,7 +340,12 @@ class MethaneSulfide(Process):
             rch4_tc = arrhenius_correction(
                 t_water_c, self.rch4_20, self.rch4_theta
             )
-            ch4_atm = ka * self.ch4_gas_factor * ch4
+            # K-2: salting-out enhances degassing — apply 1/Ks_CH4(T,S)
+            # so the C_sat ≈ 0 simplification (D-MS-3) captures the
+            # salinity direction. At S=0, Ks=1 -> ch4_atm byte-unchanged.
+            ch4_atm = ka * self.ch4_gas_factor * ch4 / ch4_salinity_factor(
+                t_water_c, salinity
+            )
             ch4_ox = dox / (self.KsOch4 + dox) * kch4_tc * ch4
             if self.use_SedFlux and self._sed_jch4 is not None:
                 # SedFlux JCH4 = escaping aqueous methane in
@@ -302,7 +374,13 @@ class MethaneSulfide(Process):
                 t_water_c, self.rh2s_20, self.rh2s_theta
             )
             fh2s = self._fh2s(ph, hxs)
-            h2s_atm = ka * self.h2s_gas_factor * hxs * fh2s
+            # K-2: salting-out enhances degassing — apply 1/Ks_H2S(S)
+            # to the H2S volatile-fraction degassing. At S=0, Ks=1 ->
+            # h2s_atm byte-unchanged.
+            h2s_atm = (
+                ka * self.h2s_gas_factor * hxs * fh2s
+                / h2s_salinity_factor(salinity)
+            )
             hs_ox = (
                 dox / (self.KsOhs + dox) * khs_tc * hxs * (1.0 - fh2s)
             )
