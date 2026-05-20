@@ -67,6 +67,6 @@ The Fortran NSM2 collapses these flows into a single Di Toro accounting because 
 
 **Step-3 ↔ Step-4 join is complete on `step3-step4-join` (J-0…J-3 + J-1b closeout).** No further deferred work in this join. The next phase is the §6 cutover gate, at which point this branch is the integrated NSM2 contribution.
 
-## 6. Carried forward as separate Step-4 work (not J-1b)
+## 6. Carried forward as separate Step-4 work — **K-1 update**
 
-- **CBOD sedimentation mass leak.** `cbod.py:340` subtracts settling without routing the mass; settled CBOD vanishes. Closing this requires either (a) routing to the legacy POM (matches the algae/benthic-algae pattern) or (b) routing to Di Toro JPOC via a unit-reconciled Fortran-equivalent term, or (c) routing to RPOC/LPOC (cleanest with multipool OM). Out of join scope — propose a Step-4 follow-up issue.
+- **CBOD sedimentation mass leak. CLOSED IN K-1 (2026-05-19).** Resolved via option (b) above (Fortran-NSM2-faithful per Decision #7): `SedFlux._compute_deposition_from_registry` now adds the Fortran direct-to-bed term `JPOC(g) += ksbod_tc·CBOD/roc · FCBOD{g} · depth` in mechanistic mode, with the explicit `* depth` factor restoring dimensional correctness against JPOC's documented g-C/m²/d unit. Cross-process binding to `CBOD` in `SedFlux.init_process` (mirrors POM's binding pattern). Legacy POM does not consume CBOD, so no double-counting. The parallel-architecture invariant for algae/benthic-algae (§3.1, §3.2) is UNCHANGED. In parameterized mode (`use_SedFlux=False`) the pre-existing leak persists (matches pre-K-1 behaviour) — Tier-2 9e3d157 byte-identical preserved.

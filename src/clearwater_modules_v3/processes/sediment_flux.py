@@ -390,6 +390,13 @@ class SedFlux(Process):
         self.vsr = float(user_params.pop("vsr", self.DEFAULTS["vsr"]))
         self.provider_name = provider_name
         self.provider: SedimentFluxProvider = _PROVIDERS[provider_name](**user_params)
+        # K-1 cross-process binding state; populated by ``init_process``
+        # when a Model with a CBOD process is supplied. Defaults here
+        # so callers that exercise ``_compute_deposition_from_registry``
+        # without going through ``init_process`` (e.g., unit tests on
+        # the J-1 LPOC/RPOC routing) don't trip ``AttributeError``.
+        self.use_CBOD = False
+        self.cbod_process = None
 
     @ProcessFactory.register("sediment_flux")
     @staticmethod
@@ -397,12 +404,26 @@ class SedFlux(Process):
         return SedFlux(**config)
 
     def init_process(self, model: "Model", registry: VariableRegistry) -> None:
-        """Delegate fresh-start bed-state init to the provider (spec §6)."""
+        """Delegate fresh-start bed-state init to the provider (spec §6);
+        bind cross-process refs for K-1 CBOD direct-to-bed routing."""
         if self.provider.has_persistent_state:
             ref = registry.get_at_time("water_temperature", None) if hasattr(
                 registry, "get_at_time"
             ) else None
             self.provider.init_state(registry, ref)
+        # K-1: cross-process bind to CBOD (mirror POM's binding pattern).
+        # Used by ``_compute_deposition_from_registry`` in the Di Toro
+        # path to close the Step-4 CBOD sedimentation mass leak
+        # (cbod.py:340 subtracts settling without routing the mass).
+        # Always bound when CBOD is in the model; the contribution is
+        # zero when ksbod_20=0 (the v3/v1/Fortran/QUAL2E default).
+        self.use_CBOD = (
+            model.has_process("CBOD") if hasattr(model, "has_process") else False
+        )
+        if self.use_CBOD:
+            self.cbod_process = model.get_process("CBOD")
+        else:
+            self.cbod_process = None
 
     def from_hotstart(self, attrs: dict) -> None:
         """Restore persistent bed state (spec §4.1/§6 hotstart contract)."""
@@ -472,36 +493,36 @@ class SedFlux(Process):
         Analogous JPON (FLPON1/FRPON1/FRPON2) and JPOP. Labile
         particulate contributes nothing to G3 (Fortran convention).
 
-        **J-1b audit conclusion — Fortran direct-to-bed terms
-        intentionally absent.** The Fortran ``SedimentPOM`` adds three
+        **J-1b / K-1 audit conclusion — partial direct-to-bed routing.**
+        The Fortran ``SedimentPOM`` (modSedFlux.f90:956-990) adds three
         direct-to-bed contributions beyond the LPOC/RPOC particulate
-        block above: algae settling (``vsap·Ap``), CBOD sedimentation
-        (``ksbod_tc·CBOD/roc``), and benthic-algae death
-        (``BenthicDeath·(1-Fw)·rcb``) — modSedFlux.f90:956-990.
+        block above. The J-1b audit
+        (``design/nsm2_sediment_diagenesis_j1b_audit.md``) determined
+        their disposition in v3 Step-4's "parallel" architecture:
 
-        The J-1b audit (``design/nsm2_sediment_diagenesis_j1b_audit.md``)
-        established that **these terms are NOT needed in v3 Step-4's
-        "parallel" architecture (Decision #1):**
+        * **Algae settling (``vsap·Ap``)** and **benthic-algae death
+          (``BenthicDeath·(1-Fw)·rcb``)** route through the v3 *legacy
+          POM Process* (``floating_algae`` / ``benthic_algae`` caches
+          ``algal_pom_from_settling_rate`` /
+          ``balgae_pom_from_mortality_rate`` consumed by ``pom.py``).
+          The legacy POM is active in the NSM2 demo. Adding the Fortran
+          direct terms here would **double-count vs the legacy POM**
+          — they remain intentionally absent.
+        * **CBOD sedimentation (``ksbod_tc·CBOD/roc``)** was a Step-4
+          mass leak (``cbod.py:340`` subtracted settling from CBOD
+          without routing the mass) and is **CLOSED IN K-1**: this
+          method adds the Fortran term in mechanistic mode with the
+          unit-correct ``* depth`` factor (the Fortran formula was
+          dimensionally ambiguous against JPOC's documented
+          g-C/m²/d). Legacy POM does not consume CBOD, so no
+          double-count. Cross-process binding to CBOD is set up in
+          ``init_process``.
 
-        * Algae settling and benthic-algae death route through the v3
-          *legacy POM Process* (``floating_algae`` /
-          ``benthic_algae`` cache ``algal_pom_from_settling_rate`` /
-          ``balgae_pom_from_mortality_rate`` consumed by
-          ``pom.py``'s ``run``). The legacy POM is active in the NSM2
-          demo (verified live). Adding the Fortran direct terms here
-          would **double-count against the legacy POM**.
-        * CBOD sedimentation is a separate Step-4 mass leak
-          (``cbod.py:340`` subtracts settling from CBOD but does not
-          route the mass anywhere) — flagged for separate work, not a
-          J-1b concern.
-
-        The Fortran NSM2 combined these flows into one Di Toro
-        accounting because Fortran has no parallel legacy POM. v3's
-        parallel architecture routes the same physical mass flows
-        through two distinct bed-OM models (Di Toro + legacy POM),
-        by deliberate design. **Therefore this method intentionally
-        ships only the LPOC/RPOC particulate path** — the structural
-        invariant is asserted by
+        The Fortran NSM2 collapsed these flows into one Di Toro
+        accounting because it has no parallel legacy POM. v3 routes
+        two of the three through the legacy POM (deliberate design,
+        Decision #1) and the third (CBOD) through this method (K-1).
+        The structural invariant is asserted by
         ``tests/v3/test_sediment_diagenesis_j1b_v3.py``.
         """
         required = ("RPOC", "LPOC", "RPON", "LPON", "RPOP", "LPOP")
@@ -532,11 +553,40 @@ class SedFlux(Process):
                 vsr * (1.0 - FR1 - FR2) * R,
             ])
 
-        return {
-            "JPOC": _route(LPOC, RPOC, P.FLPOC1, P.FRPOC1, P.FRPOC2),
-            "JPON": _route(LPON, RPON, P.FLPON1, P.FRPON1, P.FRPON2),
-            "JPOP": _route(LPOP, RPOP, P.FLPOP1, P.FRPOP1, P.FRPOP2),
-        }
+        JPOC = _route(LPOC, RPOC, P.FLPOC1, P.FRPOC1, P.FRPOC2)
+        JPON = _route(LPON, RPON, P.FLPON1, P.FRPON1, P.FRPON2)
+        JPOP = _route(LPOP, RPOP, P.FLPOP1, P.FRPOP1, P.FRPOP2)
+
+        # K-1: close the Step-4 CBOD sedimentation mass leak.
+        # ``cbod.py:340`` subtracts ``settling_rate = ksbod_tc * cbod``
+        # from CBOD but does not route the mass. The Fortran
+        # ``SedimentPOM`` (modSedFlux.f90:956-960) routes settled CBOD
+        # to JPOC via ``ksbod_tc · FCBOD{g} · CBOD / roc``. The Fortran
+        # formula is missing an explicit ``* depth`` factor; v3 adds it
+        # so the resulting flux is dimensionally correct (g-C/m²/d, not
+        # g-C/m³/d). Algebra: ``ksbod_tc * cbod`` is mg-O₂/L/d (= g-O₂/m³/d);
+        # multiplying by depth (m) gives g-O₂/m²/d; ``/ ROC`` gives g-C/m²/d.
+        # Mass routed only to JPOC (CBOD has no N/P composition in v3);
+        # JPON/JPOP unaffected. Algae/benthic-algae direct paths remain
+        # absent (legacy POM parallel architecture; J-1b audit).
+        if self.use_CBOD and self.cbod_process is not None:
+            cbod_settling = np.asarray(
+                getattr(self.cbod_process, "cbod_settling_rate", 0.0),
+                dtype=np.float64,
+            )
+            depth_arr = np.asarray(
+                registry.get_at_time("depth", time), dtype=np.float64,
+            )
+            FCBOD3 = 1.0 - P.FCBOD1 - P.FCBOD2
+            # Areal CBOD-derived C flux to bed (g-C/m²/d).
+            cbod_to_bed_C = cbod_settling * depth_arr / _sd.ROC
+            JPOC = JPOC + np.stack([
+                P.FCBOD1 * cbod_to_bed_C,
+                P.FCBOD2 * cbod_to_bed_C,
+                FCBOD3 * cbod_to_bed_C,
+            ])
+
+        return {"JPOC": JPOC, "JPON": JPON, "JPOP": JPOP}
 
 
 __all__ = [

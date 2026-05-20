@@ -48,28 +48,27 @@ def test_legacy_pom_active_in_nsm2_demo_parallel_architecture():
 
 
 def test_sedflux_does_not_route_algae_or_benthic_direct_to_bed():
-    """J-1b architectural invariant: SedFlux's deposition routing
-    handles ONLY the LPOC/RPOC particulate path (J-1 / extraction §4
-    lines 944-952). The Fortran's additional direct-to-bed
-    contributions from algae (vsap·Ap), CBOD (ksbod_tc·CBOD), and
-    benthic-algae (BenthicDeath·(1-Fw)) are INTENTIONALLY ABSENT —
-    they would double-count against the legacy POM Process (algae /
-    benthic) and CBOD is a separate Step-4 mass leak with unit-
-    reconciliation requirements not yet resolved.
+    """J-1b architectural invariant (refined post-K-1): SedFlux's
+    deposition routing handles the LPOC/RPOC particulate path (J-1)
+    AND the CBOD direct-to-bed path (K-1, closes Step-4 mass leak).
+    The Fortran's algae (``vsap·Ap``) and benthic-algae
+    (``BenthicDeath·(1-Fw)``) direct-to-bed contributions remain
+    INTENTIONALLY ABSENT — they would double-count against the
+    parallel-architecture legacy POM Process.
 
     Encoded by checking the source: the executable body of
-    ``_compute_deposition_from_registry`` must not reference vsap,
-    ksbod, BenthicDeath, or read the algae/CBOD pools from the
-    registry. (The docstring is allowed to mention these tokens as
-    part of the audit narrative — only the code is checked.)"""
+    ``_compute_deposition_from_registry`` must not reference
+    ``vsap``, ``BenthicDeath``, or read the algae pools (``Ap``,
+    ``Ab``) from the registry. (The docstring is allowed to mention
+    these tokens as part of the audit narrative — only the code is
+    checked. CBOD/ksbod references became allowed in K-1.)"""
     src = inspect.getsource(SedFlux._compute_deposition_from_registry)
     # Strip the docstring: take everything after the second `"""`.
     parts = src.split('"""')
     body = "".join(parts[2:]) if len(parts) >= 3 else src
-    forbidden = ("vsap", "ksbod", "BenthicDeath",
+    forbidden = ("vsap", "BenthicDeath",
                  "registry.get_at_time('Ap'", "registry.get_at_time(\"Ap\"",
-                 "registry.get_at_time('Ab'", "registry.get_at_time(\"Ab\"",
-                 "registry.get_at_time('CBOD'", "registry.get_at_time(\"CBOD\"")
+                 "registry.get_at_time('Ab'", "registry.get_at_time(\"Ab\"")
     for token in forbidden:
         assert token not in body, (
             f"J-1b architectural invariant violated: SedFlux routing "
