@@ -422,6 +422,12 @@ class SedFlux(Process):
             "do": "DOX", "nh4": "NH4", "no3": "NO3", "dip": "TIP",
             "dic": "DIC", "ch4": "CH4", "h2s": "H2S", "dsi": "DSi",
             "so4": "SO4",
+            # J-3: salinity is first-class (post-2026-05-17 reframing;
+            # Lake Pontchartrain / ACTIONS). The kernel switches to the
+            # saltwater SO4 branch when salinity > 0.01 (extraction
+            # §6.6 / modSedFlux:1136-1142). Default 0 (freshwater) ->
+            # kernel takes ``SO4_fresh`` branch -> previous behaviour.
+            "salinity": "salinity",
         }
         overlying = {
             k: registry.get_at_time(v, time)
