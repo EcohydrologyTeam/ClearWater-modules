@@ -162,3 +162,4 @@ dmypy.json
 /src/clearwater_modules_v2/met.zarr
 /src/.vscode
 CLAUDE.md
+.idea/*
