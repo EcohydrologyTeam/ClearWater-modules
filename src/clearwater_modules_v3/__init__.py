@@ -18,6 +18,11 @@ See ``design/clearwater_modules_v3_tsm_design_specification.md`` and the
 umbrella ``design/clearwater_modules_v3_architecture_specification.md``.
 """
 
+# Distribution version. Hatchling reads it from here (see
+# ``[tool.hatch.version]`` in pyproject.toml); it lived in
+# ``clearwater_modules_v2/__init__.py`` until that package was removed.
+__version__ = "0.4.0"
+
 from clearwater_modules_v3 import parameters
 from clearwater_modules_v3 import utils
 # Phase I-4 / F9 (2026-05-21): ``examples`` is no longer eagerly

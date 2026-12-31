@@ -23,15 +23,14 @@ This Python library is a port and modernization of the algorithms and structures
 - Zhang, Zhonglong and Billy E. Johnson. 2016. Aquatic contaminant and mercury simulation modules developed for hydrologic and hydraulic models. Vicksburg, MS: Environmental Laboratory, U. S. Army Engineer Research and Development Center (ERDC). Environmental Quality Technology Research Program (EQTRP). ERDC/EL Technical Report 16-8. https://hdl.handle.net/11681/20249
 - Johnson, Billy E. and Zhonglong Zhang. 2016. Testing and Validation Studies of the NSMII-Benthic Sediment Diagenesis Module. Vicksburg, MS: Environmental Laboratory, U. S. Army Engineer Research and Development Center (ERDC). Ecosystem Management and Restoration Research Program (EMRRP). ERDC/EL Technical Report 16-11. https://hdl.handle.net/11681/20343
 
-## Streaming-branch additions
+## Version tracks in this repository
 
-This is the `streaming` branch. The branch carries a set of additions on top of the public `main` that target real-world coupling with two-dimensional transport drivers (in particular ClearWater-Riverine on HEC-RAS-2D) and that improve numerical robustness, hotstart support, and per-timestep performance. The branch hosts three coexisting tracks:
+The repository ships two coexisting packages:
 
-1. **`clearwater_modules` (v1)** — the function-style framework hardened in April–May 2026 with the latent-heat unit fix, thin-water stability guard, hotstart-from-`xr.Dataset`, multi-cell-safe debug-print removal, wet-mask gating, and the 418× kernel optimization. Documented in the sections below.
-2. **`clearwater_modules_v2`** — the class-based framework authored by LimnoTech (Paul Tomasula, Anthony Aufdenkampe, Jason Rutyna, Sarah Jordan), mirrored from `upstream/memory-refactor-pytestUpdate`. v2 introduces YAML-driven configuration via `init_from_file`, per-process substepping, and a chunking execution path. It is the architectural baseline for v3.
-3. **`clearwater_modules_v3`** — the convergence of v1 and v2 into a single coherent codebase. v3 keeps v2's framework and adds v1's optimization and correctness work. v3 development happens entirely on this branch; the v3 1.0.0 release will go upstream when the work is ready for LimnoTech review. See the dedicated v3 section below.
+1. **`clearwater_modules` (v1)** — the original function-style framework, hardened in April and May 2026 with the latent-heat unit fix, thin-water stability guard, hotstart from an `xr.Dataset`, multi-cell-safe debug-print removal, wet-mask gating, and the kernel optimization. Documented in the sections below.
+2. **`clearwater_modules_v3`** — the Aquatic Processes Library, and the convergence of v1 and the v2 refactor into one coherent codebase. v3 keeps v2's `Process` abstraction, YAML-driven configuration, per-process substepping, and chunking execution path, and adds v1's optimization and correctness work together with v3-native NSM1 and TSM process implementations. See the dedicated v3 section below.
 
-The remaining sections document the three tracks separately; the rest of the upstream README continues to apply unchanged.
+The `clearwater_modules_v2` package that introduced the refactor has been removed; every v2 process and helper was ported into v3 in-tree. Code that imported `clearwater_modules_v2` should import `clearwater_modules_v3`.
 
 ## TSM stability and correctness
 
@@ -152,19 +151,18 @@ The base `Model` design uses a decorator, `@register_variable(models=...)`, to w
 
 ## Tests
 
-### v1 + v2 (legacy and refactored)
+### v1 (legacy)
 
-The branch ships 430 passing tests with 2 expected-failure cases that hold the pre-latent-heat-fix expected-value baseline. Continuous integration runs on Windows, Linux, and macOS (commit `ae2c5d5`). Notable test modules include:
+The v1 suite runs 413 passing tests with 2 expected-failure cases that hold the pre-latent-heat-fix expected-value baseline. Continuous integration runs on Windows, Linux, and macOS (commit `ae2c5d5`). Notable test modules include:
 
 - `test_5_tsm_calculations.py` (15 rebaselined expected values, energy-balance regression)
 - `test_tsm_latent_heat.py` (9 tests, Kelvin-to-Celsius regression guard)
 - `test_tsm_stability_ramp.py` (6 tests covering the depth ramp and rate cap)
 - `test_hotstart_roundtrip.py` (4 cases, NSM1 + TSM, `rtol=1e-12`)
-- `test_5_benthic_algae_calculations_v2.py`, `test_5_floating_algae_calculations_v2.py`, `test_5_nitrogen_calculations_v2.py` (v1-parity for the v2 modules)
 
 ### v3
 
-`tests/v3/` ships 153 passing tests in 0.24 s, organized into roughly four groups: regression-suite ports of the v1 TSM tests against the v3 `Temperature` API (calculations, latent-heat, stability-ramp), v3-specific tests for the merge work (sediment-diffusivity Fortran parity, dynamic sediment-T evolution, hotstart roundtrip), Phase R-1 through R-3 robustness tests for the resolved review findings, and Phase R-4/R-5 wet/dry-transition, NaN-propagation, and non-integer-second-time_step tests. Notable test files include:
+`tests/v3/` runs 708 passing tests with 17 skipped, organized into roughly four groups: regression-suite ports of the v1 TSM tests against the v3 `Temperature` API (calculations, latent-heat, stability-ramp), v3-specific tests for the merge work (sediment-diffusivity Fortran parity, dynamic sediment-T evolution, hotstart roundtrip), Phase R-1 through R-3 robustness tests for the resolved review findings, and Phase R-4/R-5 wet/dry-transition, NaN-propagation, and non-integer-second-time_step tests. Notable test files include:
 
 - `test_5_tsm_calculations_v3.py` (15 v1-parity TSM calculation tests)
 - `test_tsm_latent_heat_v3.py` (12 tests pinning the Lv unit fix)
@@ -173,66 +171,82 @@ The branch ships 430 passing tests with 2 expected-failure cases that hold the p
 - `test_hotstart_roundtrip_v3.py` (12 tests covering Temperature `to_hotstart` / `from_hotstart` and Model lifecycle hooks)
 - `test_model_orchestration_v3.py`, `test_model_robustness_v3.py`, `test_model_minor_v3.py` (Model orchestration, kernel-optimization, wet-mask, hotstart, chunking, idempotency, validation)
 - `test_config_init_robustness_v3.py` (YAML loader error reporting; deep-key paths, hotstart and wet_mask validation)
-- `test_v2_helper_contract.py` (pins the v2 helper-function signatures so upstream changes surface as CI failures)
 - `test_wet_dry_transition_v3.py`, `test_nan_propagation_e2e_v3.py`, `test_schedule_non_integer_v3.py` (R-4/R-5 coverage)
 
 Run the v3 suite with `pixi shell -e dev` then `pytest tests/v3/`.
 
 ## Repository Directories
 
+**[`src`](src)** contains the source code: `clearwater_modules` (v1) and `clearwater_modules_v3` (the Aquatic Processes Library).
+
+**[`examples`](examples)** contains tutorials and useful Juptyer Notebooks.
+
+**[`docs`](docs)** contains relevant reference documentation.
+
+**[`tests`](tests)** contains the test suites; the v3 suite lives in [`tests/v3`](tests/v3).
+
+**[`design`](design)** contains the design specifications and review records for v3.
+
 ## Getting Started
 
 ### Installation
 
-ClearWater-modules was developed against **Python 3.11** (see `pyproject.toml`).
+Follow these steps to install the ClearWater Modeling System and its dependancies in a custom Python environment.
 
-Follow these steps to install.
+We recommend using [pixi](https://pixi.prefix.dev/latest/), the next-generation reproducible package management tool built on [conda](https://docs.conda.io/projects/conda/en/stable/) tooling.
 
-#### Production
+If you are new to pixi but familiar with conda, this [Switching from Conda](https://pixi.prefix.dev/latest/switching_from/conda/) documentation succinctly compares similarities and differences.
 
-Production installation instructions are forthcoming. For now, follow the [Developer](#developer) instructions.
+Alternately, use a conda environment with the same dependencies.
 
-#### Developer
+#### 1. Install Pixi
 
-##### 1. Install Pixi
+Follow [Pixi Installation](https://pixi.prefix.dev/latest/installation/) instructions for your platform.
 
-We recommend installing [pixi](https://pixi.prefix.dev/latest/), a fast, modern, and reproducible package management tool.
+#### 2. Clone or Download the ClearWater family of repositories
 
-##### 2. Clone the ClearWater family of repositories
+There are three repositories which house the dependencies for this project. Navigate to each of the repositories listed below and follow the instructions to clone them to your local machine.
 
-Three repositories house the dependencies for this project. Navigate to each repository listed below and follow its instructions to clone it to your local machine:
+- [ClearWater-riverine](https://github.com/EcohydrologyTeam/ClearWater-riverine) transport process simulator
+- [ClearWater-data](https://github.com/EcohydrologyTeam/ClearWater-data) perforamant data access and storage protocols
+- [ClearWater-modules](https://github.com/EcohydrologyTeam/ClearWater-modules) (optional) water quality reaction process simulator
 
-- [clearwater-modules](https://github.com/EcohydrologyTeam/ClearWater-modules)
-- [clearwater-riverine](https://github.com/EcohydrologyTeam/ClearWater-riverine)
-- [clearwater-data](https://github.com/EcohydrologyTeam/ClearWater-data)
+From these Github sites, click on the green "Code" dropdown button near the upper right. Select to either "Open in GitHub Desktop" (i.e. git clone) or "Download ZIP". 
 
-From the GitHub site, click the green "Code" dropdown near the upper right. Choose either "Open with GitHub Desktop" or "Download ZIP." We recommend GitHub Desktop so you can pull updates easily.
+We recommend using GitHub Desktop, to most easily manage git workflows by providing excellent visuals for stagging commits, exploring commit histories, comparing branches, and resolving merge conflicts in tight integration with Visual Studio Code.
 
-Place your copy of each repository in any convenient location on your computer.
+Place your copy of these repos in any convenient location on your computer. Make sure that all are stored in the same directory OR you will need to update the `pyproject.toml` so that the `[pixi.tool.feature.dev.pypi-dependencies]` point to the correct location of your local clones.
 
-##### 3. Create the Python environment using pixi
+### 3. Create Clearwater Workspace and Python Environments 
 
-Navigate to the directory of the `clearwater-modules` repository you cloned. To install the development environment, run:
+Create a project-specific Pixi workspace and Python enviornment(s) from the `pyproject.toml` manifest file.
 
-```bash
+#### Production 
+
+Pardon our mess! Production instructions coming soon. For now you can install using the [Developer](#developer) instructions. 
+
+#### Developers
+
+Developer instructions install all ClearWater repos in "editable" mode in a second `dev` environment.
+
+From your terminal or console, navigate to the directory of your `Clearwater-modules` clone and execute the following command to create a `dev` environment:
+
+```shell
 pixi install -e dev
 ```
 
-To activate the newly created environment, run:
+To activate this environment in your shell, run the following:
 
-```bash
+```shell
 pixi shell -e dev
 ```
 
-You should now be able to run the example notebooks and create your own.
+You should now be able to run the examples and create your own Jupyter Notebooks!
 
-## Examples
+### Examples
 
-The `examples/` directory contains Jupyter notebooks and supporting data:
+Try running our [03_Example_Coupled_TSM_and _Riverine.ipynb](examples/03_Example_Coupled_TSM_and _Riverine.ipynb) Jupyter Notebook.
 
-- `Implement_TSM_Example.ipynb`: a worked example that builds and runs the TSM `EnergyBudget` model
-- `model_architecture.ipynb`: a walkthrough of the variable and process registration design
-- `V2/`: example workflows for the experimental v2 modules
 
 ## Contributing
 
@@ -240,9 +254,9 @@ We welcome your pull request.
 
 ## Acknowledgements
 
-The vision for modernizing this library, including the initial port to Python from Fortran, was developed by:
+This library is developed by ERDC-EL through funding from the ECOMOD project.
 
-- Dr. Todd E. Steissberg (ERDC-EL)
+Dr. Todd E. Steissberg (ERDC-EL) developed the vision for modernizing TSM, NSM, and related modules into this library, including coding the initial port form Fortran to Python.
 
 The algorithms and structure of this program were adapted from the Fortran 95 version 1.0 of these modules, originally developed by:
 
