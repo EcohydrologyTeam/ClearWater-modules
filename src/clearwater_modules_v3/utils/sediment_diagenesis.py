@@ -94,7 +94,8 @@ class DiagenesisParameters:
     kdh2s2: float = 100.0
     kdpo42: float = 20.0
     KsSO4: float = 1.08
-    vb: float = 0.0025          # m/a per Fortran comment; used as-is (ext §2)
+    vb: float = 0.0025 / 365.0  # m/d; burial velocity, 0.0025 m/yr converted
+                                # as in modSedFlux.f90:688 (ext §2)
     Css2: float = 0.5
     KBSi2: tuple = (0.5, 1.1)
     delta_kdsi1: float = 20.0

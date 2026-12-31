@@ -77,8 +77,9 @@ def test_sod_excludes_escaping_methane_and_sulfide_o2_demand():
     # The total O2-demand-equivalents leaving the bed cannot exceed
     # the inputs (mass / O2-equivalent balance with allowance for
     # diagenesis-routed-via-denitrification — JC_dn).
-    JC = 0.035 * 0.1 * 20.0 / (0.035 * 0.1 + 0.0025)   # steady G1 POC2 diag
-    JC += 0.0018 * 0.1 * 5.0 / (0.0018 * 0.1 + 0.0025)  # G2
+    vb = sd.DiagenesisParameters().vb
+    JC = 0.035 * 0.1 * 20.0 / (0.035 * 0.1 + vb)   # steady G1 POC2 diag
+    JC += 0.0018 * 0.1 * 5.0 / (0.0018 * 0.1 + vb)  # G2
     JN = JC * 0.15 / 1.0   # approx
     upper = JC * sd.ROC + 1.714 * JN
     assert sod + jch4 + jch4g + jh2s <= upper * 1.1   # small slack for ICs

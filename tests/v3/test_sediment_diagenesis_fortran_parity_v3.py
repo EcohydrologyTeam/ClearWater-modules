@@ -53,8 +53,8 @@ def test_deposition_routing_matches_fortran_sedimentpom_exactly():
 def test_steady_state_gpool_closed_form_matches_fortran():
     """Steady state (opt 1): POC2(i) = JPOC(i)/(KPOC_tc(i)*h2+vb)
     exactly (modSedFlux.f90:995). KPOCG1_tc(20degC)=0.035,
-    KPOCG2_tc=0.0018, KPOC_tc(3)=0; h2=0.1; vb=0.0025 (extraction
-    §2/§3). Hand-computed, asserted against the kernel."""
+    KPOCG2_tc=0.0018, KPOC_tc(3)=0; h2=0.1; vb=0.0025 m/yr,
+    converted to m/d (modSedFlux.f90:688; extraction §2/§3). Hand-computed, asserted against the kernel."""
     P = sd.DiagenesisParameters(SedFlux_solution_option=1)
     S = sd.DiagenesisState.zeros(1)
     JPOC = np.array([[2.0], [1.0], [0.4]])
@@ -65,7 +65,7 @@ def test_steady_state_gpool_closed_form_matches_fortran():
             DIC=np.array([0.02]), CH4=np.array([0.0]), H2S=np.array([0.0]),
             JPOC=JPOC, JPON=np.array([[0.3], [0.1], [0.04]]),
             JPOP=np.array([[0.04], [0.02], [0.006]]))
-    h2, vb = 0.1, 0.0025
+    h2, vb = 0.1, 0.0025 / 365.0
     K = [0.035, 0.0018, 0.0]                       # KPOC_tc at 20degC
     for i in range(3):
         expect = JPOC[i, 0] / (K[i] * h2 + vb)

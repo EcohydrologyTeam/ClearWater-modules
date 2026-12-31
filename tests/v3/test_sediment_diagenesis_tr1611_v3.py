@@ -200,6 +200,6 @@ def test_qual2kw_documented_cross_model_differences():
     QUAL2Kw uses a lumped fpoc split vs NSM2's labile/refractory."""
     d = sd.DiagenesisParameters()
     assert d.Dd[0] != QUAL2KW.get("Dd", 0.001)        # 0.0025 vs 0.001
-    assert d.vb != QUAL2KW["w2"]                       # 0.0025 vs 5e-6
+    assert d.vb != QUAL2KW["w2"]                       # 6.85e-6 vs 5e-6 m/d
     # The shared backbone (G-rates) is identical despite these:
     assert d.KPOCG1[0] == QUAL2KW["kdiaPOC"][0] == 0.035

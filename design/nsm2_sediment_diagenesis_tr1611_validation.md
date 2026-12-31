@@ -45,7 +45,7 @@ The report documents the three-way intercomparison of **NSMII vs SedFlux (Chapra
 | kst | 0.03 | 0.03 | — | ✓ |
 | KsSO4 | 1.08 | 1.08 | — | ✓ |
 | Css1/Css2 | 0.5 / 0.5 | 0.5 / 0.5 | 0.5 / 0.5 (m1/m2) | ✓ |
-| w2 (burial) | **4.93e-5 m/d** | **0.0025** ("m/a", units ambiguous — extraction §2 wart) | 5.0e-6 m/d | three values; all small |
+| w2 (burial) | **4.93e-5 m/d** | **6.85e-6 m/d** (0.0025 m/yr) | 5.0e-6 m/d | three values; all small |
 | Dd | **0.0005** θ1.08 | **0.0025** θ1.08 | 0.001 θ1.08 | three diffusion defaults |
 | Dp | **0.00003** θ1.117 | **0.00006** θ1.117 | 0.00012 θ1.117 | three particle-mixing defaults |
 | KsDp | 4.0 | 4.0 | — | ✓ |

@@ -53,7 +53,9 @@ def test_stoichiometric_constants_match_fortran_expressions():
 
 def test_canonical_parameter_defaults_match_extraction():
     P = sd.DiagenesisParameters()
-    assert P.h2 == 0.1 and P.focm2 == 0.4 and P.vb == 0.0025
+    assert P.h2 == 0.1 and P.focm2 == 0.4
+    # m/d: 0.0025 m/yr / 365 (modSedFlux.f90:688)
+    assert P.vb == 0.0025 / 365.0
     assert P.KPOCG1 == (0.035, 1.1) and P.KPOCG2 == (0.0018, 1.15)
     assert P.vnh41 == (0.1313, 1.123) and P.vch41 == (0.7, 1.079)
     assert P.FLPOC1 == 0.8 and P.FRPOC1 == 0.15 and P.FRPOC2 == 0.35

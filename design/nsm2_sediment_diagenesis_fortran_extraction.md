@@ -73,7 +73,7 @@ Compute these as the exact Fortran arithmetic expressions (not pre-evaluated dec
 | `kdsi2` | 100.0 | Si partition L2 | 530 |
 | `BFORmax` | 0.0 | benthic-stress O₂ history | 536 |
 
-**Unit caution:** `vb` default is **m/a** (m per year); all flux equations use `vb` directly with daily rates — confirm the unit handling at port time (the Fortran comment says m/a but the equations treat it as the burial velocity in the same time base as the daily kinetics; reproduce the Fortran arithmetic exactly and document the apparent unit). `res` is a *percentage* (convergence test multiplies by 100, `:1426`).
+**Units of `vb`:** the default is given in m per year. The Fortran divides it by 365 when the parameter is set (`modSedFlux.f90:688`), so the flux equations use m per day. The Python default is `0.0025 / 365.0` m/d (6.85e-6), and an override must be given in m/d. `res` is a *percentage* (convergence test multiplies by 100, `:1426`).
 
 ## 3. Temperature correction (`SedFluxTempCorrection`, `:909-934`; `Arrhenius_TempCorrection` modDLL)
 
