@@ -1,19 +1,41 @@
 [project]
-authors = [{name = "Paul Tomasula", email = "ptomasula@gmail.com"}]
-name = "ClearWater-modules"
+name = "clearwater_modules"
+description = "Clearwater Python transport model"
+authors = [
+    {name = "Paul Tomasula", email = "ptomasula@gmail.com"},
+    {name = "Isaac", email = ""},
+    {name = "Jason M Rutyna", email = "jrutyna@limno.com"},
+    {name = "Kelsey", email = ""},
+    {name = "Sarah Jordan", email = "sjordan@limno.com"},
+    {name = "Anthony Aufdenkampe", email = "aaufdenkampe@limno.com"},
+    {name = "Xavier", email = ""},
+    {name = "Todd Steissberg", email = "Todd.E.Steissberg@erdc.dren.mil"},
+]
+dynamic = ["version", "readme"]
 requires-python = ">= 3.11"
-version = "0.1.0"
 dependencies=[
     "dask",
-    "jupyterlab",
     "numpy",
     "pyyaml",
     "xarray>=2025.8",
 ]
 
+
+###############
+### Build 
+###############
 [build-system]
 build-backend = "hatchling.build"
 requires = ["hatchling"]
+
+# The version was read from ``clearwater_modules_v2/__init__.py`` until the v2
+# package was removed; it now comes from ``clearwater_modules_v3``, which
+# carries the same 0.4.0 the CHANGELOG records.
+[tool.hatch.version]
+path = "./src/clearwater_modules_v3/__init__.py"
+
+[tool.hatch.readme]
+path = "./README.md"
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -26,27 +48,28 @@ allow-direct-references = true
 #
 # Editable installs hid that: they place ``src/`` itself on ``sys.path``, which
 # exposes both packages, so every environment built with ``pip install -e``
-# worked while every wheel-based install lacked the library. ClearWater-HMS
-# consumes the v3 processes and installs this repository non-editable in CI and
-# for collaborators, where the missing package raised ModuleNotFoundError at
-# import.
+# worked while every wheel-based install lacked the library. Consumers that
+# install this repository non-editable, in CI and for collaborators, raised
+# ModuleNotFoundError at import.
 [tool.hatch.build.targets.wheel]
 packages = ["src/clearwater_modules", "src/clearwater_modules_v3"]
+
+
+########################
+### Pixi 
+########################
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
 platforms = ["linux-64", "osx-arm64", "win-64"]
 
-# Conda-side dependencies. Mirrors the modules-repo dev-env set so the
-# streaming env imports v1, v2, v3, ClearWater-data, and
-# ClearWater-Riverine-streaming with the same package versions LimnoTech
-# tests against. ``pyproj`` and ``numba`` are explicit (the former so a
-# binary wheel against conda's PROJ is preferred over a PyPI source
-# build that would need PROJ 9.4+; the latter for v1's kernel
-# optimization in ``clearwater_modules.utils``). The visualization
-# stack (geoviews, hvplot, panel, jupyterlab, etc.) is included for
-# notebook examples and pulls in h5py / geopandas / matplotlib / scipy
-# transitively, which clearwater_riverine needs.
+# Conda-side dependencies. ``pyproj`` and ``numba`` are explicit (the former so
+# a binary wheel against conda's PROJ is preferred over a PyPI source build that
+# would need PROJ 9.4+; the latter for v1's kernel optimization in
+# ``clearwater_modules.utils``). The visualization stack (geoviews, hvplot,
+# panel, jupyterlab, etc.) is included for the notebook examples and pulls in
+# h5py / geopandas / matplotlib / scipy transitively, which clearwater_riverine
+# needs.
 [tool.pixi.dependencies]
 # Direct runtime deps (clearwater_riverine reads HEC-RAS HDF; v1 uses
 # numba; pyproj is a binary dep that needs to come from conda not PyPI).
@@ -59,7 +82,7 @@ matplotlib = "*"
 shapely = "*"
 zarr = "*"
 netcdf4 = "*"
-# Visualization / notebook stack (matches modules-repo dev env).
+# Notebooks & Visualization
 geoviews = "*"
 hvplot = "*"
 panel  = "*"
@@ -74,21 +97,41 @@ geckodriver = "*"
 python-lsp-server = "*"
 pylsp-mypy = "*"
 
-#[tool.pixi.pypi-dependencies]
-#ClearWater-modules = { path = ".", editable = true }
+[tool.pixi.pypi-dependencies]
+clearwater_modules = { path = ".", editable = true }
+clearwater_riverine = { path = "../ClearWater-riverine", editable = true }
+clearwater_data = { path = "../ClearWater-data", editable = true }
+
+
+#############################
+### Pixi Dev Environment
+#############################
 
 [tool.pixi.environments]
 default = { solve-group = "default" }
 dev = { features = ["dev"], solve-group = "default" }
 
+[tool.pixi.feature.dev.dependencies]
+pytest = ">=9.0.2,<10"
+pytest-cov = ">=7.0.0,<8"
+pyright = "*"
+snakeviz = "*"
+
 [tool.pixi.feature.dev.pypi-dependencies]
-pytest = "*"
-clearwater_modules = { path = ".", editable = true}
-clearwater_data = { path = "../ClearWater-data", editable = true}
-clearwater_riverine = {path = "../ClearWater-riverine", editable=true}
+clearwater_modules = { path = ".", editable = true }
+clearwater_riverine = { path = "../ClearWater-riverine", editable = true }
+clearwater_data = { path = "../ClearWater-data", editable = true }
 
 [tool.pixi.tasks]
 # Imports clearwater_modules_v3 as well as v1: the task previously checked only
 # v1, so it reported a healthy install of a distribution whose wheel was missing
 # the Aquatic Processes Library entirely.
 verify-install = {cmd = "python -c \"import clearwater_data; import clearwater_riverine; import clearwater_modules; import clearwater_modules_v3;\""}
+
+[tool.pytest.ini_options]
+addopts = """
+    --cov=clearwater_modules_v3
+    --cov-report=term-missing
+    --cov-report=html
+"""
+testpaths = ["tests"]
