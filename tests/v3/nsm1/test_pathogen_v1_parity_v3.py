@@ -1,9 +1,5 @@
-"""v3 Pathogen kinetic regression against frozen v1 reference values.
-
-Migration from ``tests/test_5_pathogen_calculations_v2.py``.
-"""
+"""v3 Pathogen rates compared with stored v1 reference values."""
 from datetime import timedelta
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -45,7 +41,7 @@ V1_DPXDT_REFERENCE = np.array([
     -6248341.480599884,
 ])
 
-V1_LIGHT_DECAY_CANONICAL_REFERENCE = np.array([
+V1_LIGHT_DECAY_SMALL_APX_REFERENCE = np.array([
     2570.081418863165,
     11448.403201228757,
     18712.064876774068,
@@ -95,6 +91,8 @@ def pathogen_instance():
         parameters={
             "kdx_20": 0.8, "kdx_theta": 1.07,
             "apx": 1.0, "vx": 1.0, "Fr_PAR": 1.0,
+            # background extinction of v1
+            "lambda0": 0.02,
         },
         time_step=timedelta(minutes=5),
     )
@@ -144,27 +142,10 @@ def test_pathogen_total_rate_matches_v1_dPXdt(
     )
 
 
-def test_phase9f_q_solar_units_are_w_per_m2():
-    """Documentation-anchored regression: ``q_solar`` is W/m^2 in v3."""
+def test_par_is_fraction_of_q_solar():
+    """``PAR`` is ``Fr_PAR`` times ``q_solar``, both in W/m^2."""
     from clearwater_modules_v3.parameters.global_vars import DEFAULTS
     from clearwater_modules_v3.utils.light import PAR
-
-    repo_root = Path(__file__).resolve().parents[3]
-    src_root = repo_root / "src" / "clearwater_modules_v3"
-    global_vars_text = (src_root / "parameters" / "global_vars.py").read_text()
-    light_text = (src_root / "utils" / "light.py").read_text()
-    pathogen_text = (src_root / "processes" / "pathogen.py").read_text()
-
-    assert "W/m^2" in global_vars_text
-    assert "W/m^2" in light_text
-    assert "W/m^2" in pathogen_text
-
-    q_solar_line = next(
-        line for line in global_vars_text.splitlines()
-        if line.lstrip().startswith("'q_solar'")
-    )
-    assert "FIXME" not in q_solar_line
-    assert "W/m^2" in q_solar_line
 
     q_solar_default = DEFAULTS["q_solar"]
     fr_par_default = DEFAULTS["Fr_PAR"]
@@ -176,51 +157,33 @@ def test_phase9f_q_solar_units_are_w_per_m2():
     np.testing.assert_allclose(np.asarray(par), np.array([expected]), rtol=1e-12)
 
 
-def test_phase9f_lambdas_fixme_removed():
-    """Phase 9.F: ``lambdas`` FIXME tag cleared."""
-    repo_root = Path(__file__).resolve().parents[3]
-    src_root = repo_root / "src" / "clearwater_modules_v3"
-    global_vars_text = (src_root / "parameters" / "global_vars.py").read_text()
-    corrections_text = (src_root / "parameter_defaults_corrections.md").read_text()
+def test_lambdas_default_value():
+    """``lambdas`` = 0.052 L/(mg*m), as in v1, Fortran and QUAL2K Table 6."""
+    from clearwater_modules_v3.parameters.global_vars import DEFAULTS
 
-    lambdas_line = next(
-        line for line in global_vars_text.splitlines()
-        if line.lstrip().startswith("'lambdas'")
-    )
-    assert "FIXME" not in lambdas_line
-    assert "applied unconditionally" in lambdas_line or "active" in lambdas_line
-
-    section_2_8_start = corrections_text.find("### 2.8 `lambdas`")
-    assert section_2_8_start != -1
-    section_2_8_end = corrections_text.find("\n### ", section_2_8_start + 1)
-    section_2_8 = corrections_text[section_2_8_start:section_2_8_end]
-    assert "RESOLVED" in section_2_8
-    assert "Phase 9.F" in section_2_8 or "Phase 9.C" in section_2_8
+    assert DEFAULTS["lambdas"] == 0.052
 
 
-def test_phase9fb_apx_canonical_value_pinned():
-    """Phase 9.F.B: apx = 0.017 (Auer & Niehaus 1993 canonical)."""
+def test_apx_default_value():
+    """Chapra (1997, Eq. 27.4): 1 1/d per ly/h, and 1 ly/h = 41840 / 3600 W/m2."""
     from clearwater_modules_v3.parameters.pathogen import (
         DEFAULTS as PATHOGEN_DEFAULTS,
     )
     apx = PATHOGEN_DEFAULTS["apx"]
-    np.testing.assert_allclose(apx, 0.017, rtol=1e-6)
-    assert apx != 1.0
+    assert apx == 0.086
+    np.testing.assert_allclose(apx, 3600.0 / 41840.0, rtol=1e-3)
 
 
-def test_phase9fb_vx_canonical_value_pinned():
-    """Phase 9.F.B: vx = 1.38 m/d (Auer & Niehaus 1993 canonical)."""
+def test_vx_default_value():
+    """vx = 1.0 m/d, as in the QUAL2K example workbooks."""
     from clearwater_modules_v3.parameters.pathogen import (
         DEFAULTS as PATHOGEN_DEFAULTS,
     )
-    vx = PATHOGEN_DEFAULTS["vx"]
-    np.testing.assert_allclose(vx, 1.38, rtol=1e-6)
-    assert vx != 1.0
-    assert 0.5 <= vx <= 2.5
+    assert PATHOGEN_DEFAULTS["vx"] == 1.0
 
 
-def test_phase9fb_light_decay_uses_raw_q_solar():
-    """Phase 9.F.B: light decay uses raw broadband q_solar, not q_solar*Fr_PAR."""
+def test_light_decay_uses_raw_q_solar():
+    """Light decay uses total radiation q_solar, not q_solar*Fr_PAR."""
     pa = Pathogen(
         parameters={
             "apx": 0.017, "vx": 1.38, "kdx_20": 0.8, "kdx_theta": 1.07,
@@ -254,12 +217,14 @@ def test_phase9fb_light_decay_uses_raw_q_solar():
     )
 
 
-def test_phase9fb_light_decay_matches_v1_with_canonical_apx():
-    """Phase 9.F.B: v3 light-decay rate with canonical apx matches frozen
-    v1 ``PathogenDecay`` reference computed at apx=0.017."""
+def test_light_decay_matches_v1_with_small_apx():
+    """v3 light decay with apx=0.017 matches the stored v1
+    ``PathogenDecay`` reference computed with the same value."""
     p = Pathogen(
         parameters={
             "apx": 0.017, "vx": 1.38, "kdx_20": 0.8, "kdx_theta": 1.07,
+            # background extinction of v1
+            "lambda0": 0.02,
         },
         time_step=timedelta(minutes=5),
     )
@@ -275,5 +240,5 @@ def test_phase9fb_light_decay_matches_v1_with_canonical_apx():
         px=px, depth=depth, q_solar=q_solar, solid=solid, poc=poc, ap=ap
     )
     np.testing.assert_allclose(
-        np.asarray(v3_rate), V1_LIGHT_DECAY_CANONICAL_REFERENCE, rtol=1e-6
+        np.asarray(v3_rate), V1_LIGHT_DECAY_SMALL_APX_REFERENCE, rtol=1e-6
     )

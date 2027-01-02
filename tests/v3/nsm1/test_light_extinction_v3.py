@@ -1,19 +1,15 @@
-"""FloatingAlgae computes the light-extinction coefficient lambda.
+"""FloatingAlgae computes the light extinction coefficient lambda.
 
-Guards `design/clearwater_modules_v3_light_extinction.md`: FloatingAlgae's
-`limit_light` previously used a constant `light_attenuation_coefficient`
-(1.0 /m). It now computes lambda each step via `utils.light.L`, a verified
-port of the NSM1-I Fortran assembly
-(`fortran/NSM1/02_global/nsmi_global_params.f90:421-427`):
+``limit_light`` computes lambda at each step with ``utils.light.L``, in the form
+of QUAL2K (v2.11 manual, Eq. 84):
 
     lambda = lambda0 + lambdas*Solid
                      + (use_POC)   lambdam*POC/fcom
                      + (use_Algae) lambda1*Ap + lambda2*Ap**(2/3)
 
-with the NSM1-I default coefficients (lambda0=0.02, lambdas=0.052,
-lambdam=0.174, lambda1=0.0088, lambda2=0.054, fcom=0.4). The constant
-`light_attenuation_coefficient` is retained as a scalar override via
-`use_computed_light_extinction=False` (tests / didactic runs).
+The defaults are lambda0=0.2, lambdas=0.052, lambdam=0.174, lambda1=0.0088,
+lambda2=0.054 and fcom=0.4. With ``use_computed_light_extinction=False`` the
+constant ``light_attenuation_coefficient`` is used.
 """
 from __future__ import annotations
 
@@ -32,8 +28,8 @@ from clearwater_modules_v3.utils.light import L as compute_light_extinction
 N = 4
 START = datetime(2026, 1, 1, 0, 0, 0)
 
-# NSM1-I optical defaults (must match _LIGHT_EXT_DEFAULTS / the Fortran).
-L0, L1, L2, LS, LM, FCOM = 0.02, 0.0088, 0.054, 0.052, 0.174, 0.4
+# Optical defaults (must match _LIGHT_EXT_DEFAULTS).
+L0, L1, L2, LS, LM, FCOM = 0.2, 0.0088, 0.054, 0.052, 0.174, 0.4
 
 
 def _da(value) -> xr.DataArray:
@@ -66,8 +62,8 @@ def test_computed_is_the_default():
     assert FloatingAlgae().use_computed_light_extinction is True
 
 
-def test_optical_defaults_match_nsm1():
-    """The optical coefficients on the instance match the NSM1-I defaults."""
+def test_optical_defaults():
+    """The optical coefficients on the instance are the documented defaults."""
     p = FloatingAlgae()
     assert (p.lambda0, p.lambda1, p.lambda2, p.lambdas, p.lambdam, p.fcom) == (
         L0, L1, L2, LS, LM, FCOM
@@ -125,8 +121,8 @@ def test_scalar_override_when_computed_disabled():
 
 
 def test_computed_vs_override_change_light_limitation():
-    """The computed lambda (>> 1 for a bloom) yields a different light
-    limitation than the constant-lambda override -> the wiring is live."""
+    """The computed lambda (much more than 1 in a bloom) gives a different
+    light limitation than the constant."""
     computed = _run(algae=40.0, solid=6.0, poc=4.0, use_computed=True)
     override = _run(algae=40.0, solid=6.0, poc=4.0, use_computed=False, scalar=1.0)
     a = np.asarray(computed._light_extinction)

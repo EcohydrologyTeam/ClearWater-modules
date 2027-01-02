@@ -1,28 +1,13 @@
-"""v3 TSM robustness tests (M1, M2, M3).
+"""Invalid parameters, missing sediment and calm wind in ``Temperature``.
 
-This file exercises the three MAJOR robustness fixes captured in
-``design/clearwater_modules_v3_review_findings.md``:
+- The constructor rejects NaN and out-of-range values of
+  ``q_net_depth_ramp_ref`` and ``dTdt_max_per_hour``.
+- ``flux_sediment`` and ``sediment_temperature_change`` return 0.0 in cells
+  with ``sediment_thickness <= 0``.
+- ``richardson_number`` keeps NaN inputs as NaN and gives no
+  ``RuntimeWarning`` at ``wind_speed=0``.
 
-- **M1** Constructor validation of stability parameters
-  (``q_net_depth_ramp_ref``, ``dTdt_max_per_hour``). Silent-disable
-  through NaN, negative, or zero inputs is rejected at construction time
-  rather than producing a frozen or constant-pegged temperature field at
-  run time.
-
-- **M2** ``flux_sediment`` and ``sediment_temperature_change``
-  degenerate-layer guard. Cells with ``sediment_thickness <= 0`` (zero
-  from missing data or hotstart artifact, negative from a transport-
-  coupling bug) return 0.0 so inf/NaN cannot poison
-  ``water_temperature`` on adjacent wet cells.
-
-- **M3** ``richardson_number`` NaN propagation and
-  ``divide-by-zero`` warning suppression. NaN inputs propagate through
-  to the stability function (visible defect, by design); ``wind_speed=0``
-  no longer emits a ``RuntimeWarning``.
-
-Inputs use Celsius for water/air temperatures and Kelvin via
-``conversions.celsius_to_kelvin`` only inside the kernel, matching the
-v3 contract.
+Water and air temperatures are in deg C.
 """
 
 from __future__ import annotations
@@ -43,10 +28,8 @@ from clearwater_modules_v3.processes.temperature import Temperature
 
 @pytest.fixture(scope="module")
 def tsm() -> Temperature:
-    """Single shared Temperature instance with v3 defaults.
-
-    Module-scoped because none of the M2/M3 method calls below mutate
-    instance state.
+    """One ``Temperature`` with the default parameters, shared by the module
+    because the methods called here do not change it.
     """
     return Temperature(wind_a=0.3, wind_b=1.5, wind_c=3.0)
 
@@ -57,13 +40,13 @@ def _arr(value, n: int = 1) -> xr.DataArray:
 
 
 # ---------------------------------------------------------------------------
-# M1: Constructor validation of stability parameters
+# Parameter checks in the constructor
 # ---------------------------------------------------------------------------
 
 
-class TestM1ConstructorValidation:
-    """M1: ``__init__`` rejects silently-disabling values for the
-    stability parameters and accepts the documented disable values."""
+class TestConstructorValidation:
+    """``__init__`` rejects invalid values of the stability parameters and
+    accepts the documented values that disable them."""
 
     # q_net_depth_ramp_ref ---------------------------------------------------
 
@@ -74,8 +57,8 @@ class TestM1ConstructorValidation:
         )
         assert t.q_net_depth_ramp_ref == 0.0
 
-    def test_q_net_depth_ramp_ref_default_accepted(self):
-        """The v1-hardened default of 0.3 m must construct without error."""
+    def test_q_net_depth_ramp_ref_positive_accepted(self):
+        """A positive reference depth turns the ramp on."""
         t = Temperature(
             wind_a=0.3, wind_b=1.5, wind_c=3.0, q_net_depth_ramp_ref=0.3
         )
@@ -156,12 +139,12 @@ class TestM1ConstructorValidation:
 
 
 # ---------------------------------------------------------------------------
-# M2: flux_sediment and sediment_temperature_change degenerate-layer guard
+# Cells without a sediment layer
 # ---------------------------------------------------------------------------
 
 
-class TestM2SedimentThicknessGuard:
-    """M2: ``flux_sediment`` and ``sediment_temperature_change`` return
+class TestSedimentThicknessGuard:
+    """``flux_sediment`` and ``sediment_temperature_change`` return
     0.0 on cells where ``sediment_thickness <= 0``."""
 
     # flux_sediment ----------------------------------------------------------
@@ -287,13 +270,13 @@ class TestM2SedimentThicknessGuard:
 
 
 # ---------------------------------------------------------------------------
-# M3: richardson_number NaN propagation and divide-by-zero suppression
+# richardson_number with NaN and with zero wind
 # ---------------------------------------------------------------------------
 
 
-class TestM3RichardsonRobustness:
-    """M3: ``richardson_number`` propagates NaN visibly and does not
-    emit a ``divide by zero`` ``RuntimeWarning`` on calm-wind cells."""
+class TestRichardsonRobustness:
+    """``richardson_number`` keeps NaN as NaN and gives no divide-by-zero
+    ``RuntimeWarning`` in calm wind."""
 
     def test_zero_wind_no_runtime_warning(self, tsm):
         """``wind_speed = 0`` produces ``-inf`` from the division (which
@@ -312,24 +295,17 @@ class TestM3RichardsonRobustness:
             f"Unexpected RuntimeWarning(s): "
             f"{[str(w.message) for w in runtime]}"
         )
-        # Both densities are equal so the numerator is zero; the
-        # division 0/0 yields NaN, which the M3 clamp preserves
-        # (visible defect). The NaN survives and propagates to the
-        # stability function. Document and assert this behavior.
+        # Both densities are equal, so 0/0 gives NaN, which the limits on
+        # the Richardson number leave as NaN.
         assert np.isnan(float(rn.values[0]))
         assert np.isnan(float(rf.values[0]))
 
     def test_zero_wind_with_buoyancy_clamps_to_minus_one(self, tsm):
-        """When ``density_air > density_air_sat`` (positive buoyancy)
-        and ``wind_speed = 0``, the bare formula
-        ``g * (density_air - density_air_sat) * 2 / (density_air * u^2)``
-        diverges. Note that ``constants.GRAVITY = -9.806`` (negative in
-        the v3 sign convention), so the numerator is *negative* when
-        ``density_air > density_air_sat``, and the limit goes to
-        ``-inf`` rather than ``+inf``. The M3 clamp pins the result to
-        ``-1.0`` (the lower bound). Verifies the clamp is reached
-        without warnings — and pins the sign convention so a future
-        change to ``constants.GRAVITY`` would surface here."""
+        """With ``density_air > density_air_sat`` and ``wind_speed = 0``
+        the formula ``g * (density_air - density_air_sat) * 2 /
+        (density_air * u^2)`` goes to ``-inf``, because
+        ``constants.GRAVITY`` is -9.806 m/s2. The result is limited to
+        ``-1.0``, without a warning."""
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             rn, rf = tsm.richardson_number(
@@ -349,10 +325,8 @@ class TestM3RichardsonRobustness:
         )
 
     def test_nan_wind_propagates_visibly(self, tsm):
-        """NaN ``wind_speed`` from missing meteorology forcing must
-        produce NaN ``richardson_number`` and NaN ``richardson_function``
-        rather than a silently-clamped finite value. This is the
-        visible-defect contract from the M3 fix."""
+        """A NaN ``wind_speed`` gives a NaN ``richardson_number`` and
+        ``richardson_function``."""
         rn, rf = tsm.richardson_number(
             wind_speed=_arr(float("nan")),
             density_air_sat=_arr(1.0),

@@ -1,4 +1,4 @@
-"""Phase 7 opportunistic-registry-write contract for POM."""
+"""Registry diagnostics of POM."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     from clearwater_modules_v3.processes.pom import POM
 
     ic = default_initial_conditions()
@@ -48,7 +48,7 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         assert np.isfinite(arr).all()
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
     a = demo_a.registry.get("pom").values.copy()
@@ -60,7 +60,7 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
     from clearwater_modules_v3.processes.pom import POM
 
     demo_a = build_nsm1_demo()
@@ -80,12 +80,12 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
             a, b,
             err_msg=(
                 f"{state_name} differs between subscribed and unsubscribed "
-                "runs; pattern G zero-cost-when-unused invariant violated"
+                "runs"
             ),
         )
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     from clearwater_modules_v3.processes.pom import POM
 
     ic = default_initial_conditions()
@@ -104,7 +104,7 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(cached, from_registry)
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     from clearwater_modules_v3.processes.pom import POM
 
     subscribed = (POM.REGISTRY_DIAGNOSTICS[0],)
@@ -125,11 +125,10 @@ def test_g_partial_subscription_writes_only_requested_names() -> None:
         assert name not in demo.registry
 
 
-def test_g_pom_doc_source_rate_remains_on_self_after_run() -> None:
-    """``pom_doc_source_rate`` is consumed by Carbon via getattr; it
-    must stay populated on self after run regardless of registry
-    subscription. NOT in REGISTRY_DIAGNOSTICS so pattern G does not
-    write it to the registry."""
+def test_pom_doc_source_rate_remains_on_self_after_run() -> None:
+    """Carbon reads ``pom_doc_source_rate`` from the process, so ``run`` sets
+    it whether or not the registry holds it. It is not in
+    REGISTRY_DIAGNOSTICS, so it is not written to the registry."""
     demo = build_nsm1_demo()
     pom = _pom_process(demo)
     demo.step(START)
@@ -138,5 +137,5 @@ def test_g_pom_doc_source_rate_remains_on_self_after_run() -> None:
     assert np.isfinite(cached).all()
     assert "pom_doc_source_rate" not in demo.registry, (
         "pom_doc_source_rate is not in REGISTRY_DIAGNOSTICS; "
-        "pattern G should not write it to the registry"
+        "it should not be written to the registry"
     )

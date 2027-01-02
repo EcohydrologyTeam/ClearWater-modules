@@ -1,14 +1,8 @@
-"""Phase 10 pattern conformance — single test file that iterates every
-v3 NSM1 Process class and asserts the canonical pattern A–J shape from
-``design/clearwater_modules_v3_nsm1_pattern_alignment_specification.md``
-§3.
+"""Check that every v3 NSM1 process has the same structure.
 
-Verifies that the refactor template established in Phase 2 (Carbon)
-and applied through Phase 9 (Alkalinity) is present uniformly. Failing
-a clause here means a future code change drifted away from the canon.
-
-Retained indefinitely (not deleted in any cleanup phase). This is the
-load-bearing scan that future v3 NSM2 / v3 1.1+ work checks against.
+Each test runs for all 11 processes: a helper that returns the change and its
+components, ``REGISTRY_DIAGNOSTICS``, ``init_process``, and logging of values
+that are clipped at zero.
 """
 
 from __future__ import annotations
@@ -35,9 +29,8 @@ from clearwater_modules_v3.processes import (
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 
-# The 11 v3 NSM1 Process classes that the pattern-alignment spec
-# covers. Riverine (transport) and Temperature (TSM canonical
-# exemplar) are NOT in this list; they have separate contracts.
+# The 11 v3 NSM1 processes. Riverine and Temperature have their own
+# structure and are not in this list.
 ALL_NSM1_PROCESSES = [
     Alkalinity,
     BenthicAlgae,
@@ -53,12 +46,12 @@ ALL_NSM1_PROCESSES = [
 ]
 
 
-# Pathogen uses _rate_with_components (rate-form integrator per spec
-# §10 Q5); all other Processes use _change_with_components.
+# Pathogen returns a rate (``_rate_with_components``); the other processes
+# return a change (``_change_with_components``).
 RATE_FORM_PROCESSES = {Pathogen}
 
 
-def _canonical_helper_name(cls) -> str:
+def _helper_name(cls) -> str:
     return (
         "_rate_with_components"
         if cls in RATE_FORM_PROCESSES
@@ -66,41 +59,32 @@ def _canonical_helper_name(cls) -> str:
     )
 
 
-def _legacy_shadow_name(cls) -> str:
-    return (
-        "_rate_legacy_inline"
-        if cls in RATE_FORM_PROCESSES
-        else "_change_legacy_inline"
-    )
-
-
 # ---------------------------------------------------------------------------
-# Pattern B — fused helper
+# Helper that returns the change and its components
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("cls", ALL_NSM1_PROCESSES, ids=lambda c: c.__name__)
-def test_canonical_helper_exists(cls) -> None:
-    """Every Process exposes a fused
-    ``_change_with_components`` (or ``_rate_with_components`` for
-    rate-form integrators) helper. Spec §3 pattern B."""
-    name = _canonical_helper_name(cls)
+def test_helper_exists(cls) -> None:
+    """Every process has ``_change_with_components``, or
+    ``_rate_with_components`` if it returns a rate."""
+    name = _helper_name(cls)
     assert hasattr(cls, name), (
-        f"{cls.__name__} missing canonical helper {name!r} (spec §3 pattern B)"
+        f"{cls.__name__} has no helper {name!r}"
     )
     helper = getattr(cls, name)
     assert callable(helper), f"{cls.__name__}.{name} is not callable"
 
 
 # ---------------------------------------------------------------------------
-# REGISTRY_DIAGNOSTICS class attribute (pattern G)
+# REGISTRY_DIAGNOSTICS class attribute
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("cls", ALL_NSM1_PROCESSES, ids=lambda c: c.__name__)
 def test_registry_diagnostics_present_and_nonempty(cls) -> None:
-    """Every Process declares ``REGISTRY_DIAGNOSTICS: tuple[str, ...]``
-    as a non-empty class attribute. Spec §3 pattern G."""
+    """Every process declares ``REGISTRY_DIAGNOSTICS: tuple[str, ...]``
+    as a non-empty class attribute."""
     assert hasattr(cls, "REGISTRY_DIAGNOSTICS"), (
         f"{cls.__name__} missing REGISTRY_DIAGNOSTICS class attribute"
     )
@@ -126,14 +110,14 @@ def test_registry_diagnostics_names_unique(cls) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pattern J — init_process captures diagnostics
+# init_process stores the diagnostics object
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("cls", ALL_NSM1_PROCESSES, ids=lambda c: c.__name__)
 def test_init_process_method_exists(cls) -> None:
-    """Every Process implements ``init_process(model, registry)`` for
-    sibling discovery + diagnostics capture (spec §3 pattern J)."""
+    """Every process implements ``init_process(model, registry)``, which
+    finds the other processes and stores the diagnostics object."""
     assert hasattr(cls, "init_process"), (
         f"{cls.__name__} missing init_process method"
     )
@@ -146,17 +130,17 @@ def test_init_process_captures_diagnostics(cls) -> None:
     runtime mocking so a refactor that changes the attribute name
     (e.g., ``self._diag``) is caught."""
     init_process_src = inspect.getsource(cls.init_process)
-    # Two acceptable patterns in v3:
+    # Two forms are used:
     #   1. ``self.diagnostics = model_diagnostics`` after a getattr
     #   2. ``self.diagnostics = getattr(model, "diagnostics", ...)``
     assert "self.diagnostics" in init_process_src, (
         f"{cls.__name__}.init_process does not assign to "
-        "self.diagnostics (spec §3 pattern J)"
+        "self.diagnostics"
     )
 
 
 # ---------------------------------------------------------------------------
-# Pattern D — unconditional clip-with-log
+# Clipping at zero is always logged
 # ---------------------------------------------------------------------------
 
 
@@ -168,9 +152,8 @@ _GUARD_PATTERNS = [
 
 @pytest.mark.parametrize("cls", ALL_NSM1_PROCESSES, ids=lambda c: c.__name__)
 def test_no_clip_with_log_guard_branches(cls) -> None:
-    """No ``isinstance(... DataArray) and self.diagnostics is not None``
-    guard branches remain in any Process source. Pattern D unconditional
-    clip-with-log was harmonised in Phase 1 / Phase 6."""
+    """No process guards clipping with ``isinstance(... DataArray) and
+    self.diagnostics is not None``; every clip is logged."""
     src = inspect.getsource(inspect.getmodule(cls))
     for pat in _GUARD_PATTERNS:
         match = pat.search(src)
@@ -181,16 +164,15 @@ def test_no_clip_with_log_guard_branches(cls) -> None:
 
 
 @pytest.mark.parametrize("cls", ALL_NSM1_PROCESSES, ids=lambda c: c.__name__)
-def test_no_step_zero_placeholder_in_clip_calls(cls) -> None:
-    """No ``clip_negative_state(..., step=0)`` placeholders remain.
-    Step attribution comes from ``diagnostics.current_step`` (Phase 0.6
-    Q1). The placeholder was removed across the per-Process phases."""
+def test_no_constant_step_in_clip_calls(cls) -> None:
+    """No process passes a constant ``step=0`` to ``clip_negative_state``.
+    The step comes from ``diagnostics.current_step``."""
     src = inspect.getsource(inspect.getmodule(cls))
     bad_pattern = re.compile(r"clip_negative_state\([^)]*step\s*=\s*0[^)]*\)")
     matches = bad_pattern.findall(src)
     assert not matches, (
         f"{cls.__name__} (file {inspect.getsourcefile(cls)}) contains "
-        f"clip_negative_state(..., step=0) placeholder(s): {matches}"
+        f"clip_negative_state(..., step=0): {matches}"
     )
 
 
@@ -220,9 +202,7 @@ _PROCESS_TO_TEST_FILE = {
 
 @pytest.mark.parametrize("cls", ALL_NSM1_PROCESSES, ids=lambda c: c.__name__)
 def test_process_has_registry_diagnostics_test_file(cls) -> None:
-    """Every Process owns a ``test_<process>_registry_diagnostics.py``
-    file exercising pattern G. Pinned so a future PR removing the test
-    file by mistake is caught."""
+    """Every process has a ``test_<process>_registry_diagnostics.py`` file."""
     fname = _PROCESS_TO_TEST_FILE[cls]
     test_file = _TESTS_DIR / fname
     assert test_file.is_file(), (

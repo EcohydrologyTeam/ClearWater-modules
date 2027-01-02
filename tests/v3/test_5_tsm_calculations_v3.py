@@ -1,37 +1,22 @@
-"""v3 port of ``tests/test_5_tsm_calculations.py``.
+"""Water temperature of ``Temperature`` against the v1 TSM reference values.
 
-This is a faithful port of the v1 TSM calculation regression tests against
-the v3-native ``Temperature`` class. The expected post-substep water
-temperatures are reused verbatim from the v1 file (rebaselined 2026-05-01
-under the corrected latent-heat-of-vaporization formula). v3's
-``latent_heat_vaporization`` already uses the corrected (Celsius) formula,
-so it produces the same Lv as v1.
+The cases and the expected temperatures are those of
+``tests/test_5_tsm_calculations.py`` for v1. Points to keep in mind:
 
-v3-specific notes
------------------
+1. **Interface.** v1 is driven through ``EnergyBudget``
+   (``increment_timestep``). Here the temperature after one substep is
+   ``water_temperature + Temperature.temperature_change(...)``.
 
-1. **API shape.** v1 exercises module-level math via the ``EnergyBudget``
-   driver (``increment_timestep``); v3 exercises the same math through
-   ``Temperature.temperature_change(...)``. The post-substep water
-   temperature is reconstructed as
-   ``water_temperature + delta_temperature``.
+2. **Guards.** The depth ramp and the hourly rate cap are disabled
+   (``q_net_depth_ramp_ref=0.0``, ``dTdt_max_per_hour=float('inf')``),
+   because the reference values are for the plain heat budget. The guards
+   are tested in ``test_tsm_stability_ramp_v3.py``.
 
-2. **Guard convention.** v3 adds a depth ramp + per-hour rate cap on the
-   per-substep delta T. Both are disabled here
-   (``q_net_depth_ramp_ref=0.0``, ``dTdt_max_per_hour=float('inf')``) so
-   the comparison reduces to v1's pre-guard math. The guards are tested
-   separately in the stability-ramp test.
+3. **Sediment parameters.** ``sediment_specific_heat=1673.0`` (J/kg/C) and
+   ``sediment_diffusivity=0.0432`` (m2/day) are set explicitly, so the
+   reference values do not depend on the class defaults.
 
-3. **Sediment parameters.** v1's ``Temperature`` constants used
-   ``cps=1673.0`` and ``alphas=0.0432`` (m^2/day). The original v2/v3
-   defaults of 1000.0 and 0.0061 (with docstring "m^2/s") were
-   transcription errors that did not match the canonical Fortran TSM
-   source; the v3 defaults were corrected on 2026-05-04 to match
-   Fortran/v1. The fixture sets these values explicitly anyway so the
-   test pins the v1 reference values regardless of class defaults.
-
-4. **Time step.** v1 ran with ``dt=1/86400`` (1 second). v3's
-   ``time_step`` is a ``timedelta``; we use ``timedelta(seconds=1)``.
+4. **Time step.** 1 second, which is ``dt=1/86400`` day in v1.
 """
 
 from datetime import timedelta
@@ -59,11 +44,11 @@ def initial_state() -> dict[str, float]:
 def meteo_inputs() -> dict[str, float]:
     """Return default meteorological inputs (mirrors v1 ``default_meteo_params``).
 
-    v3 names: ``solar_radiation`` (was ``q_solar``),
-    ``atmospheric_vapor_pressure`` (was ``eair_mb``), ``atmospheric_pressure``
-    (was ``pressure_mb``), ``air_temperature`` (was ``air_temp_c``),
-    ``sediment_temperature`` (was ``sed_temp_c``), ``sediment_thickness``
-    (was ``h2``).
+    The v1 names, with the v3 names first: ``solar_radiation`` (``q_solar``),
+    ``atmospheric_vapor_pressure`` (``eair_mb``), ``atmospheric_pressure``
+    (``pressure_mb``), ``air_temperature`` (``air_temp_c``),
+    ``sediment_temperature`` (``sed_temp_c``), ``sediment_thickness``
+    (``h2``).
     """
     return {
         'air_temperature': 20.0,
@@ -87,9 +72,12 @@ def temperature_kwargs() -> dict:
         sediment_diffusivity=0.0432
         air_diffusivity_ratio=1.0  (v1 ``wind_kh_kw``)
 
-    Guards disabled so the math matches v1's pre-guard form.
+    The stability function is on and the wind is not converted to another
+    height, as in v1. The depth ramp and the rate cap
+    are disabled.
     """
     return {
+        'wind_function_height': 2.0,
         'wind_a': 0.3,
         'wind_b': 1.5,
         'wind_c': 1.0,
@@ -99,6 +87,7 @@ def temperature_kwargs() -> dict:
         'air_diffusivity_ratio': 1.0,
         'time_step': timedelta(seconds=1),
         'use_sediment_temperature': True,
+        'use_richardson_stability': True,
         'q_net_depth_ramp_ref': 0.0,
         'dTdt_max_per_hour': float('inf'),
     }
@@ -150,7 +139,7 @@ def test_defaults(temperature_kwargs, initial_state, meteo_inputs, tolerance) ->
     """Default parameters: water temp after one 1-second substep."""
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999932590607706  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999932590607706
 
 
 def test_changed_water_temp_c(
@@ -160,7 +149,7 @@ def test_changed_water_temp_c(
     initial_state['water_temperature'] = 40.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 39.99926924100962  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 39.99926924100962
 
 
 def test_changed_surface_area(
@@ -170,7 +159,7 @@ def test_changed_surface_area(
     initial_state['surface_area'] = 2.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999865181215412  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999865181215412
 
 
 def test_changed_volume(
@@ -180,7 +169,7 @@ def test_changed_volume(
     initial_state['volume'] = 2.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999966295303853  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999966295303853
 
 
 def test_changed_air_temp_c(
@@ -190,7 +179,7 @@ def test_changed_air_temp_c(
     meteo_inputs['air_temperature'] = 30.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999989667533338  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999989667533338
 
 
 def test_changed_sed_temp_c(
@@ -200,7 +189,7 @@ def test_changed_sed_temp_c(
     meteo_inputs['sediment_temperature'] = 10.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999964651929712  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999964651929712
 
 
 def test_changed_q_solar(
@@ -210,7 +199,7 @@ def test_changed_q_solar(
     meteo_inputs['solar_flux'] = 450.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.99994456808903  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.99994456808903
 
 
 def test_changed_wind_kh_kw(
@@ -220,7 +209,7 @@ def test_changed_wind_kh_kw(
     temperature_kwargs['air_diffusivity_ratio'] = 0.5
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999932590607706  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999932590607706
 
 
 def test_changed_eair_mb(
@@ -230,7 +219,7 @@ def test_changed_eair_mb(
     meteo_inputs['atmospheric_vapor_pressure'] = 2.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999935347790892  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999935347790892
 
 
 def test_changed_pressure_mb(
@@ -240,7 +229,7 @@ def test_changed_pressure_mb(
     meteo_inputs['atmospheric_pressure'] = 970
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.99992980763556  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.99992980763556
 
 
 def test_changed_cloudiness(
@@ -250,7 +239,7 @@ def test_changed_cloudiness(
     meteo_inputs['cloudiness'] = 0.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999932453268244  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999932453268244
 
 
 def test_changed_wind_a(
@@ -260,7 +249,7 @@ def test_changed_wind_a(
     temperature_kwargs['wind_a'] = 1.0e-7
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.99993575672672  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.99993575672672
 
 
 def test_changed_wind_b(
@@ -270,7 +259,7 @@ def test_changed_wind_b(
     temperature_kwargs['wind_b'] = 1.0
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999948421208064  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999948421208064
 
 
 def test_changed_wind_c(
@@ -280,7 +269,7 @@ def test_changed_wind_c(
     temperature_kwargs['wind_c'] = 0.5
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 19.999952663004645  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 19.999952663004645
 
 
 def test_use_sed_temp(
@@ -290,4 +279,4 @@ def test_use_sed_temp(
     temperature_kwargs['use_sediment_temperature'] = False
     water_temp_c = _run_one_substep(temperature_kwargs, initial_state, meteo_inputs)
     assert isinstance(water_temp_c, float)
-    assert pytest.approx(water_temp_c, tolerance) == 20.000028774573728  # rebaselined 2026-05-01
+    assert pytest.approx(water_temp_c, tolerance) == 20.000028774573728

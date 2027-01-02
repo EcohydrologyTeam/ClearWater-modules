@@ -1,23 +1,13 @@
-"""Phase R-1 release-blocker fixes for the v3 ``Model`` orchestrator.
+"""Output directory, finalization, chunk boundaries and schedule of ``Model``.
 
-Covers C1, C2, and C7 from
-``design/clearwater_modules_v3_review_findings.md``:
+- ``simulation_directory`` is a ``pathlib.Path`` also by default.
+- ``finalize_process`` is optional for a process.
+- Chunk boundaries are integer step indices, so they do not depend on the
+  time zone or on rounding in ``datetime`` arithmetic.
+- The schedule depends on the time since ``start_time`` only.
 
-- **C1.** ``simulation_directory`` default no longer crashes the
-  ``__init_output_source`` path: the attribute is wrapped in
-  ``pathlib.Path`` so the ``/`` operator works.
-- **C2.** ``__finalize_model`` no longer crashes on processes that
-  don't define ``finalize_process``: the call is guarded by a
-  ``getattr`` callable check, mirroring the optional-method pattern
-  used for ``to_hotstart`` / ``from_hotstart``.
-- **C7.** Chunked-loop boundary detection uses **integer step
-  indices**, not ``datetime`` identity. Exact-integer; timezone-
-  independent; drift-immune.
-
-The tests don't require a real ``ChunkedZarrDataStore`` or
-``ChunkedDataSource``; they exercise the affected private attributes,
-private methods, and the ``__process_loop_chunked`` body via a stub
-fixture that records save/load callbacks.
+The tests call private methods and use stub data stores that record the save
+and load calls.
 """
 
 from __future__ import annotations
@@ -109,35 +99,34 @@ def _build_model(
 
 
 # ---------------------------------------------------------------------------
-# C1: simulation_directory default is a pathlib.Path
+# simulation_directory is a pathlib.Path
 # ---------------------------------------------------------------------------
 
 
-def test_c1_simulation_directory_default_is_path():
+def test_simulation_directory_default_is_path():
     """When the caller omits simulation_directory, the attribute is a
-    pathlib.Path (so ``/ "model_outputs.zarr"`` works) — not a bare str."""
+    pathlib.Path, so ``/ "model_outputs.zarr"`` works."""
     model = _build_model(processes=[])
     assert isinstance(model._Model__simulation_directory, Path)
     assert model._Model__simulation_directory == Path(".")
 
 
-def test_c1_simulation_directory_explicit_str_is_promoted_to_path():
+def test_simulation_directory_explicit_str_is_promoted_to_path():
     model = _build_model(processes=[], simulation_directory="/tmp/v3_test")
     assert isinstance(model._Model__simulation_directory, Path)
     assert model._Model__simulation_directory == Path("/tmp/v3_test")
 
 
-def test_c1_simulation_directory_explicit_path_passes_through():
+def test_simulation_directory_explicit_path_passes_through():
     p = Path("/tmp/v3_test_path")
     model = _build_model(processes=[], simulation_directory=p)
     assert isinstance(model._Model__simulation_directory, Path)
     assert model._Model__simulation_directory == p
 
 
-def test_c1_path_truediv_no_longer_crashes():
-    """The actual symptom: ``self.__simulation_directory / "..."`` should
-    succeed regardless of whether the user passed None, a string, or a
-    Path. Prior to C1 this raised ``TypeError`` on the default config."""
+def test_simulation_directory_can_be_joined_to_a_file_name():
+    """``self.__simulation_directory / "..."`` must work whether the user
+    passed None, a string, or a Path."""
     for sim_dir in (None, ".", "/tmp/v3_smoke", Path("/tmp/v3_smoke_path")):
         model = _build_model(processes=[], simulation_directory=sim_dir)
         result = model._Model__simulation_directory / "model_outputs.zarr"
@@ -146,14 +135,13 @@ def test_c1_path_truediv_no_longer_crashes():
 
 
 # ---------------------------------------------------------------------------
-# C2: __finalize_model is safe for processes without finalize_process
+# Processes without finalize_process
 # ---------------------------------------------------------------------------
 
 
-def test_c2_finalize_model_skips_processes_without_finalize_process():
-    """A process without ``finalize_process`` should be silently skipped,
-    not raise AttributeError. Prior to C2, every chunked run crashed
-    here at the end of the loop after the final write."""
+def test_finalize_model_skips_processes_without_finalize_process():
+    """A process without ``finalize_process`` is skipped at the end of the
+    run."""
     plain = _StubProcess("plain")
     optin = _StubProcessWithFinalize("optin")
     model = _build_model(processes=[plain, optin])
@@ -163,9 +151,8 @@ def test_c2_finalize_model_skips_processes_without_finalize_process():
     assert optin.finalize_call_count == 1
 
 
-def test_c2_finalize_model_invoked_in_full_mode():
-    """M6 fix: __process_loop_full now also calls __finalize_model so the
-    two execution modes are symmetric."""
+def test_finalize_model_invoked_in_full_mode():
+    """The loop without chunks also calls ``finalize_process``."""
     optin = _StubProcessWithFinalize("optin")
     model = _build_model(processes=[optin])
     # We don't run the full loop (it would touch the registry); instead
@@ -177,11 +164,11 @@ def test_c2_finalize_model_invoked_in_full_mode():
 
 
 # ---------------------------------------------------------------------------
-# C7: chunked loop uses integer step-index boundaries
+# Chunk boundaries are integer step indices
 # ---------------------------------------------------------------------------
 
 
-def test_c7_chunk_size_must_be_integer_multiple_of_time_step():
+def test_chunk_size_must_be_integer_multiple_of_time_step():
     """Misaligned chunk_size raises a clear ValueError rather than
     silently misbehaving. Catches a common misconfiguration where
     chunk_size is not an exact multiple of time_step."""
@@ -197,7 +184,7 @@ def test_c7_chunk_size_must_be_integer_multiple_of_time_step():
         )._Model__process_loop_chunked()
 
 
-def test_c7_interior_chunk_step_indices_correct():
+def test_interior_chunk_step_indices_correct():
     """30-min run with 5-min substep and 10-min chunk_size:
     n_steps = 6 (steps 0..5), steps_per_chunk = 2.
     Interior boundaries are step indices 2 and 4 (excludes 0 and 6)."""
@@ -241,7 +228,7 @@ def test_c7_interior_chunk_step_indices_correct():
     # Load uses ``current_time - time_step`` as the start.
     expected_load_starts = [t - timedelta(minutes=5) for t in expected_boundary_times]
     assert interior_load_starttimes == expected_load_starts
-    # The post-loop final save covers the trailing chunk
+    # The save after the loop covers the trailing chunk
     # (current_chunk_start = 0:20 -> end_time = 0:30).
     final_save = save_calls[-1]
     assert final_save == (
@@ -250,7 +237,7 @@ def test_c7_interior_chunk_step_indices_correct():
     )
 
 
-def test_c7_no_spurious_boundary_at_start_or_end():
+def test_no_spurious_boundary_at_start_or_end():
     """interior_chunk_step_indices excludes step 0 (start_time) and
     step n_steps (end_time when divisor is exact). Only true interior
     boundaries trigger save+load."""
@@ -291,12 +278,11 @@ def test_c7_no_spurious_boundary_at_start_or_end():
 
 
 # ---------------------------------------------------------------------------
-# C6: __build_process_schedule is timezone-independent and uses
-# delta-from-start semantic.
+# The schedule depends on the time since start_time, not on the time zone
 # ---------------------------------------------------------------------------
 
 
-from datetime import timezone  # noqa: E402  (kept local to C6 block)
+from datetime import timezone  # noqa: E402  (used by the schedule tests only)
 
 
 def _build_model_with_start(
@@ -306,11 +292,10 @@ def _build_model_with_start(
     end_time: datetime,
     time_step: timedelta = timedelta(minutes=5),
 ) -> Model:
-    """Variant of ``_build_model`` that lets the caller pin ``start_time``.
+    """Variant of ``_build_model`` with a given ``start_time``.
 
-    Used by the C6 timezone-independence test, which constructs two
-    models whose ``start_time`` instants represent the same wall clock
-    reading attached to different tzinfo objects.
+    The time-zone test builds models whose ``start_time`` has the same clock
+    reading with different tzinfo.
     """
     return Model(
         processes=tuple(processes),
@@ -325,21 +310,13 @@ def _build_model_with_start(
     )
 
 
-def test_c6_schedule_is_timezone_independent_for_naive_datetime():
-    """Two models built with the same wall-clock ``start_time`` but
-    different ``tzinfo`` (one naive, one UTC, one fixed-offset) must
-    produce identical firing schedules.
-
-    Prior to C6, ``__build_process_schedule`` keyed firing off
-    ``start_time.timestamp()``, which for naive datetimes is interpreted
-    in the host's local timezone (POSIX rule). The schedule therefore
-    differed between e.g. a Pacific-time laptop and a UTC cluster for
-    any process whose ``time_step_seconds`` did not divide 86400.
-    """
-    # 25-minute cadence: not a divisor of 86400 (86400 / 25 / 60 = 57.6),
-    # so the legacy implementation was sensitive to the absolute UNIX
-    # second alignment of start_time. Under the new delta-from-start
-    # semantic, the schedule depends only on i * time_step_seconds.
+def test_schedule_is_timezone_independent_for_naive_datetime():
+    """Models built with the same clock reading of ``start_time`` but
+    different ``tzinfo`` (none, UTC, fixed offset) must have the same
+    schedule, also for a time step that does not divide a day."""
+    # 25-minute cadence: not a divisor of a day (86400 / 25 / 60 = 57.6), so a
+    # schedule counted from midnight or from the UNIX epoch would depend on
+    # the time zone.
     proc_25 = _StubProcess("p_25min", time_step=timedelta(minutes=25))
     proc_5 = _StubProcess("p_5min", time_step=timedelta(minutes=5))
 
@@ -374,9 +351,9 @@ def test_c6_schedule_is_timezone_independent_for_naive_datetime():
     sched_pacific = _schedule(pacific)
 
     assert sched_naive == sched_utc == sched_pacific
-    # Sanity: 25-min cadence fires at substeps 0 and 5 (times 0:00 and
-    # 0:25) inside the first 30 minutes; 5-min cadence fires every step.
-    assert "p_5min" in sched_naive[0] and "p_25min" in sched_naive[0]
+    # Inside the first 30 minutes the 25-min cadence fires at substep 5 (time
+    # 0:25) and the 5-min cadence at every substep after the start time.
+    assert sched_naive[0] == ()
     assert "p_5min" in sched_naive[1] and "p_25min" not in sched_naive[1]
     assert "p_25min" in sched_naive[5]  # 5 * 5min = 25min
     # And, just to mark that we stress an interval that does NOT divide
@@ -384,12 +361,12 @@ def test_c6_schedule_is_timezone_independent_for_naive_datetime():
     assert (24 * 3600) % (25 * 60) != 0
 
 
-def test_c6_schedule_multiple_cadences_fires_correctly():
+def test_schedule_multiple_cadences_fires_correctly():
     """5-min model with 5-min, 10-min, and 15-min processes. Verify the
     firing tuple at each substep over the first 35 minutes.
 
     Expectations under the delta-from-start semantic:
-      step 0  (00:00) -> A, B, C   (all aligned at start)
+      step 0  (00:00) -> none      (the initial condition)
       step 1  (00:05) -> A
       step 2  (00:10) -> A, B
       step 3  (00:15) -> A, C
@@ -410,7 +387,7 @@ def test_c6_schedule_multiple_cadences_fires_correctly():
     names = [tuple(p.process_name() for p in firing) for firing in schedule]
     # n_steps = 35min / 5min = 7, schedule has length n_steps + 1 = 8.
     assert len(names) == 8
-    assert set(names[0]) == {"A", "B", "C"}
+    assert names[0] == ()
     assert set(names[1]) == {"A"}
     assert set(names[2]) == {"A", "B"}
     assert set(names[3]) == {"A", "C"}
@@ -419,13 +396,11 @@ def test_c6_schedule_multiple_cadences_fires_correctly():
     assert set(names[6]) == {"A", "B", "C"}
 
 
-def test_c6_schedule_with_non_aligned_start_time():
-    """``start_time`` is 2026-01-01 00:02:30 (not on a minute boundary).
+def test_schedule_with_non_aligned_start_time():
+    """``start_time`` is 2026-01-01 00:02:30, not on a minute boundary.
 
-    Under the new semantic the schedule fires every Nth substep
-    starting at ``start_time``; absolute wall-clock alignment is
-    irrelevant. With model time_step = 5 min and a 5-min process, the
-    process must fire at every substep regardless of start offset.
+    The schedule counts from ``start_time``, so with a model time step of
+    5 min a 5-min process must run at every substep after the first.
     """
     p_5 = _StubProcess("p_5min", time_step=timedelta(minutes=5))
     p_10 = _StubProcess("p_10min", time_step=timedelta(minutes=10))
@@ -439,24 +414,23 @@ def test_c6_schedule_with_non_aligned_start_time():
     )
     schedule = model._Model__build_process_schedule()
     names = [tuple(p.process_name() for p in firing) for firing in schedule]
-    # 5-min process fires at every substep.
-    for firing in names:
+    # Nothing fires at the start time; the 5-min process fires at every
+    # substep after it.
+    assert names[0] == ()
+    for firing in names[1:]:
         assert "p_5min" in firing
-    # 10-min process fires every other substep, starting at step 0.
-    expected_p10 = [(i % 2 == 0) for i in range(len(names))]
+    # 10-min process fires every other substep, first at step 2.
+    expected_p10 = [(i > 0 and i % 2 == 0) for i in range(len(names))]
     actual_p10 = ["p_10min" in firing for firing in names]
     assert actual_p10 == expected_p10
 
 
-def test_c6_schedule_validation_rejects_non_divisor_cadence():
+def test_schedule_validation_rejects_non_divisor_cadence():
     """A process whose ``time_step_seconds`` is not an integer multiple
-    of the model's ``time_step_seconds`` raises ``ValueError`` at
-    schedule-build time. Mirrors the C7 ``chunk_size`` validation.
+    of the model's ``time_step_seconds`` raises ``ValueError``.
 
-    The constructor stores configuration without building the schedule;
-    ``__build_process_schedule`` is invoked from ``__init_model``. The
-    validation therefore surfaces when the schedule is built (either
-    via ``init_model()`` or directly), not at ``__init__`` time.
+    The schedule is built in ``__init_model``, so the error comes from
+    ``init_model()`` and not from the constructor.
     """
     # Model time_step = 5 min (300 s); process time_step = 7 min (420 s).
     # 420 % 300 = 120 != 0, so this must be rejected.

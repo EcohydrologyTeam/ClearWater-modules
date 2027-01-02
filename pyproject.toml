@@ -13,11 +13,28 @@ authors = [
 ]
 dynamic = ["version", "readme"]
 requires-python = ">= 3.11"
+# clearwater_modules_v3 also needs clearwater_data, which is not on PyPI. It is
+# left out of this list because uv, which pixi uses, rejects a package that is
+# both a git requirement here and a path dependency in the pixi tables. Install
+# it from a local clone or with the "pip-fallback" group below.
 dependencies=[
     "dask",
+    "netcdf4", # hotstart files
+    "numba", # compiled kernels in clearwater_modules (v1)
     "numpy",
+    "pandas",
     "pyyaml",
-    "xarray>=2025.8",
+    "xarray>=2025.9.1",
+]
+
+[project.optional-dependencies]
+# Sibling packages from the default branch of each GitHub repository, for pip
+# installs without local clones. clearwater_riverine is needed only for runs
+# coupled to HEC-RAS-2D transport.
+#   pip install "clearwater_modules[pip-fallback] @ git+https://github.com/EcohydrologyTeam/ClearWater-modules.git"
+pip-fallback = [
+    "clearwater_data @ git+https://github.com/EcohydrologyTeam/ClearWater-data.git",
+    "clearwater_riverine @ git+https://github.com/EcohydrologyTeam/ClearWater-riverine.git",
 ]
 
 
@@ -28,9 +45,7 @@ dependencies=[
 build-backend = "hatchling.build"
 requires = ["hatchling"]
 
-# The version was read from ``clearwater_modules_v2/__init__.py`` until the v2
-# package was removed; it now comes from ``clearwater_modules_v3``, which
-# carries the same 0.4.0 the CHANGELOG records.
+# The distribution version. clearwater_modules (v1) keeps its own __version__.
 [tool.hatch.version]
 path = "./src/clearwater_modules_v3/__init__.py"
 
@@ -40,19 +55,16 @@ path = "./README.md"
 [tool.hatch.metadata]
 allow-direct-references = true
 
-# This repository ships TWO packages from ``src/``: the v1 ``clearwater_modules``
-# and ``clearwater_modules_v3``, the Aquatic Processes Library. Hatchling infers
-# a single package from the project name when it is not told otherwise, so
-# without this list a built wheel contained ``clearwater_modules`` alone and
-# ``clearwater_modules_v3`` was absent from it.
-#
-# Editable installs hid that: they place ``src/`` itself on ``sys.path``, which
-# exposes both packages, so every environment built with ``pip install -e``
-# worked while every wheel-based install lacked the library. Consumers that
-# install this repository non-editable, in CI and for collaborators, raised
-# ModuleNotFoundError at import.
+# The wheel holds three packages: clearwater_modules (v1),
+# clearwater_modules_v2, and clearwater_modules_v3, the Aquatic Processes
+# Library. Without this list Hatchling picks only the one that matches the
+# project name.
 [tool.hatch.build.targets.wheel]
-packages = ["src/clearwater_modules", "src/clearwater_modules_v3"]
+packages = [
+    "src/clearwater_modules",
+    "src/clearwater_modules_v2",
+    "src/clearwater_modules_v3",
+]
 
 
 ########################
@@ -123,9 +135,6 @@ clearwater_riverine = { path = "../ClearWater-riverine", editable = true }
 clearwater_data = { path = "../ClearWater-data", editable = true }
 
 [tool.pixi.tasks]
-# Imports clearwater_modules_v3 as well as v1: the task previously checked only
-# v1, so it reported a healthy install of a distribution whose wheel was missing
-# the Aquatic Processes Library entirely.
 verify-install = {cmd = "python -c \"import clearwater_data; import clearwater_riverine; import clearwater_modules; import clearwater_modules_v3;\""}
 
 [tool.pytest.ini_options]
@@ -134,4 +143,6 @@ addopts = """
     --cov-report=term-missing
     --cov-report=html
 """
-testpaths = ["tests"]
+# The tests of clearwater_modules_v3. The tests of the older packages are in
+# tests/ and are run by naming them: pytest tests --ignore=tests/v3
+testpaths = ["tests/v3"]

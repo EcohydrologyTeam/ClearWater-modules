@@ -1,41 +1,24 @@
-"""Model-output zarr store builds for NON-temperature constituents.
+"""``model_outputs.zarr`` with constituents other than water temperature.
 
-Regression test for the framework limitation where the model-output zarr
-store only sized its spatial axis for ``water_temperature`` (a hardcoded
-special-case in ``Model.__init_output_source``). Every other
-riverine-bridged constituent reported ``space_dimension is None``, so a
-config whose ``output_variables`` listed nutrients either produced a
-spatially-flat (time-only) template that the ``(time, nface)`` chunk write
-could not land in, or -- once a bare ``space_dimension`` was set without
-values -- crashed ``_parse_zarr_coordinates`` with ``len(None)``.
-
-The fix wires ``space_dimension="nface"`` onto every bridged constituent
-DataArray (``Riverine._bridge_mesh_to_registry``) and generalizes
-``Model.__init_output_source`` to resolve the spatial dimension + coordinate
-values for ANY constituent, dropping the temperature one-off. This test
-drives the full config-driven coupled run with nutrient output variables and
-asserts the resulting ``model_outputs.zarr`` carries each nutrient on the
-riverine mesh's ``nface`` axis.
-
-REQUIRED INVOCATION (the conda ``clearwater`` env has a zarr-3-incompatible
-xarray; the riverine pixi ``dev`` env has a working one, and PYTHONPATH adds
-the modules source). Run from the modules repo dir::
-
-    PYTHONPATH=/Users/todd/GitHub/ecohydrology/ClearWater-modules/src \\
-      /Users/todd/GitHub/ecohydrology/ClearWater-riverine/.pixi/envs/dev/bin/python \\
-      -m pytest tests/v3/test_riverine_output_store_constituents_v3.py -q
+Every constituent that ``Riverine`` bridges reports
+``space_dimension="nface"``, and ``Model.__init_output_source`` takes the
+spatial dimension and its coordinate from each output variable. The tests run
+a coupled model with nutrients as output variables and check that the output
+store has each of them on the ``nface`` dimension.
 """
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
 import xarray
 import yaml
+
+h5py = pytest.importorskip("h5py")
+cwr = pytest.importorskip("clearwater_riverine")
 from packaging.version import Version
 
 from clearwater_data.variables import DataArrayVariable
@@ -47,7 +30,7 @@ from clearwater_modules_v3.config.init import init_from_file
 from clearwater_modules_v3.model import Model
 
 
-_RIVERINE_REPO = Path(__file__).resolve().parents[3] / "ClearWater-riverine"
+_RIVERINE_REPO = Path(cwr.__file__).resolve().parents[2]
 PLAN02 = _RIVERINE_REPO / "tests" / "data" / "simple_test_cases" / "plan02_2x1"
 PLAN02_HDF = "clearWaterTestCases.p02.hdf"
 
@@ -71,9 +54,9 @@ _KINETICS_PROCESSES = [
     {"benthic_algae": {}},
     {"nitrogen": {}},
     {"phosphorus": {}},
-    {"carbon": {}},
     {"pom": {}},
     {"cbod": {}},
+    {"carbon": {}},
     {"dox": {"parameters": {"pressure_mb": 1013.25, "kah_20_user": 20.0,
                             "hydraulic_reaeration_option": 1}}},
     {"n2": {"parameters": {"pressure_mb": 1013.25}}},
@@ -81,9 +64,8 @@ _KINETICS_PROCESSES = [
     {"alkalinity": {}},
 ]
 
-# NON-temperature constituents requested as model outputs. These are exactly
-# the variables that used to break the output store: each is a riverine-bridged
-# DataArray on the mesh ``nface`` axis, none is ``water_temperature``.
+# Constituents requested as model outputs. Each is a DataArray on the mesh
+# dimension ``nface``.
 _NUTRIENT_OUTPUTS = ["ammonium", "nitrate", "tip", "oxygen_dissolved"]
 
 
@@ -109,8 +91,7 @@ pytestmark = [
 # ---------------------------------------------------------------------------
 # Unit coverage for the generic spatial-dimension resolver (no RAS fixture).
 #
-# These exercise ``Model.__resolve_space_dimensions`` directly: it replaced
-# the v2 ``if variable_name == "water_temperature"`` one-off. Both paths must
+# These call ``Model.__resolve_space_dimensions`` directly. Both paths must
 # yield the ``nface`` axis with its coordinate values:
 #   - a constituent that self-reports ``space_dimension="nface"`` (the bridge);
 #   - a temperature-like field registered WITHOUT a self-reported spatial dim
@@ -143,8 +124,7 @@ def test_resolve_space_dimensions_self_reported():
 
 def test_resolve_space_dimensions_fallback_for_unreported_dim():
     # water_temperature-style: registered without space_dimension. The
-    # resolver must still discover the non-time 'nface' axis (the v2
-    # hardcode's behavior, now generic).
+    # resolver must find the non-time dimension 'nface'.
     var = DataArrayVariable(_mesh_like("water_temperature"))
     assert var.space_dimension is None
     resolved = _resolve(var)
@@ -260,16 +240,11 @@ def _write_configs(simdir: Path, output_variables: list[str]):
 
 
 def _build_model_and_init(model_path: str):
-    """Assemble the model and run only its initialization phase.
+    """Build the model and run only its initialization.
 
-    ``Model.__init_model`` (name-mangled ``_Model__init_model``) loads the
-    registry, runs every ``init_process`` (which fires the riverine bridge,
-    self-reporting ``space_dimension="nface"`` on each constituent), and then
-    builds the model-output zarr template via ``__init_output_source``. That
-    template build is exactly the path the old ``water_temperature`` hardcode
-    gated and the path that crashed for nutrient outputs pre-fix, so driving
-    just the init phase isolates the fix from the unrelated per-substep
-    transport/write machinery.
+    ``Model.__init_model`` loads the registry, calls every ``init_process``
+    (with the Riverine bridge) and builds the output store, so no time step
+    is needed to test the store.
     """
     model = init_from_file(model_path)
     init = getattr(model, "_Model__init_model")
@@ -281,10 +256,7 @@ def test_output_store_template_builds_for_nutrient_constituents():
     simdir = Path(tempfile.mkdtemp())
     model_path, _, _ = _write_configs(simdir, _NUTRIENT_OUTPUTS)
 
-    # Pre-fix this raised inside __init_output_source: the bridged nutrient
-    # DataArrays reported no spatial dimension (and once a bare
-    # space_dimension was set without values, _parse_zarr_coordinates hit
-    # ``len(None)``), so the (time, nface) output template could not be sized.
+    # The output store takes its spatial size from the bridged constituents.
     model = _build_model_and_init(str(model_path))
 
     store_path = simdir / "model_outputs.zarr"

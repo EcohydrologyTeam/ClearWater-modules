@@ -1,19 +1,17 @@
 """v3 NSM1 parameter library.
 
 Each submodule defines a single ``DEFAULTS`` dict containing the parameter
-name -> default value mapping for one parameter group, ported from v1
-``clearwater_modules/nsm1/constants.py`` TypedDicts. Seven critical default-
-value corrections are applied at the port (sentinel-999 settling/SOD/reaeration
-overrides plus the ``pressure_mb`` magnitude error); see
-``parameter_defaults_corrections.md`` for the full list and rationale.
+name -> default value mapping for one parameter group, based on v1
+``clearwater_modules/nsm1/constants.py``. Values that differ from v1 are
+listed with their sources in ``parameter_defaults_corrections.md``.
 
 Each ``DEFAULTS`` dict is re-exported here under a ``<GROUP>_DEFAULTS`` alias
 for convenient import by Process classes::
 
     from clearwater_modules_v3.parameters import NITROGEN_DEFAULTS
 
-Process classes typically merge user-provided values over these defaults at
-construction (Phase 1.3 work, separate from this parameter library).
+Process classes merge user-provided values over these defaults at
+construction.
 """
 
 from clearwater_modules_v3.parameters.algae import DEFAULTS as ALGAE_DEFAULTS

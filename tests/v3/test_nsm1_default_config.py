@@ -1,18 +1,12 @@
-"""The shipped ``nsm1_default.yml`` is config-driven-loadable.
+"""The shipped ``nsm1_default.yml`` can be loaded.
 
-Guards two things:
-
-1. Each process's parameter block is nested under ``parameters:``. A
-   top-level param (e.g. ``dox: {pressure_mb: …}``) makes the factory call
-   ``DOX(pressure_mb=…)`` — but the constructor only accepts ``parameters``
-   and ``time_step``, so it raises ``TypeError`` during process
-   construction. This regression guard parses the YAML directly and runs
-   in any environment.
-2. The config assembles into a ``Model`` through ``init_from_file`` and the
-   nested params reach the constructor. ``init_from_file`` exercises the
-   zarr-backed model-data setup, which is broken under xarray < 2025.8
-   (zarr 3.x incompatibility — the conda ``clearwater`` env); that test is
-   skipped there and runs in the pixi ``dev`` env.
+1. The parameters of each process are nested under ``parameters:``. The
+   constructors accept only ``parameters`` and ``time_step``, so a parameter
+   one level up (e.g. ``dox: {pressure_mb: ...}``) raises ``TypeError``.
+   This test parses the YAML only.
+2. ``init_from_file`` builds a ``Model`` from it, and the nested parameters
+   reach the constructors. This needs xarray 2025.8 or later, because earlier
+   versions do not work with zarr 3; the test is skipped there.
 """
 from __future__ import annotations
 
@@ -47,7 +41,7 @@ def _process_blocks() -> dict:
 
 def test_process_params_nested_under_parameters():
     """Any process that carries parameters nests them under ``parameters:``
-    (so the factory's ``Process(**config)`` gets ``parameters=…``, not loose
+    (so the factory's ``Process(**config)`` gets ``parameters=...``, not loose
     kwargs the constructor would reject)."""
     blocks = _process_blocks()
     for name in _PARAMETERIZED:
@@ -61,8 +55,9 @@ def test_process_params_nested_under_parameters():
         assert set(cfg) <= {"parameters", "time_step"}, (
             f"{name!r} has loose top-level keys: {sorted(set(cfg) - {'parameters', 'time_step'})}"
         )
-    # dox's nested params carry the documented non-default reaeration.
-    assert blocks["dox"]["parameters"]["kah_20_user"] == 20.0
+    # Reaeration is left at the default option, computed from velocity and
+    # depth, so no user-supplied coefficient is set.
+    assert blocks["dox"]["parameters"] == {"pressure_mb": 1013.25}
 
 
 # --- end-to-end build via init_from_file (pixi dev env) --------------------
@@ -76,7 +71,7 @@ def test_process_params_nested_under_parameters():
     ),
 )
 def test_shipped_config_builds_via_init_from_file(tmp_path, monkeypatch):
-    import clearwater_modules_v3.processes  # noqa: F401 — register factories
+    import clearwater_modules_v3.processes  # noqa: F401 - register factories
     from clearwater_modules_v3.config.init import init_from_file
 
     # The shipped config uses ``simulation_directory: '.'``, so init_from_file
@@ -97,5 +92,5 @@ def test_shipped_config_builds_via_init_from_file(tmp_path, monkeypatch):
     # The nested dox parameters reached the DOX constructor (a top-level
     # param would have raised TypeError in from_config before init returned).
     dox = model.get_process("DOX")
-    assert dox.kah_20_user == 20.0
-    assert dox.hydraulic_reaeration_option == 1
+    assert dox.pressure_mb == 1013.25
+    assert dox.hydraulic_reaeration_option == 10

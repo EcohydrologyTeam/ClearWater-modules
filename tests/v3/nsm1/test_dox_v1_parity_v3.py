@@ -1,7 +1,4 @@
-"""v3 DOX kinetic regression against frozen v1 reference values.
-
-Migration from ``tests/test_5_dox_calculations_v2.py``.
-"""
+"""v3 DOX rates compared with stored v1 reference values."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -101,7 +98,7 @@ class _MockFloatingAlgae:
 
 
 def test_o2sat_full_apha_matches_v1(water_temp_5cell):
-    """v3 ``dox_sat_apha`` matches frozen v1 ``DOX_sat`` reference."""
+    """v3 ``dox_sat_apha`` matches the stored v1 ``DOX_sat`` reference."""
     pressure_mb = 1013.25
     v3_value = dox_sat_apha(water_temp_5cell, pressure_mb)
     np.testing.assert_allclose(
@@ -112,7 +109,11 @@ def test_o2sat_full_apha_matches_v1(water_temp_5cell):
 def test_atmospheric_reaeration_matches_v1(
     water_temp_5cell, depth_5cell, dox_5cell
 ):
-    """v3 ``atm_reaeration_rate`` matches frozen v1 reference."""
+    """v3 ``atm_reaeration_rate`` matches the stored v1 reference.
+
+    The reference is the rate at the start of the step. v3 gives the mean over
+    the step, which is ``(1 - exp(-x)) / x`` times that, with ``x = ka * dt``.
+    """
     kah_20_user = 1.0
     pressure_mb = 1013.25
 
@@ -128,9 +129,10 @@ def test_atmospheric_reaeration_matches_v1(
     registry = _build_registry(dox_5cell, water_temp_5cell, depth_5cell)
     dox_proc.run(datetime(2026, 1, 1), registry)
 
+    x = np.asarray(1.024 ** (water_temp_5cell - 20.0)) * 5.0 / 1440.0
     np.testing.assert_allclose(
         np.asarray(dox_proc.atm_reaeration_rate),
-        V1_ATM_REAERATION_REFERENCE,
+        V1_ATM_REAERATION_REFERENCE * (1.0 - np.exp(-x)) / x,
         rtol=1e-6,
     )
 
@@ -138,7 +140,7 @@ def test_atmospheric_reaeration_matches_v1(
 def test_dox_nitrification_sink_matches_v1(
     water_temp_5cell, depth_5cell, dox_5cell, nh4_5cell
 ):
-    """v3 ``dox_nitrification_rate`` matches frozen v1 reference."""
+    """v3 ``dox_nitrification_rate`` matches the stored v1 reference."""
     KNR = 0.6
     knit_20 = 0.1
     knit_theta = 1.083
@@ -156,8 +158,7 @@ def test_dox_nitrification_sink_matches_v1(
 
     dox_proc = DOX(
         parameters={
-            "ron": ron, "KNR": KNR,
-            "knit_20": knit_20, "knit_theta": knit_theta,
+            "ron": ron,
             "kah_20_user": 0.0, "kaw_20_user": 0.0,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
             "SOD_20": 0.0,
@@ -183,7 +184,7 @@ def test_dox_nitrification_sink_matches_v1(
 def test_dox_sod_sink_matches_v1_with_attenuation(
     water_temp_5cell, depth_5cell, dox_5cell
 ):
-    """v3 ``dox_sod_rate`` matches frozen v1 reference (with attenuation)."""
+    """v3 ``dox_sod_rate`` matches the stored v1 reference (with attenuation)."""
     SOD_20 = 1.0
     dox_proc = DOX(
         parameters={
@@ -208,7 +209,7 @@ def test_dox_algal_photosynthesis_source_matches_fortran_anchored(
     water_temp_5cell, depth_5cell, dox_5cell, nh4_5cell
 ):
     """v3 floating-algae photosynthesis O2 source matches Fortran-anchored
-    expected value and frozen v1 reference."""
+    expected value and the stored v1 reference."""
     AWc = 40.0
     AWa = 1000.0
     rca = AWc / AWa
@@ -253,7 +254,7 @@ def test_dox_algal_photosynthesis_source_matches_fortran_anchored(
         np.asarray(v3_dox_rate), np.asarray(expected_rate), rtol=1e-6
     )
 
-    # Cross-check against frozen v1 DOX_ApGrowth reference (computed with
+    # Cross-check against the stored v1 DOX_ApGrowth reference (computed with
     # the correct rca = AWc/AWa).
     np.testing.assert_allclose(
         np.asarray(v3_dox_rate), V1_DOX_AP_GROWTH_REFERENCE, rtol=1e-6
@@ -263,7 +264,7 @@ def test_dox_algal_photosynthesis_source_matches_fortran_anchored(
 def test_dox_algal_photosynthesis_uses_correct_rca(
     water_temp_5cell, depth_5cell, dox_5cell, nh4_5cell
 ):
-    """Audit C1 (Phase 9.B): v3 uses rca = 0.04 mg-C/ug-Chla, not raw AWc."""
+    """v3 uses rca = AWc/AWa = 0.04 mg-C/ug-Chla, not AWc."""
     rca = 40.0 / 1000.0
     roc = 32.0 / 12.0
     ap_growth = xr.DataArray(np.full(5, 0.5), dims="cell")
@@ -304,7 +305,7 @@ def test_dox_algal_photosynthesis_uses_correct_rca(
 
 
 def test_dox_sod_attenuates_at_low_dox(water_temp_5cell, depth_5cell):
-    """Audit C2: SOD attenuates to 50% at DOX=KsSOD, approaches 0 at hypoxia."""
+    """SOD is 50% of its maximum at DOX = KsSOD and approaches 0 without oxygen."""
     SOD_20 = 1.0
     SOD_theta = 1.060
     KsSOD = 1.0
@@ -354,8 +355,8 @@ def test_dox_sod_attenuates_at_low_dox(water_temp_5cell, depth_5cell):
     assert np.all(sod_at_low_dox < 1e-5 * unattenuated_sod)
 
 
-def test_phase9e_sod_20_value_pinned():
-    """Phase 9.E: SOD_20 = 1.0 (conservative midpoint of Chapra 1997)."""
+def test_sod_20_default_value():
+    """SOD_20 = 1.0 g-O2/m2/d (Chapra 1997, Table 25.2)."""
     from clearwater_modules_v3.parameters.dox import DEFAULTS as DOX_DEFAULTS
 
     sod_20 = DOX_DEFAULTS["SOD_20"]
@@ -366,15 +367,15 @@ def test_phase9e_sod_20_value_pinned():
     assert 0.2 <= sod_20 <= 3.0
 
 
-def test_phase9e_default_hydraulic_reaeration_option_is_5():
-    """Phase 9.E: hydraulic_reaeration_option default = 5 (Cover 1976)."""
+def test_default_hydraulic_reaeration_option_is_10():
+    """The default is option 10, the QUAL2K "Internal" rule (Covar 1976)."""
     from clearwater_modules_v3.parameters.dox import DEFAULTS as DOX_DEFAULTS
-    assert DOX_DEFAULTS["hydraulic_reaeration_option"] == 5
+    assert DOX_DEFAULTS["hydraulic_reaeration_option"] == 10
     assert DOX_DEFAULTS["kah_20_user"] == 0.0
 
 
-def test_phase9e_default_dox_reaeration_uses_hydraulics():
-    """Phase 9.E: default reaeration must use stream hydraulics."""
+def test_default_dox_reaeration_uses_hydraulics():
+    """Default reaeration depends on velocity and depth."""
     from clearwater_modules_v3.utils.reaeration import kah_20
     from clearwater_modules_v3.parameters.dox import DEFAULTS as DOX_DEFAULTS
 

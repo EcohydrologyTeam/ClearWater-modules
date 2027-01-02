@@ -1,25 +1,11 @@
-"""Regression tests for v3 TSM sign-convention refactor (audit 2026-05-05).
+"""Signs of the heat fluxes of ``Temperature``.
 
-The audit identified that ``flux_upwelling_longwave`` and
-``flux_latent_heat`` were pre-negated inside the methods, while
-``flux_atmospheric_longwave`` returned a magnitude and
-``flux_sensible`` and ``flux_sediment`` carried sign through the
-temperature gradient. ``flux_net`` then summed all six. The audit
-recommended the v1 / Fortran convention: every method returns a
-magnitude (or signed-by-gradient value) and signs are applied at
-composition time::
+Upwelling longwave and latent heat are returned as positive magnitudes.
+Sensible and sediment heat carry the sign of the temperature difference. The
+signs are applied in ``flux_net``, as in v1 and the Fortran::
 
     q_net = (q_sensible + q_solar + q_sediment + q_atmospheric_LW
              - q_upwelling_LW - q_latent)
-
-These tests pin:
-
-1. The new sign convention (no internal pre-negation).
-2. ``flux_net`` numerical equivalence to the pre-refactor form.
-
-Refs:
-    design/clearwater_modules_v3_tsm_audit_2026-05-05.md
-    section 1, finding F-sign-convention.
 """
 from __future__ import annotations
 
@@ -32,7 +18,7 @@ from clearwater_modules_v3.utils import constants, conversions
 
 @pytest.fixture(scope="module")
 def temperature_module() -> Temperature:
-    return Temperature()  # v1 default wind params (post-C1).
+    return Temperature()
 
 
 # ---------- Sign convention: magnitudes only ----------
@@ -134,8 +120,7 @@ def test_sensible_signed_by_air_minus_water(
     """``flux_sensible`` carries sign from ``T_air - T_water``.
 
     Hot air over cold water: positive (heats water). Cold air over hot
-    water: negative (cools water). This is the v1 / Fortran convention
-    and is preserved unchanged by the audit refactor.
+    water: negative (cools water).
     """
     common = dict(wind_speed=3.0, richardson_function=1.0)
     hot_air = float(

@@ -1,29 +1,15 @@
-"""Live chunked-coupling integration test for the v3 ``Riverine`` bridge.
+"""The ``Riverine`` bridge across a chunk boundary of a real transport run.
 
-Proves the chunk-safe bridge against a REAL multi-chunk transport run:
-a real ``ClearwaterRiverine`` is built over the bundled ``plan02_2x1``
-HEC-RAS plan with the five NSM constituents and a ``chunk_size`` that
-splits the run into two chunks. The modules ``Riverine`` process is
-driven across the chunk boundary; each ``run()`` calls ``inst.update()``,
-which triggers ``__load_new_chunk`` at the boundary, re-registering fresh
-DataArrays. After the boundary the registry's canonical aliases must
-track the riverine mesh's CURRENT values -- the regression guard for the
-stale-after-chunk-1 bug this whole change fixes.
+A ``ClearwaterRiverine`` instance is built on the ``plan02_2x1`` HEC-RAS plan
+with five NSM constituents and two chunks. At the boundary ``update()`` loads
+the next chunk and registers new DataArrays, and the canonical names in the
+registry must then refer to the new arrays.
 
-A non-chunked reference instance (same config, no ``chunk_size``) is
-driven in lockstep and must yield the same bridged constituent/depth
-values at matching timestamps.
+A second instance without ``chunk_size`` is run in step with it and must give
+the same constituent and depth values.
 
-REQUIRED INVOCATION (the conda ``clearwater`` env has a zarr-3-incompatible
-xarray; the riverine pixi ``dev`` env has a working one, and PYTHONPATH
-adds the modules source). Run from the modules repo dir::
-
-    PYTHONPATH=/Users/todd/GitHub/ecohydrology/ClearWater-modules/src \\
-      /Users/todd/GitHub/ecohydrology/ClearWater-riverine/.pixi/envs/dev/bin/python \\
-      -m pytest tests/v3/test_riverine_chunked_integration_v3.py -q
-
-Plain ``python``/``conda`` fails on the chunked zarr path with
-``'Float64' object has no attribute 'value'``.
+Chunked zarr stores need xarray 2025.8 or later with zarr 3. Earlier versions
+fail with ``'Float64' object has no attribute 'value'``.
 """
 
 from __future__ import annotations
@@ -32,21 +18,22 @@ import tempfile
 from datetime import timedelta
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 import yaml
 
-import clearwater_riverine as cwr
+h5py = pytest.importorskip("h5py")
+cwr = pytest.importorskip("clearwater_riverine")
+
 from clearwater_data.variables import DataArrayVariable, VariableRegistry
 from clearwater_riverine.variables import CHANGE_IN_TIME, VOLUME
 
 from clearwater_modules_v3.processes.riverine import Riverine
 
 
-_RIVERINE_REPO = Path(__file__).resolve().parents[3] / "ClearWater-riverine"
+_RIVERINE_REPO = Path(cwr.__file__).resolve().parents[2]
 PLAN02 = _RIVERINE_REPO / "tests" / "data" / "simple_test_cases" / "plan02_2x1"
 PLAN02_HDF = "clearWaterTestCases.p02.hdf"
 
@@ -173,9 +160,9 @@ def test_chunked_bridge_tracks_current_chunk_and_matches_reference():
     crossed = False
     steps_after_boundary = 0
     for _ in range(n_steps + 2):
-        t = t + pd.Timedelta(seconds=dt_s)
         proc_c.run(t, reg_c)
         proc_n.run(t, reg_n)
+        t = t + pd.Timedelta(seconds=dt_s)
         if not crossed:
             if _vol_window(inst_c) != boundary_window:
                 crossed = True

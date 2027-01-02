@@ -1,11 +1,4 @@
-"""Phase 8 opportunistic-registry-write contract for N2.
-
-Specifically pins the **pre-existing total_dissolved_gas extension**:
-N2 had the only pre-Phase-8 opportunistic-write path in v3 NSM1 1.0.0
-(``if "total_dissolved_gas" in registry: ...``); Phase 8 extends that
-loop to cover the full Appendix A set without breaking the pre-existing
-behaviour.
-"""
+"""Registry diagnostics of N2, including ``total_dissolved_gas``."""
 
 from __future__ import annotations
 
@@ -36,7 +29,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     from clearwater_modules_v3.processes.n2 import N2
 
     ic = default_initial_conditions()
@@ -55,13 +48,11 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         assert np.isfinite(arr).all()
 
 
-def test_g_total_dissolved_gas_pre_existing_path_still_works() -> None:
-    """The N2 ``total_dissolved_gas`` opportunistic write was the sole
-    pre-Phase-8 example of pattern G. Phase 8 must preserve that
-    specific behaviour."""
+def test_total_dissolved_gas_written_alone() -> None:
+    """``total_dissolved_gas`` is written when only that name is registered."""
     ic = default_initial_conditions()
     reference = ic["n2"]
-    # Pre-register ONLY total_dissolved_gas (mirrors pre-Phase-8 usage).
+    # Register only total_dissolved_gas.
     ic["total_dissolved_gas"] = xr.zeros_like(reference)
 
     demo = build_nsm1_demo(initial_conditions=ic)
@@ -73,7 +64,7 @@ def test_g_total_dissolved_gas_pre_existing_path_still_works() -> None:
     assert np.all(tdg > 0.0), "TDG fraction should be positive"
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
     a = demo_a.registry.get("n2").values.copy()
@@ -85,9 +76,8 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
-    """Pattern G zero-cost-when-unused: subscribing does NOT change
-    n2 trajectory."""
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
+    """Registering the diagnostics does not change the n2 state."""
     from clearwater_modules_v3.processes.n2 import N2
 
     demo_a = build_nsm1_demo()
@@ -105,7 +95,7 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     from clearwater_modules_v3.processes.n2 import N2
 
     ic = default_initial_conditions()
@@ -124,24 +114,23 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(cached, from_registry)
 
 
-def test_g_tdg_alias_to_total_dissolved_gas(demo_stub=None) -> None:
+def test_tdg_alias_to_total_dissolved_gas(demo_stub=None) -> None:
     """``self.tdg`` (back-compat attribute name) and
-    ``self.total_dissolved_gas`` (Appendix A name) must be aliases —
-    same value, just two names. Pinned so a future refactor cannot
-    silently drop the back-compat alias."""
+    ``self.total_dissolved_gas`` are two
+    names for the same value."""
     demo = build_nsm1_demo()
     n2 = _n2_process(demo)
     demo.step(START)
 
-    tdg_legacy = _as_array(n2.tdg)
+    tdg_short_name = _as_array(n2.tdg)
     tdg_new_name = _as_array(n2.total_dissolved_gas)
     np.testing.assert_array_equal(
-        tdg_legacy, tdg_new_name,
+        tdg_short_name, tdg_new_name,
         err_msg="self.tdg and self.total_dissolved_gas must be aliases",
     )
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     from clearwater_modules_v3.processes.n2 import N2
 
     subscribed = (N2.REGISTRY_DIAGNOSTICS[0], N2.REGISTRY_DIAGNOSTICS[2])

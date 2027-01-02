@@ -1,13 +1,8 @@
-"""Phase 3 opportunistic-registry-write contract for DOX.
+"""Registry diagnostics of DOX.
 
-Asserts pattern G (pattern-alignment spec §3): when a name in
-``DOX.REGISTRY_DIAGNOSTICS`` is pre-registered, the value cached on
-``DOX`` is written to the registry each substep; when no name is
-pre-registered, the DOX state trajectory is bit-identical to the
-no-diagnostics baseline.
-
-Mirrors ``test_carbon_registry_diagnostics.py``; retained through
-Phase 10.
+A name in ``DOX.REGISTRY_DIAGNOSTICS`` that is registered before the run
+receives the value stored on the process at every substep. Registering the
+names does not change the DOX state.
 """
 
 from __future__ import annotations
@@ -38,7 +33,7 @@ def _as_array(value) -> np.ndarray:
 
     DOX's components dict mixes ``xr.DataArray`` (full per-cell rates)
     and Python scalars (e.g., ``ka_tc_value = 0.0`` short-circuit when
-    both reaeration menu options are user-defined-and-zero — produces a
+    both reaeration menu options are user-defined-and-zero - produces a
     scalar ``atm_reaeration_rate`` for all-uniform-zero forcings).
     """
     if isinstance(value, xr.DataArray):
@@ -46,7 +41,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     """Pre-register every DOX REGISTRY_DIAGNOSTICS name; assert each
     is written each substep with finite values."""
     from clearwater_modules_v3.processes.dox import DOX
@@ -71,7 +66,7 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         )
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     """When no DOX diagnostic is pre-registered, the DOX trajectory
     must be reproducible across two consecutive runs."""
     demo_a = build_nsm1_demo()
@@ -85,9 +80,8 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
     np.testing.assert_array_equal(dox_a, dox_b)
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
-    """The core pattern G invariant: subscribing to DOX diagnostics
-    does NOT change the DOX state trajectory."""
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
+    """Registering the diagnostics does not change the DOX state."""
     from clearwater_modules_v3.processes.dox import DOX
 
     demo_a = build_nsm1_demo()
@@ -106,15 +100,14 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
         a, b,
         err_msg=(
             "oxygen_dissolved differs between subscribed and unsubscribed "
-            "runs; pattern G zero-cost-when-unused invariant violated"
+            "runs"
         ),
     )
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     """The value written to the registry for each REGISTRY_DIAGNOSTICS
-    name must equal ``getattr(self, name)`` (the F/G single-source-of-
-    truth contract)."""
+    name must equal ``getattr(self, name)``."""
     from clearwater_modules_v3.processes.dox import DOX
 
     ic = default_initial_conditions()
@@ -133,13 +126,12 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(
             cached, from_registry,
             err_msg=(
-                f"{name}: registry value differs from self.{name}; "
-                "pattern F/G single-source-of-truth violated"
+                f"{name}: registry value differs from self.{name}"
             ),
         )
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     """Subscribing to a subset writes only those names; the rest stay
     out of the registry."""
     from clearwater_modules_v3.processes.dox import DOX
@@ -162,7 +154,7 @@ def test_g_partial_subscription_writes_only_requested_names() -> None:
         assert name not in demo.registry
 
 
-def test_g_sod_and_dox_sod_rate_match_in_registry() -> None:
+def test_sod_and_dox_sod_rate_match_in_registry() -> None:
     """``sod_rate`` and ``dox_sod_rate`` aliases must produce identical
     registry values when both are pre-registered."""
     ic = default_initial_conditions()

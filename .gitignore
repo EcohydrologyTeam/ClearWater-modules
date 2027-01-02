@@ -86,8 +86,6 @@ target/
 
 # profiling
 *.prof
-# Allow committed pattern-alignment profile artifact (Phase 11 analysis).
-!tests/v3/nsm1/baseline/profile_perf.prof
 
 # IPython
 profile_default/
@@ -158,7 +156,7 @@ dmypy.json
 /examples/dev_sandbox/data_temp
 *.plk
 /data_temp
-# init_from_file / Model run artifacts (zarr stores written to simulation_directory)
+# Zarr stores that a model run writes to its simulation_directory
 model_inputs.zarr/
 model_outputs.zarr/
 /src/clearwater_modules_v2/.vscode
@@ -166,16 +164,12 @@ model_outputs.zarr/
 /src/.vscode
 CLAUDE.md
 HANDOFF.md
-
-# Claude Code harness session artifacts (transient; not for the repo).
-# Surgical: lock files only, so an intentional shared .claude/settings.json
-# can still be tracked.
-.claude/scheduled_tasks.lock
-.claude/*.lock
+handoff.md
+Next.md
 
 # Temporary files created by examples
 examples/data_temp/
-# ClearWater-Riverine static-geometry mesh cache (regenerated on demand).
+# Mesh geometry cache of ClearWater-riverine, made again when it is missing
 .cwr_mesh_cache/
 examples/data/sumwere_creek_coarse/model_inputs.zarr/
 examples/data/sumwere_creek_coarse/model_outputs.zarr/

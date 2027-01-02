@@ -1,24 +1,12 @@
-"""Regression tests for the shared ``sanitize_rate`` helper.
+"""The shared ``sanitize_rate`` helper.
 
-Three claims from the Gemini code review of the v3 NSM1 Process
-implementations are addressed by ``utils.numerics.sanitize_rate``:
+``utils.numerics.sanitize_rate`` replaces NaN and inf by 0 before the Forward
+Euler update:
 
-1. **inf on dry cells.** Division by zero (``x / depth`` at
-   ``depth == 0``) produces ``inf``, not ``NaN``. The previous
-   per-Process guards checked only ``NaN``, leaving an ``inf``
-   pathway through ``clip_negative_state`` (which clips only
-   ``< 0``).
-2. **Pathogen lacked any rate sanitization.** The Forward Euler
-   integrator went directly from ``rate = self.rate(...)`` to
-   ``px_new = px + rate * dt_days`` with no guard.
-3. **Scalar evaluation gap in DOX/N2 inline guards.** The
-   ``isinstance(rate, xr.DataArray)`` / ``isinstance(rate, np.ndarray)``
-   branches did silently fall through for native Python ``float``
-   inputs.
-
-These tests pin the behavior of the shared helper and confirm the
-five Process classes (DOX, Phosphorus, N2, Carbon, Pathogen,
-Alkalinity) all import it.
+1. Division by zero (``x / depth`` at ``depth == 0``) gives ``inf``, which
+   ``clip_negative_state`` does not remove, because it clips only ``< 0``.
+2. DataArrays, NumPy arrays and Python scalars are all handled.
+3. DOX, N2, Carbon and Alkalinity import it.
 """
 from __future__ import annotations
 
@@ -51,8 +39,7 @@ def test_sanitize_rate_ndarray_replaces_nan_and_inf_with_zero():
 
 
 def test_sanitize_rate_scalar_float_handles_nan_inf_and_finite():
-    """Claim 3: native Python scalar floats no longer fall through
-    silently; they are sanitized just like array-valued rates."""
+    """Python scalars are handled like arrays."""
     assert sanitize_rate(float("nan")) == 0.0
     assert sanitize_rate(float("inf")) == 0.0
     assert sanitize_rate(float("-inf")) == 0.0
@@ -72,12 +59,12 @@ def test_sanitize_rate_dataarray_preserves_coords_and_dims():
 
 
 # ---------------------------------------------------------------------------
-# Claim 1: inf from x/depth at depth == 0 is sanitized
+# inf from x/depth at depth == 0 is sanitized
 # ---------------------------------------------------------------------------
 
 def test_sanitize_rate_catches_division_by_zero_depth():
-    """Claim 1: ``x / depth`` at ``depth == 0`` produces ``inf``,
-    which the previous NaN-only guards did not catch."""
+    """``x / depth`` at ``depth == 0`` is ``inf``, which a check for NaN
+    alone does not find."""
     x = xr.DataArray(np.array([1.0, 2.0, 3.0]))
     depth = xr.DataArray(np.array([1.0, 0.0, 1.0]))
     with np.errstate(divide="ignore"):
@@ -89,27 +76,19 @@ def test_sanitize_rate_catches_division_by_zero_depth():
 
 
 # ---------------------------------------------------------------------------
-# Claim 2: Pathogen now has the guard
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# All five v3 Process modules import the shared helper
+# Process modules that import the shared helper
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("module_name", [
     "clearwater_modules_v3.processes.dox",
-    "clearwater_modules_v3.processes.phosphorus",
     "clearwater_modules_v3.processes.n2",
     "clearwater_modules_v3.processes.carbon",
-    "clearwater_modules_v3.processes.pathogen",
     "clearwater_modules_v3.processes.alkalinity",
 ])
 def test_process_module_imports_sanitize_rate(module_name):
-    """Each affected v3 Process imports the shared ``sanitize_rate``
-    helper rather than carrying a per-file inline NaN guard."""
+    """The module uses the shared ``sanitize_rate`` helper."""
     import importlib
     module = importlib.import_module(module_name)
     assert hasattr(module, "sanitize_rate"), (
-        f"{module_name} should import sanitize_rate from utils.numerics "
-        f"(post-refactor consolidation)"
+        f"{module_name} should import sanitize_rate from utils.numerics"
     )

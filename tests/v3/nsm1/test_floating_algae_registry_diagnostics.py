@@ -1,14 +1,8 @@
-"""Phase 5 opportunistic-registry-write contract for FloatingAlgae.
+"""Registry diagnostics of FloatingAlgae.
 
-Asserts pattern G (pattern-alignment spec §3): when a name in
-``FloatingAlgae.REGISTRY_DIAGNOSTICS`` is pre-registered, the value
-cached on ``FloatingAlgae`` is written to the registry each substep;
-when no name is pre-registered, the algae trajectory is bit-identical
-to the no-diagnostics baseline.
-
-Mirrors ``test_carbon_registry_diagnostics.py`` /
-``test_dox_registry_diagnostics.py`` /
-``test_nitrogen_registry_diagnostics.py``; retained through Phase 10.
+A name in ``FloatingAlgae.REGISTRY_DIAGNOSTICS`` that is registered before the run
+receives the value stored on the process at every substep. Registering the
+names does not change the algae_floating state.
 """
 
 from __future__ import annotations
@@ -40,7 +34,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     from clearwater_modules_v3.processes.floating_algae import FloatingAlgae
 
     ic = default_initial_conditions()
@@ -61,7 +55,7 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         )
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
     a = demo_a.registry.get("algae_floating").values.copy()
@@ -73,12 +67,8 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
-    """Pattern G zero-cost-when-unused: subscribing to FloatingAlgae
-    diagnostics does NOT change algae_floating trajectory. Also
-    verifies that downstream sibling consumers (Carbon / DOX / Nitrogen
-    / POM read FloatingAlgae caches via getattr) see identical values
-    in both runs."""
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
+    """Registering the diagnostics does not change the algae_floating state."""
     from clearwater_modules_v3.processes.floating_algae import FloatingAlgae
 
     demo_a = build_nsm1_demo()
@@ -91,10 +81,7 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
     demo_b = build_nsm1_demo(initial_conditions=ic_b)
     demo_b.run(START, n_steps=N_STEPS)
 
-    # The downstream-consumer state variables (the whole closed-system
-    # set of NSM1 states) must be bit-identical between subscribed and
-    # unsubscribed runs. Otherwise pattern G has leaked side effects
-    # into kinetics.
+    # All NSM1 states must be identical in the two runs.
     for state_name in (
         "algae_floating", "ammonium", "nitrate", "organic_nitrogen",
         "tip", "organic_phosphorus", "poc", "doc", "dic", "pom",
@@ -106,12 +93,12 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
             a, b,
             err_msg=(
                 f"{state_name} differs between subscribed and unsubscribed "
-                "runs; pattern G zero-cost-when-unused invariant violated"
+                "runs"
             ),
         )
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     from clearwater_modules_v3.processes.floating_algae import FloatingAlgae
 
     ic = default_initial_conditions()
@@ -130,13 +117,12 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(
             cached, from_registry,
             err_msg=(
-                f"{name}: registry value differs from self.{name}; "
-                "pattern F/G single-source-of-truth violated"
+                f"{name}: registry value differs from self.{name}"
             ),
         )
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     from clearwater_modules_v3.processes.floating_algae import FloatingAlgae
 
     subscribed = tuple(FloatingAlgae.REGISTRY_DIAGNOSTICS[::2])
@@ -157,7 +143,7 @@ def test_g_partial_subscription_writes_only_requested_names() -> None:
         assert name not in demo.registry
 
 
-def test_g_preserved_names_consumed_by_siblings_remain_visible() -> None:
+def test_preserved_names_consumed_by_siblings_remain_visible() -> None:
     """The seven preserved-name caches that Carbon / DOX / Nitrogen /
     Phosphorus / POM read via ``getattr`` must remain populated on
     self after run, regardless of registry subscription."""

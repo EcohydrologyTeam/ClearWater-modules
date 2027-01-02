@@ -1,53 +1,25 @@
 """v3 ``Model`` orchestration.
 
-The v3 ``Model`` is a re-implementation of the upstream v2 ``Model`` that
-adds three orchestration-level capabilities ported from v1, and resolves
-the four chunking TODOs left in v2's ``__process_loop_chunked``:
+``Model`` loads the inputs into a variable registry, runs the processes in
+the order given at each time step, and writes the output variables:
 
-1. **Kernel optimization.** The per-substep dispatch precomputes which
-   processes fire at each step index, replacing the per-step modulo check
-   with an O(1) tuple lookup.
-2. **Wet-mask gating.** A registry-level wet-mask is applied at the
-   orchestration layer: after each process runs, NaN is written for the
-   process's declared variables on dry cells. Processes do not need to
-   carry their own ``xr.where(volume > 0, ...)`` masks (the per-process
-   mask in ``Temperature.run`` becomes redundant with this Model-level
-   mask and is slated for removal in a Phase 4 cleanup; gap-analysis
-   row N8).
-3. **Hotstart from xarray Dataset.** The constructor accepts a
-   ``hotstart_dataset`` and ``hotstart_timestep``; when present, the
-   registry is seeded from the saved dataset before processes are
-   initialized. Each Process may optionally implement
-   ``from_hotstart(state)`` to restore process-internal substep state;
-   v3's ``Temperature`` uses this to disable its
-   ``__skip_first_time_step`` flag after a hotstart.
-4. **Chunking.** Chunk boundaries are precomputed as **integer step
-   indices** (``interior_chunk_step_indices = set[int]``), not as
-   datetime values. Step-index comparison is exact-integer,
-   timezone-independent, and immune to floating-point drift in
-   ``current_time += time_step`` arithmetic. The per-chunk write of
-   the trailing partial chunk is handled exactly once after the main
-   loop exits. (Mirrors the riverine pattern of "precompute once,
-   compare in the hot loop"; uses step-index instead of datetime
-   identity per the C7 review fix.)
-
-The class is a drop-in for v2 ``Model`` when none of the new constructor
-kwargs are passed: behavior is identical (modulo the kernel-optimization
-fast path, which is observationally identical and only changes
-microseconds-per-step performance).
-
-Subclassing v2's ``Model`` was considered and rejected because v2's
-private state uses Python name-mangling (``_Model__processes`` etc.),
-which makes inheritance fragile. v3's ``Model`` is a parallel
-implementation that mirrors v2's lifecycle and method names so existing
-v2 code that knows how to use ``Model`` works against v3 unchanged.
+1. **Schedule.** The processes that run at each step are worked out once,
+   before the time loop.
+2. **Dry cells.** A cell without water keeps its state; see
+   ``processes.base``. With a wet mask configured, so does a cell outside the
+   mask, and the output file has NaN there.
+3. **Hotstart.** The registry can be seeded from a saved
+   ``xarray.Dataset``. A run restarted at a saved time continues as the
+   saved run would have.
+4. **Chunking.** Chunk boundaries are integer step indices, so they do not
+   depend on time zones or on rounding in ``datetime`` arithmetic.
 """
 
 from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta
-from logging import getLogger
+from logging import basicConfig, getLogger
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -57,12 +29,55 @@ import xarray as xr
 
 from clearwater_data.io.base import ChunkedDataSource, DataSource
 from clearwater_data.io.zarr import ChunkedZarrDataStore
-from clearwater_data.variables import VariableRegistry
+from clearwater_data.variables import (
+    DataArrayVariable,
+    FloatVariable,
+    VariableRegistry,
+)
 
 from clearwater_modules_v3.processes.base import Process
 from clearwater_modules_v3.utils.numerics import Diagnostics
+from clearwater_modules_v3.utils.registry_views import RenamedVariables
 
 LOGGER = getLogger(__name__)
+
+# Names accepted for the time axis of a hotstart dataset.
+_HOTSTART_TIME_DIMENSIONS = ("time", "time_step", "datetime")
+
+
+def set_logging_config(log_level: str = "WARNING") -> None:
+    """Configure the root logger with the ClearWater message format."""
+    basicConfig(
+        level=log_level,
+        format="[%(asctime)s] %(levelname)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def _on_the_mesh(
+    name: str, data: xr.DataArray, time_dimension: str | None, template: xr.DataArray
+) -> xr.DataArray:
+    """Give a variable with one value per cell the cell dimension of the mesh.
+
+    The coordinate of the cell dimension of ``data`` holds the cell numbers.
+    Cells of the mesh that it does not have get NaN. A variable without a cell
+    dimension is returned as it is.
+    """
+    own = [dim for dim in data.dims if dim != time_dimension]
+    if len(own) != 1 or template.ndim != 1:
+        return data
+    cells = template.dims[0]
+    if own == [cells] and data.sizes[cells] == template.sizes[cells]:
+        return data
+    numbers = template[cells].values
+    unknown = np.setdiff1d(data[own[0]].values, numbers)
+    if unknown.size > 0:
+        raise ValueError(
+            f"The data source of {name!r} has values for cells that are not in "
+            f"the mesh, which has {numbers.size} cells numbered from "
+            f"{numbers.min()} to {numbers.max()}: {unknown[:10].tolist()}."
+        )
+    return data.rename({own[0]: cells}).reindex({cells: numbers})
 
 
 class Model:
@@ -79,7 +94,6 @@ class Model:
         output_variables: Iterable[str],
         simulation_directory: os.PathLike | None = None,
         chunk_size: timedelta | None = None,
-        # ----- v3 additions -----
         wet_mask_variable: str | None = None,
         wet_mask_threshold: float = 0.0,
         wet_mask_provider: Callable[[datetime, VariableRegistry], xr.DataArray] | None = None,
@@ -88,55 +102,64 @@ class Model:
     ) -> None:
         """Initialize the model.
 
-        Args (v3 additions; everything above is unchanged from v2):
-            wet_mask_variable: Registry variable name to threshold for the
-                wet/dry mask. When set, the value at each substep is read
-                from the registry, compared against ``wet_mask_threshold``,
-                and the resulting boolean array is used to write NaN on
-                dry cells for every variable each Process declares. ``None``
-                disables the mask (legacy v2 behavior).
-            wet_mask_threshold: Threshold value paired with
-                ``wet_mask_variable``. The comparison is a
-                **strict-inequality**: cells with ``value > threshold``
-                are wet, cells with ``value <= threshold`` are dry.
+        Args:
+            processes: Processes in the order they run at each time step.
+                A transport process, such as ``Riverine``, must come first,
+                because the other processes act on the state it has moved to
+                the current time.
+            variable_registry: Registry shared by all processes.
+            variable_data_sources: Data source for each input variable. For a
+                variable that a process computes, such as ``water_temperature``
+                with ``Temperature``, the source gives the initial condition:
+                its value at ``start_time``, for all cells or for each cell.
+                The state then follows from the processes, and a series that
+                varies in time gives a warning. To prescribe the series, leave
+                out the process that computes it.
+            start_time, end_time: Simulation period. The state at
+                ``start_time`` is the initial condition, and no process runs
+                then; ``end_time`` itself is not computed.
+            time_step: Model time step. The time step of every process must
+                be a multiple of it, and that of a transport process equal to
+                it. Processes that use each other's rates must have the same
+                time step.
+            output_variables: Names written to ``model_outputs.zarr``.
+            simulation_directory: Output directory; default is the current
+                directory.
+            chunk_size: Length of each input and output chunk. ``None``
+                keeps the whole period in memory.
+            wet_mask_variable: Registry variable that decides which cells
+                are wet. ``None`` means no mask.
+            wet_mask_threshold: Cells with ``value > threshold`` are wet.
+                With the default of 0.0 any positive value is wet, so for a
+                volume (m3), area (m2) or depth (m) set a small positive
+                threshold that suits the mesh.
 
-                The default of ``0.0`` has the literal semantic "any
-                positive value is wet". For variables that represent
-                a physical volume, surface area, or depth, this default
-                is too permissive: a cell with ``value=1e-300`` (well
-                below any meaningful physical threshold and within
-                machine round-off) is classified as wet, and any
-                downstream divide ``X / value`` produces ``inf`` or
-                ``NaN`` that the wet-mask cannot subsequently clean up.
-
-                **Recommendation (caller-side, not enforced by the
-                Model):** when the variable has units of m^3, m^2, or m,
-                set ``wet_mask_threshold`` to a small positive epsilon
-                appropriate to the variable's units, e.g.
-                ``1e-6`` m^2 for ``wetted_surface_area``. Values close
-                to zero but above the epsilon are still classified as
-                dry, avoiding the ``1 / very_small`` numerical hazard.
-                The Model itself does not pick an epsilon for you,
-                because the appropriate value is variable- and
-                application-dependent (M11; review-findings
-                2026-05-04).
-            wet_mask_provider: Optional callable that takes
-                ``(current_time, registry)`` and returns a boolean DataArray
-                wet-mask. If provided, takes precedence over
-                ``wet_mask_variable``/``wet_mask_threshold``. Useful for
-                tests and programmatic mask construction without going
-                through the registry.
-            hotstart_dataset: xarray Dataset whose state is loaded into
-                the registry as the simulation initial condition. ``None``
-                means "use ``variable_data_sources`` as initial condition"
-                (legacy v2 behavior).
-            hotstart_timestep: Slice of ``hotstart_dataset`` to use for the
-                initial condition. May be a datetime, a string parseable
-                by pandas, or an integer index. ``None`` defaults to the
-                last time slice of the saved dataset.
+                In a dry cell the variables that a process writes keep the
+                value they had before it ran. When ``Riverine`` shares them,
+                that is the transported value, so a masked cell that still
+                holds water exchanges its own heat and mass with its
+                neighbors. ``model_outputs.zarr`` has NaN for those
+                variables in dry cells.
+            wet_mask_provider: Function of ``(current_time, registry)`` that
+                returns a boolean DataArray (True is wet). It takes
+                precedence over ``wet_mask_variable``.
+            hotstart_dataset: Dataset with the state to start from, in place
+                of the initial condition in ``variable_data_sources``. For a
+                run that continues exactly as the saved run, set
+                ``start_time`` to the saved time. If a process has a longer time step than
+                the model, start at a time when that process ran. Cells that
+                are NaN in the dataset, such as masked dry cells, keep the
+                initial condition, with a warning.
+            hotstart_timestep: Time in ``hotstart_dataset`` to use: a
+                datetime, a string that pandas can parse, or an integer
+                index. ``None`` uses ``start_time`` if the dataset has it,
+                and otherwise the last time.
         """
         self.__processes: tuple[Process, ...] = tuple(processes)
         self.__registry: VariableRegistry = variable_registry
+        # What the processes other than transport see; see
+        # ``__init_registry_of_processes``.
+        self.__si_registry: Any = variable_registry
         self.__variable_data_sources: dict[
             str, DataSource | ChunkedDataSource
         ] = variable_data_sources
@@ -144,20 +167,6 @@ class Model:
         self.__end_time: datetime = end_time
         self.__time_step: timedelta = time_step
         self.__output_variables: list[str] = list(output_variables) if output_variables else []
-        # C1 fix (review-findings 2026-05-04): wrap with Path so the
-        # ``self.__simulation_directory / "model_outputs.zarr"`` operator
-        # in __init_output_source works on the default config. Previously
-        # this was a bare ``str`` "." which raised TypeError on the
-        # default-constructed Model whenever ``output_variables`` was
-        # non-empty.
-        #
-        # m12 fix (review-findings 2026-05-04): the previous truthy check
-        # ``if simulation_directory else Path(".")`` rewrote any
-        # falsy-but-non-None argument (including ``""`` and ``Path("")``)
-        # to ``Path(".")`` silently. The predicate below treats
-        # ``None``, ``""``, and ``Path("")`` as "not provided" and falls
-        # back to cwd; every other value (including absolute paths,
-        # relative paths, and ``Path(".")`` itself) is taken as-is.
         if simulation_directory is None or simulation_directory in ("", Path("")):
             self.__simulation_directory: Path = Path(".")
         else:
@@ -172,48 +181,58 @@ class Model:
         self.__hotstart_dataset: xr.Dataset | None = hotstart_dataset
         self.__hotstart_timestep = hotstart_timestep
 
-        # Run-level diagnostics (resolved Q7, NSM1 design spec Section 14):
-        # the clip-with-log contract for state integrators routes per-step
-        # clip events here so Tier 1 conservation tests can assert
-        # ``model.diagnostics.clip_events == 0`` directly. Public by design;
-        # Process classes capture a reference in ``init_process`` and pass
-        # it to ``clip_negative_state`` from each ``Process.run``.
+        # Run-level record of clipped negative states. Processes keep a
+        # reference to it from ``init_process``.
         self.diagnostics: Diagnostics = Diagnostics()
 
         self.__init_complete: bool = False
-        # M10 fix (review-findings 2026-05-04): a second ``run()`` call
-        # against the same Model instance silently re-iterates from
-        # ``start_time`` against an already-advanced registry. The flag
-        # below is set after the substep loop exits and consulted on
-        # subsequent ``run()`` calls so the second call raises rather
-        # than corrupting state.
+        # A second ``run()`` would start from the final state, so it is refused.
         self.__run_complete: bool = False
         self.__output_data_store: ChunkedZarrDataStore | None = None
 
-        # Filled in by __init_model. ``__process_schedule[i]`` is the tuple
-        # of processes that fire at step index ``i``. Precomputed so the
-        # hot loop avoids modulo arithmetic per step (gap-analysis O3).
+        # Wet masks of the steps computed since the last output write, and the
+        # variables they apply to.
+        self.__step_wet_masks: list[tuple[datetime, xr.DataArray]] = []
+        self.__masked_variables: set[str] = set()
+        # Output variables with no time axis, and their value at each step
+        # since the last output write.
+        self.__untimed_outputs: list[str] = []
+        self.__untimed_records: list[tuple[datetime, dict[str, Any]]] = []
+
+        # ``__process_schedule[i]`` is the tuple of processes that run at
+        # step index ``i``.
         self.__process_schedule: tuple[tuple[Process, ...], ...] = ()
+        self.__chunked_inputs: set[str] = set()
 
     # ---------- public lifecycle ----------
 
+    @property
+    def start_time(self) -> datetime:
+        """Start of the simulation, the time of the initial condition."""
+        return self.__start_time
+
+    @property
+    def processes(self) -> tuple[Process, ...]:
+        """Processes in the order they run."""
+        return self.__processes
+
+    @property
+    def time_step(self) -> timedelta:
+        """Model time step."""
+        return self.__time_step
+
     def validate(self) -> None:
         if self.__start_time >= self.__end_time:
-            raise ValueError("Start time must be before end time.")
+            raise ValueError(
+                f"The start time {self.__start_time} must be before the end "
+                f"time {self.__end_time}."
+            )
 
     def init_model(self) -> None:
         self.__init_model()
         self.__init_complete = True
 
     def run(self) -> None:
-        # M10 fix (review-findings 2026-05-04): a second ``run()`` against
-        # the same Model instance is a footgun — the registry has already
-        # been advanced from ``start_time`` to ``end_time``, so a second
-        # call would re-iterate against post-final state without the
-        # caller noticing. Disallow it explicitly. Callers that genuinely
-        # need to re-run the same configuration should construct a fresh
-        # Model with the same arguments (which re-loads the data sources
-        # into a fresh registry).
         if self.__run_complete:
             raise RuntimeError(
                 "Model.run() has already completed for this instance. "
@@ -250,18 +269,21 @@ class Model:
             )
         return next(p for p in self.__processes if isinstance(p, process_type))
 
-    # ---------- v3 hotstart export hook ----------
+    # ---------- hotstart export ----------
 
     def to_hotstart(self) -> dict[str, dict[str, Any]]:
-        """Collect per-process substep state for a hotstart save.
+        """Collect process-internal state for a hotstart save.
 
-        Returns a dict mapping ``process_name`` to whatever the process's
-        ``to_hotstart()`` returns (typically a small dict of internal
-        flags). Processes that do not implement ``to_hotstart`` are
-        skipped. This is the inverse of the ``hotstart_dataset`` /
-        ``from_hotstart`` import path. The Model itself does not save the
-        registry's xarray data here — that is the caller's job — only the
-        opaque per-process state that doesn't live in the registry.
+        Returns a dict mapping ``process_name`` to the result of the
+        process's ``to_hotstart()``. Processes without that method are left
+        out. Store the inner dicts in the ``attrs`` of the hotstart dataset::
+
+            for state in model.to_hotstart().values():
+                dataset.attrs.update(state)
+
+        netCDF has no boolean attributes; convert the values to ``int`` for
+        that format. The state variables themselves are in the registry and
+        in ``model_outputs.zarr``.
         """
         snapshot: dict[str, dict[str, Any]] = {}
         for process in self.__processes:
@@ -275,128 +297,75 @@ class Model:
     def __init_model(self) -> None:
         """Initialize the registry, processes, schedule, and output store.
 
-        Ordering invariant (M5 contract, review-findings 2026-05-04):
+        Ordering of the steps:
 
-        1. Load every data source (or first chunk) into the registry.
-        2. If a hotstart dataset was provided, overwrite registry contents
-           with the saved-dataset slice at ``hotstart_timestep``.
-        3. Run ``init_process`` on every process. **By contract,
-           ``init_process`` sets each process's substep-internal state
-           assuming a fresh start.** A process author who adds new
-           internal substep state and writes initialization in
-           ``init_process`` MUST also restore that state from the
-           saved dataset in ``from_hotstart`` (step 4 below).
-        4. If a hotstart dataset was provided, call ``from_hotstart`` on
-           every process that defines it. **By contract,
-           ``from_hotstart`` MUST override the fresh-start defaults set
-           by ``init_process`` with the values saved in the hotstart
-           dataset's ``attrs``.**
-
-        Steps 3 and 4 together ensure that a fresh-start run and a
-        hotstart-resume run produce equivalent post-init state when
-        identical initial conditions are loaded. The cost of forgetting
-        this contract is silent: the fresh-start path and the
-        hotstart-resume path will diverge at the first substep where the
-        un-restored state matters.
-
-        Step 5 builds the precomputed process firing schedule.
-        Step 6 initializes the output data store.
-        Step 7 (M14) validates that ``wet_mask_variable``, if set, is
-        registered, so a typo is caught at init rather than at the first
-        substep.
+        1. Check the period and the process order.
+        2. Load every data source (or its first chunk) into the registry, and
+           turn the sources of computed variables into initial conditions.
+        3. Write the hotstart state, if any, into the registry.
+        4. Call ``init_process`` on every process. It sets
+           process-internal state for a fresh start.
+        5. Call ``from_hotstart`` on every process that defines it, with the
+           saved attributes or, in a fresh start, with none. It must replace
+           what ``init_process`` set. A process that keeps internal state and
+           does not restore it here gives a restart that differs from the
+           unbroken run.
+        6. Build the schedule and the output store.
+        7. Check that the wet mask variable and every declared process
+           input are in the registry.
         """
-        # Step 1: load every data source (or first chunk) into the registry.
-        # M7 fix (review-findings 2026-05-04): when chunk_size is None
-        # (non-chunked simulation), a ChunkedDataSource was previously
-        # asked for a window of just one substep; only the first slice
-        # of the dataset would be loaded. The full simulation duration
-        # must be read in non-chunked mode so subsequent substeps have
-        # data available.
+        self.validate()
+        self.__validate_process_order()
+
         if self.__chunked_mode:
             chunk_end = self.__start_time + self.__chunk_size
         else:
             chunk_end = self.__end_time
         for variable_name, data_source in self.__variable_data_sources.items():
             if isinstance(data_source, ChunkedDataSource):
-                data = data_source.read_chunk(self.__start_time, chunk_end)
+                data = data_source.read_chunk(
+                    variable_name, self.__start_time, chunk_end
+                )
             else:
                 data = data_source.read(variable_name)
             self.__registry.register(variable_name, data)
+        initial_conditions = self.__init_cell_values()
 
-        # Step 2: optionally seed the registry from the hotstart dataset.
-        # This overwrites whatever was loaded in step 1 for variables that
-        # appear in the saved dataset.
         if self.__hotstart_dataset is not None:
             self.__seed_from_hotstart()
 
-        # Step 3 (M5 contract): process-level initialization. Processes
-        # see the post-hotstart registry state. ``init_process`` sets
-        # default substep-internal state assuming a *fresh start*; if the
-        # process has any internal substep state that needs to survive a
-        # hotstart, ``from_hotstart`` (step 4) must override the
-        # defaults set here.
+        # A process can replace an input with its own state in
+        # ``init_process``; that state must survive the next chunk load.
+        chunked_inputs = {
+            name: self.__registry.get_variable(name)
+            for name, source in self.__variable_data_sources.items()
+            if self.__chunked_mode
+            and isinstance(source, ChunkedDataSource)
+            and name not in initial_conditions
+        }
         for process in self.__processes:
-            process.init_process(self, self.__registry)
+            if process.is_transport:
+                process.init_process(self, self.__registry)
+                self.__init_registry_of_processes(process)
+            else:
+                process.init_process(self, self.__si_registry)
 
-        # Phase H-9 (2026-05-21): validate per-substep process order
-        # against the declared ``upstream_processes`` DAG. Each
-        # Process subclass declares the names of sibling processes
-        # whose step-scoped ``self.<rate>`` caches it reads inside
-        # ``run()``. The Model invokes processes in the order of
-        # ``self.__processes`` per substep, so if a reader is
-        # constructed before its writer, the reader sees the
-        # PREVIOUS substep's cache (a silent one-substep lag).
-        # Raise at init time so the user fixes the construction
-        # order rather than discovering the lag via a calibration-
-        # off-by-N-percent mystery.
-        seen: set[str] = set()
-        for process in self.__processes:
-            name = process.process_name()
-            upstream = tuple(
-                getattr(process, "upstream_processes", ())
-            )
-            missing = [u for u in upstream if u not in seen]
-            if missing:
-                raise ValueError(
-                    f"Process order violation: {name!r} declares "
-                    f"upstream_processes = {upstream!r} but the "
-                    f"processes {missing!r} are NOT registered before "
-                    f"it in the Model's process list. {name!r} reads "
-                    "step-scoped rate caches from those processes "
-                    "inside run(); without them registered earlier, "
-                    "the reader sees stale or zero values. Re-order "
-                    "the ``processes=`` argument to Model() so the "
-                    "dependencies appear before this process."
-                )
-            seen.add(name)
+        self.__chunked_inputs = {
+            name
+            for name, variable in chunked_inputs.items()
+            if self.__registry.get_variable(name) is variable
+        }
 
-        # Step 4 (M5 contract): invoke ``from_hotstart`` on any process
-        # that defines it, passing whatever process-specific state is
-        # available. By contract this MUST override the fresh-start
-        # defaults set by ``init_process`` with the saved values.
-        if self.__hotstart_dataset is not None:
-            self.__restore_process_hotstart()
+        self.__restore_process_hotstart()
 
-        # Step 5: build the precomputed process firing schedule.
         self.__process_schedule = self.__build_process_schedule()
 
-        # Step 6: output store.
         self.__init_output_source()
 
-        # Step 7 (M14 fix, review-findings 2026-05-04): validate that
-        # ``wet_mask_variable`` exists in the registry now, before the
-        # substep loop. Pre-fix, a typo such as ``wetted_surface_aera``
-        # only surfaced as a KeyError on the first substep, deep inside
-        # ``__compute_wet_mask`` (or worse, was masked by a fallback in
-        # the registry). Surfacing it at init time short-circuits long
-        # simulations that would otherwise fail mid-run.
+        # Checked here so that a misspelled name stops the run before it starts.
         if self.__wet_mask_variable is not None:
             if self.__wet_mask_variable not in self.__registry:
-                # Best-effort enumeration of what *is* registered, to help
-                # the caller identify the typo. The real
-                # ``VariableRegistry`` stores entries in ``_registry``;
-                # the test stubs use ``_data``. Fall back to an empty
-                # tuple if neither attribute is exposed.
+                # List what is registered, to help find the typo.
                 declared_dict = (
                     getattr(self.__registry, "_registry", None)
                     or getattr(self.__registry, "_data", None)
@@ -410,19 +379,8 @@ class Model:
                     f"registered; declared variables: {declared!r}"
                 )
 
-        # Step 8 (provider coverage check): every declared process input must
-        # have a provider. By now all providers have had their turn to populate
-        # the registry — data sources (step 1), hotstart seed (step 2),
-        # init_process incl. the riverine bridge (step 3), and from_hotstart
-        # (step 4). Any ``process.variables`` entry still absent from the
-        # registry has no provider and would otherwise surface as a latent
-        # runtime KeyError mid-substep. Turn it into a clear init-time error.
-        #
-        # Known limitation: constituents read via ``registry.get_at_time(...)``
-        # that are NOT declared in any ``process.variables`` (e.g.
-        # ``algae_floating``) are not covered here — only declared inputs are.
-        # ``depth`` IS declared (e.g. by POM/Temperature), so the riverine
-        # depth wiring is covered by this check.
+        # Every required process input must have a provider by now. The names in
+        # ``optional_variables`` are not required.
         required_by: dict[str, list[str]] = {}
         for process in self.__processes:
             for variable in process.variables:
@@ -435,10 +393,6 @@ class Model:
             if variable not in self.__registry
         ]
         if missing:
-            # Mirror the wet-mask check's enumeration of what *is* registered
-            # to help the caller see what providers did supply. The real
-            # ``VariableRegistry`` stores entries in ``_registry``; the test
-            # stubs use ``_data``.
             declared_dict = (
                 getattr(self.__registry, "_registry", None)
                 or getattr(self.__registry, "_data", None)
@@ -458,16 +412,169 @@ class Model:
                 f"Registered variables: {declared!r}."
             )
 
+    def __init_registry_of_processes(self, transport: Process) -> None:
+        """Let the processes read hydraulic variables in SI units.
+
+        A transport model can hold ``volume``, for example, in the units of its
+        own input file. ``si_names`` then gives the name under which the
+        transport process registers the same variable in SI units.
+        """
+        names = getattr(transport, "si_names", dict)()
+        if names:
+            self.__si_registry = RenamedVariables(self.__registry, names)
+
+    def __mesh_template(self) -> xr.DataArray | None:
+        """A variable with one value per cell, or ``None`` without a mesh."""
+        names = ["volume", "depth"]
+        for process in self.__processes:
+            names.extend((*process.variables, *process.optional_variables))
+        for name in names:
+            if name not in self.__registry:
+                continue
+            variable = self.__registry.get_variable(name)
+            data = variable.get_data()
+            if not isinstance(data, xr.DataArray):
+                continue
+            if variable.time_dimension in data.dims:
+                data = data.isel({variable.time_dimension: 0}, drop=True)
+            if data.ndim > 0:
+                return data
+        return None
+
+    def __init_cell_values(self) -> set[str]:
+        """Prepare data sources that are initial conditions or given per cell.
+
+        A variable with one value per cell gets the cell dimension of the mesh.
+        A variable that a process computes becomes a state without a time axis:
+        its value at the start time, in every cell. A process writes its result
+        to such a state at each step and reads it again at the next one. In a
+        time series it would read the next value of the series instead. Returns
+        the names of these states.
+        """
+        initial_conditions: set[str] = set()
+        if not self.__variable_data_sources:
+            return initial_conditions
+        template = self.__mesh_template()
+        computed = {
+            name: process.process_name()
+            for process in self.__processes
+            if not process.is_transport
+            for name in process.written_variables()
+            if getattr(process, "output_variables", None) is not None
+        }
+        for name in self.__variable_data_sources:
+            variable = self.__registry.get_variable(name)
+            data = variable.get_data()
+            if isinstance(data, xr.DataArray) and template is not None:
+                aligned = _on_the_mesh(name, data, variable.time_dimension, template)
+                if aligned is not data:
+                    data = aligned
+                    variable = DataArrayVariable(
+                        data,
+                        time_dimension=variable.time_dimension,
+                        space_dimension=list(template.dims),
+                    )
+                    self.__registry.register(name, variable, overwrite=True)
+            if name not in computed:
+                continue
+
+            initial = self.__registry.get_at_time(name, self.__start_time)
+            time_dimension = variable.time_dimension
+            if time_dimension in getattr(data, "dims", ()):
+                varies = (data != initial) & data.notnull()
+                if bool(varies.any()):
+                    LOGGER.warning(
+                        "The data source of %r varies in time, and %s computes "
+                        "this variable. Only the value at the start time is "
+                        "used, as the initial condition.",
+                        name,
+                        computed[name],
+                    )
+            if template is not None:
+                values = np.broadcast_to(
+                    np.asarray(initial, dtype=float), template.shape
+                ).copy()
+                state = DataArrayVariable(
+                    xr.DataArray(
+                        values, dims=template.dims, coords=template.coords, name=name
+                    ),
+                    time_dimension=None,
+                    space_dimension=list(template.dims),
+                )
+            elif np.ndim(initial) == 0:
+                state = FloatVariable(float(initial))
+            else:
+                state = DataArrayVariable(
+                    initial.drop_vars(time_dimension, errors="ignore").copy(),
+                    time_dimension=None,
+                    space_dimension=list(initial.dims),
+                )
+            self.__registry.register(name, state, overwrite=True)
+            initial_conditions.add(name)
+        return initial_conditions
+
+    def __validate_process_order(self) -> None:
+        """Raise if the order or the time steps of the processes are not valid.
+
+        At each step the processes run in the order given. A transport process
+        moves the state to the current time, so it must run first and at
+        every step. ``Process.upstream_processes`` names the processes whose
+        rates a process reads. One that is in the model must run earlier,
+        or its rates would be those of the previous step. It must also have
+        the same time step, or the mass that one process removes is not the
+        mass that the other adds. One that is not in the model contributes
+        nothing, and no error is raised.
+        """
+        names = [process.process_name() for process in self.__processes]
+
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise ValueError(
+                f"{repeated!r} is listed more than once. Each process can be in "
+                f"the model once, or its reactions are counted twice."
+            )
+
+        for index, process in enumerate(self.__processes):
+            if not process.is_transport:
+                continue
+            name = names[index].lower()
+            if index != 0:
+                raise ValueError(
+                    f"The {name} process must be listed first; got the order "
+                    f"{names!r}. Transport moves the state to the current time, "
+                    f"and changes made by processes that run before it are lost."
+                )
+            if process.time_step_seconds != self.__time_step.total_seconds():
+                raise ValueError(
+                    f"The {name} time step "
+                    f"({process.time_step_seconds:g} s) must equal the model "
+                    f"time step ({self.__time_step.total_seconds():g} s), "
+                    f"because each step advances transport by one hydrodynamic "
+                    f"output interval."
+                )
+
+        for index, process in enumerate(self.__processes):
+            upstream = tuple(getattr(process, "upstream_processes", ()))
+            for other_name, other in zip(names[:index], self.__processes):
+                if (
+                    other_name in upstream
+                    and other.time_step_seconds != process.time_step_seconds
+                ):
+                    raise ValueError(
+                        f"{names[index]} has a time step of "
+                        f"{process.time_step_seconds:g} s and {other_name}, whose "
+                        f"rates it uses, has {other.time_step_seconds:g} s. Give "
+                        f"them the same time step, or mass is not conserved."
+                    )
+            late = [name for name in upstream if name in names[index + 1 :]]
+            if late:
+                raise ValueError(
+                    f"Process order violation: {names[index]!r} reads rates "
+                    f"from {late!r}, which must be listed before it; got the "
+                    f"order {names!r}."
+                )
+
     def __finalize_model(self) -> None:
-        # C2 fix (review-findings 2026-05-04): the upstream ``Process``
-        # base class does not define ``finalize_process``, so calling it
-        # unconditionally crashes every chunked run with
-        # ``AttributeError`` after the final chunk write. The
-        # corresponding ``init_process`` is a no-op default on the base;
-        # ``finalize_process`` should follow the same contract but
-        # doesn't (yet). Use ``getattr`` so processes that opt in by
-        # defining ``finalize_process`` are honored, and processes that
-        # don't are silently skipped.
         for process in self.__processes:
             finalize = getattr(process, "finalize_process", None)
             if callable(finalize):
@@ -478,11 +585,8 @@ class Model:
         """Resolve the (dim_name, coord_values) pairs that size an output
         variable's spatial axes for the model-output zarr store.
 
-        Generalizes what v2 carried as a hardcoded ``water_temperature``
-        special-case. Every riverine-bridged constituent self-reports its
-        spatial dimension via ``DataArrayVariable(space_dimension="nface")``
-        (see ``Riverine._bridge_mesh_to_registry``), so this works for any
-        constituent rather than just temperature.
+        Every constituent that ``Riverine`` bridges reports its spatial
+        dimension via ``DataArrayVariable(space_dimension="nface")``.
 
         Two paths, in precedence order:
 
@@ -492,12 +596,9 @@ class Model:
            array (``data[dim].values`` -- which returns the default integer
            index when the dim has no explicit coordinate, as the riverine
            mesh constituents do).
-        2. The variable does NOT self-report a spatial dimension (e.g. a
-           ``water_temperature`` array registered by a data source without a
-           ``space_dimension`` kwarg). Fall back to every non-time dimension
-           of the underlying array. This preserves the v2 behavior that let
-           ``water_temperature`` size the store off its ``nface`` axis,
-           without a name-specific check.
+        2. The variable does not report a spatial dimension (for example an
+           array registered by a data source). Use every non-time dimension
+           of the underlying array.
 
         Variables with no array-like payload (e.g. scalar float providers)
         contribute no spatial dimension.
@@ -560,10 +661,19 @@ class Model:
 
         space_dimensions: dict[str, Any] = {}
         for variable_name in self.__output_variables:
-            variable = self.__registry.get_variable(variable_name)
+            variable = self.__si_registry.get_variable(variable_name)
             for dim, values in self.__resolve_space_dimensions(variable):
                 if dim not in space_dimensions:
                     space_dimensions[dim] = values
+            data = variable.get_data()
+            if variable.time_dimension not in getattr(data, "dims", ()):
+                self.__untimed_outputs.append(variable_name)
+
+        # The template covers ``end_time`` too, so a single chunk for the
+        # whole period is one step longer than the run.
+        chunk_size = self.__chunk_size
+        if chunk_size is None:
+            chunk_size = self.__time_step * (self.__count_substeps() + 1)
 
         self.__output_data_store = ChunkedZarrDataStore(
             store_path=self.__simulation_directory / "model_outputs.zarr",
@@ -577,52 +687,34 @@ class Model:
             spatial_field_values=(
                 list(space_dimensions.values()) if len(space_dimensions) > 0 else None
             ),
-            chunk_size=self.__chunk_size,
+            chunk_size=chunk_size,
         )
 
     def __load_chunk_data(self, chunk_start: datetime, chunk_end: datetime) -> None:
         for variable_name, data_source in self.__variable_data_sources.items():
-            if not isinstance(data_source, ChunkedDataSource):
+            if variable_name not in self.__chunked_inputs:
                 continue
-            data = data_source.read_chunk(chunk_start, chunk_end)
-            self.__registry.register(variable_name, data)
+            data = data_source.read_chunk(variable_name, chunk_start, chunk_end)
+            self.__registry.register(variable_name, data, overwrite=True)
 
-    # ---------- precomputed process schedule (kernel-opt) ----------
+    # ---------- process schedule ----------
 
     def __build_process_schedule(self) -> tuple[tuple[Process, ...], ...]:
         """Precompute, for each step index, the tuple of processes that fire.
 
-        Firing semantic: a process fires every Nth substep starting at
-        ``start_time``, where ``N = process.time_step_seconds /
-        time_step_seconds``. Equivalently, at substep index ``i`` a
-        process fires when ``(i * time_step_seconds) %
-        process.time_step_seconds == 0``. This is timezone-independent
-        and well-defined for naive ``datetime`` objects.
-
-        C6 fix (review-findings 2026-05-04): the previous implementation
-        used ``self.__start_time.timestamp()`` to seed the schedule.
-        ``datetime.timestamp()`` on a naive ``datetime`` is interpreted
-        in the local timezone (POSIX rule), so the same model
-        configuration produced different schedules on hosts in
-        different timezones for any process whose ``time_step_seconds``
-        did not divide 86400. The new semantic is keyed off
-        delta-seconds-from-``start_time`` and is reproducible across
-        hosts.
-
-        For the common case where ``process.time_step_seconds`` is an
-        integer multiple of ``time_step_seconds`` and the user happens
-        to start on a wall-clock-aligned boundary, the new semantic
-        agrees with the old one substep-for-substep.
+        Firing semantic: nothing fires at index 0, where the state is the
+        initial condition or the saved state. After that a process fires
+        every Nth substep, where ``N = process.time_step_seconds /
+        time_step_seconds``, so each call covers the process time step that
+        ends at that index. This is timezone-independent and well-defined for
+        naive ``datetime`` objects.
 
         Validation: ``process.time_step_seconds`` must be an integer
-        multiple of the model's ``time_step_seconds`` (mirroring the
-        C7 ``chunk_size`` validation). If not, this raises
-        ``ValueError``: there is no substep grid on which a non-divisor
-        cadence could fire under any deterministic semantic.
+        multiple of the model's ``time_step_seconds``; otherwise this raises
+        ``ValueError``.
         """
         n_steps = self.__count_substeps()
         time_step_seconds = self.__time_step.total_seconds()
-        # Validate cadence alignment up front (C6 / mirrors C7 chunk_size check).
         for p in self.__processes:
             interval = p.time_step_seconds
             if interval % time_step_seconds != 0:
@@ -638,7 +730,9 @@ class Model:
         for i in range(n_steps + 1):
             delta_seconds = i * time_step_seconds
             firing = tuple(
-                p for p, interval in process_intervals if delta_seconds % interval == 0
+                p
+                for p, interval in process_intervals
+                if i > 0 and delta_seconds % interval == 0
             )
             schedule.append(firing)
         return tuple(schedule)
@@ -660,131 +754,189 @@ class Model:
         returns a boolean DataArray (True == wet).
         """
         if self.__wet_mask_provider is not None:
-            mask = self.__wet_mask_provider(current_time, self.__registry)
+            mask = self.__wet_mask_provider(current_time, self.__si_registry)
             return None if mask is None else mask.astype(bool)
         if self.__wet_mask_variable is None:
             return None
-        value = self.__registry.get_at_time(self.__wet_mask_variable, current_time)
+        value = self.__si_registry.get_at_time(self.__wet_mask_variable, current_time)
         return value > self.__wet_mask_threshold
 
-    def __apply_wet_mask(
-        self,
-        process: Process,
-        current_time: datetime,
-        wet_mask: xr.DataArray | None,
-    ) -> None:
-        """Write NaN into masked-dry cells for each output variable the process writes.
+    def __run_step(self, time: datetime, step_index: int) -> None:
+        """Run the scheduled processes at ``time`` and record for output."""
+        # ``clip_negative_state`` reports the step index from here.
+        self.diagnostics.current_step = step_index
+        firing = self.__process_schedule[step_index]
+        if firing and firing[0].is_transport:
+            firing[0].run(time, self.__registry)
+            firing = firing[1:]
+        # Also needed at the start time, for the output.
+        wet_mask = self.__compute_wet_mask(time)
+        for process in firing:
+            # A dry cell keeps its state. NaN is not written to the registry,
+            # because transport would carry it to other cells and the cell could
+            # not recover when it becomes wet again. The output file gets the
+            # NaN instead, in ``__save_output_model``.
+            process.wet_mask = wet_mask
+            process.run(time, self.__si_registry)
+            if wet_mask is not None:
+                self.__masked_variables.update(process.written_variables())
 
-        No-op when ``wet_mask is None``. Variables that aren't currently
-        in the registry, or whose dtype is non-floating, are skipped.
-
-        C5 fix (review-findings 2026-05-04): the previous implementation
-        masked **every** variable declared in ``process.variables``,
-        which conflates inputs the process *reads* (forcings like
-        ``wind_speed``, ``air_temperature``, ``solar_radiation``) with
-        outputs the process *writes* (``water_temperature``,
-        ``sediment_temperature``). NaN-masking forcings on dry cells
-        silently corrupts the input data for the next substep / process
-        / chunk. The fix: only mask variables a process declares as
-        *outputs*. Processes opt in by setting a class-level
-        ``output_variables: list[str]``; for backward compatibility,
-        processes that don't declare it fall back to the prior behavior
-        (mask everything in ``.variables``). v3 ``Temperature`` declares
-        ``output_variables = ["water_temperature", "sediment_temperature"]``.
-        """
-        if wet_mask is None:
+        if self.__output_data_store is None:
             return
-        # Use output_variables if declared; otherwise fall back to the
-        # full variables list for backward compatibility.
-        output_names = getattr(process, "output_variables", None)
-        if output_names is None:
-            output_names = getattr(process, "variables", ()) or ()
-        for variable_name in output_names:
-            try:
-                value = self.__registry.get_at_time(variable_name, current_time)
-            except KeyError:
-                # Variable not yet in registry; nothing to mask.
-                continue
-            if not hasattr(value, "dtype") or not np.issubdtype(value.dtype, np.floating):
-                continue
-            masked = xr.where(wet_mask, value, np.nan)
-            self.__registry.set_at_time(variable_name, current_time, masked)
+        if wet_mask is not None:
+            self.__step_wet_masks.append((time, wet_mask))
+        if self.__untimed_outputs:
+            self.__untimed_records.append(
+                (
+                    time,
+                    {
+                        name: np.array(
+                            self.__si_registry.get_variable(name).get_data(), dtype=float
+                        )
+                        for name in self.__untimed_outputs
+                    },
+                )
+            )
 
     # ---------- hotstart ----------
 
-    def __seed_from_hotstart(self) -> None:
-        """Replace registry contents with the saved-dataset slice at
-        ``hotstart_timestep``. Variables already in the registry are
-        overwritten; variables only in the saved dataset are added.
+    def __select_hotstart_state(self) -> xr.Dataset:
+        """Return the time slice of the hotstart dataset to start from.
 
-        M8 fix (review-findings 2026-05-04): the previous fallback
-        ``next(iter(ds.dims))`` silently treated the first available
-        dim as the time dim. If the saved dataset only had a spatial
-        dim (e.g. ``nface``), ``isel({nface: -1})`` produced single-cell
-        scalars rather than per-cell snapshots. The new contract:
-
-        - If the dataset has a recognized time dim (``time``,
-          ``time_step``, or ``datetime``), use it.
-        - Otherwise, if ``hotstart_timestep`` is None, treat the dataset
-          as a single-snapshot dataset and use it as-is (no slicing).
-        - Otherwise, raise ``ValueError`` — the caller asked for a
-          specific time slice but the dataset has no recognizable time
-          axis to slice along.
+        A dataset without a time axis is used as it is.
         """
-        ds = self.__hotstart_dataset
-        slice_ts = self.__hotstart_timestep
-        # Identify the time dimension of the saved dataset.
-        time_dim = None
-        for candidate in ("time", "time_step", "datetime"):
-            if candidate in ds.dims:
-                time_dim = candidate
-                break
-
+        dataset = self.__hotstart_dataset
+        requested = self.__hotstart_timestep
+        time_dim = next(
+            (name for name in _HOTSTART_TIME_DIMENSIONS if name in dataset.dims), None
+        )
         if time_dim is None:
-            # No recognizable time dim. Two cases:
-            if slice_ts is not None:
-                # Caller asked for a specific slice but there is no
-                # time axis — fail loudly rather than silently picking
-                # an arbitrary dim (which would, for an ``nface``-only
-                # dataset, slice space-as-time and produce scalars).
+            if requested is not None:
                 raise ValueError(
                     "hotstart_dataset has no recognizable time dimension "
                     "(expected one of 'time', 'time_step', 'datetime') but "
-                    f"hotstart_timestep={slice_ts!r} was provided. Either "
+                    f"hotstart_timestep={requested!r} was provided. Either "
                     "provide a dataset with a time dimension or pass "
                     "hotstart_timestep=None to use the single-snapshot "
                     "dataset as-is."
                 )
-            # Single-snapshot dataset: use as-is.
-            sliced = ds
-        else:
-            if slice_ts is None:
-                sliced = ds.isel({time_dim: -1})
-            elif isinstance(slice_ts, int):
-                sliced = ds.isel({time_dim: slice_ts})
-            else:
-                sliced = ds.sel({time_dim: slice_ts}, method="nearest")
+            return dataset
 
-        for variable_name, da in sliced.data_vars.items():
-            self.__registry.register(variable_name, da)
+        has_dates = np.issubdtype(dataset[time_dim].dtype, np.datetime64)
+        start = pd.Timestamp(self.__start_time)
+        if requested is None:
+            if has_dates and start in dataset.indexes[time_dim]:
+                state = dataset.sel({time_dim: start})
+            else:
+                state = dataset.isel({time_dim: -1})
+        elif isinstance(requested, int):
+            state = dataset.isel({time_dim: requested})
+        else:
+            state = dataset.sel(
+                {time_dim: pd.to_datetime(requested)}, method="nearest"
+            )
+
+        if has_dates and pd.Timestamp(state[time_dim].values) != start:
+            LOGGER.warning(
+                "The hotstart state is from %s and is used as the state at the "
+                "start time, %s. To continue a saved run, start at the saved "
+                "time.",
+                pd.Timestamp(state[time_dim].values),
+                start,
+            )
+        return state.drop_vars(time_dim, errors="ignore")
+
+    def __seed_from_hotstart(self) -> None:
+        """Write the saved state into the registry.
+
+        A variable that has a time axis and a value for every saved cell is
+        written at the start time, in place, because ``Riverine`` transports
+        that array. Any other registered variable is replaced, and one that
+        is not registered yet is added.
+
+        Raises:
+            ValueError: If a variable has no value at all at the chosen time.
+                ``model_outputs.zarr`` is empty at the end time of its run.
+        """
+        state = self.__select_hotstart_state()
+        aliases: dict[str, str] = {}
+        for process in self.__processes:
+            aliases.update(getattr(process, "registry_aliases", dict)())
+
+        for saved_name, saved in state.data_vars.items():
+            name = str(saved_name)
+            # ``ammonium``, for example, is transported as ``NH4``.
+            if name not in self.__registry and name in aliases:
+                if aliases[name] in state.data_vars:
+                    continue
+                name = aliases[name]
+
+            values = saved.load()
+            if np.issubdtype(values.dtype, np.floating):
+                missing = values.isnull()
+                if bool(missing.all()):
+                    raise ValueError(
+                        f"hotstart_dataset has no value for {saved_name!r} at the "
+                        f"chosen time. The end time of a run is not computed; "
+                        f"use the last computed time and start the model there."
+                    )
+            else:
+                missing = xr.zeros_like(values, dtype=bool)
+
+            if name in self.__registry:
+                current = self.__registry.get_at_time(name, self.__start_time)
+                same_cells = getattr(current, "dims", None) == values.dims
+                if same_cells and current.shape != values.shape:
+                    raise ValueError(
+                        f"hotstart_dataset has {dict(values.sizes)} for "
+                        f"{saved_name!r}, but the model has "
+                        f"{dict(current.sizes)}."
+                    )
+                variable = self.__registry.get_variable(name)
+                timed = variable.time_dimension in getattr(
+                    variable.get_data(), "dims", ()
+                )
+                filled = missing.values
+                if same_cells:
+                    filled = filled & ~np.isnan(current.values)
+                if same_cells and filled.any():
+                    # Boundary cells and masked dry cells are NaN in the
+                    # output file.
+                    LOGGER.warning(
+                        "hotstart_dataset has no value for %r in %d cell(s); the "
+                        "initial condition is used there.",
+                        saved_name,
+                        int(filled.sum()),
+                    )
+                    values = values.copy(
+                        data=np.where(missing.values, current.values, values.values)
+                    )
+                if same_cells and timed:
+                    self.__registry.set_at_time(
+                        name, self.__start_time, values.values
+                    )
+                    continue
+
+            if values.ndim == 0:
+                variable = FloatVariable(float(values))
+            else:
+                variable = DataArrayVariable(
+                    values, time_dimension=None, space_dimension=list(values.dims)
+                )
+            self.__registry.register(name, variable, overwrite=True)
 
     def __restore_process_hotstart(self) -> None:
-        """Invoke ``from_hotstart`` on every process that defines it.
-
-        The saved dataset's ``attrs`` is the substrate for per-process
-        state (each process is responsible for its own attr-key
-        convention; the v3 ``Temperature`` uses
-        ``"temperature.skip_first_time_step"`` for example).
-        """
-        ds = self.__hotstart_dataset
-        if ds is None:
-            return
-        attrs = dict(ds.attrs)
+        """Pass the ``attrs`` of the hotstart dataset to ``from_hotstart`` of
+        every process that defines it. Each process picks out its own keys,
+        for example ``"temperature.skip_first_time_step"``. In a fresh start
+        there are no attributes. That also turns off the skipping of a first
+        call, because no process is called at the start time."""
+        dataset = self.__hotstart_dataset
+        attrs = {} if dataset is None else dict(dataset.attrs)
         for process in self.__processes:
             from_hotstart = getattr(process, "from_hotstart", None)
-            if not callable(from_hotstart):
-                continue
-            from_hotstart(attrs)
+            if callable(from_hotstart):
+                from_hotstart(attrs)
 
     # ---------- substep loops ----------
 
@@ -793,63 +945,19 @@ class Model:
         step_index = 0
         while current_time < self.__end_time:
             LOGGER.info("Running timestep: %s", current_time)
-            # Resolves pattern-alignment spec §10 Q1: ``Diagnostics``
-            # carries the current substep index so ``clip_negative_state``
-            # log records can attribute clips to a step without
-            # threading ``step=`` through every Process.run signature.
-            self.diagnostics.current_step = step_index
-            firing = self.__process_schedule[step_index]
-            wet_mask = self.__compute_wet_mask(current_time) if firing else None
-            for process in firing:
-                process.run(current_time, self.__registry)
-                self.__apply_wet_mask(process, current_time, wet_mask)
+            self.__run_step(current_time, step_index)
             current_time += self.__time_step
             step_index += 1
         self.__save_output_model(self.__start_time, self.__end_time)
-        # M6 fix (review-findings 2026-05-04): symmetry with the chunked
-        # path. Without this, processes with finalize_process bodies
-        # silently skip finalization in non-chunked mode.
         self.__finalize_model()
 
     def __process_loop_chunked(self) -> None:
-        """Chunked substep loop. Mirrors the chunking pattern in
-        ``clearwater_riverine`` (see TSM design spec §3.2 resolution).
-
-        Resolution of v2's four TODOs:
-
-        - "this need actual chunking logic" — the per-chunk
-          input-load / substep-loop / per-chunk-output-write is the
-          chunking logic; the prior placeholder comment is removed.
-        - "look at riverine's code and mirror where applicable" /
-          "align with riverine" — the outer loop precomputes chunk
-          boundaries (as step indices, not datetimes — see C7 fix
-          below) and tests membership once per substep, the same
-          shape as riverine's pattern.
-        - "confirm if this is necessary to write out the last chunk or if
-          it will be handled in the loop above" — yes, the last partial
-          chunk is written exactly once, after the substep loop exits.
-          The previous unconditional post-loop write was redundant for
-          integer-multiple total durations and double-wrote the last
-          chunk; v3 only writes the trailing partial chunk once.
-
-        C7 fix (review-findings 2026-05-04): the chunk-boundary check
-        compared ``current_time`` (a ``datetime``) against a
-        ``pd.DatetimeIndex`` of ``pd.Timestamp`` (always ns-precision,
-        sometimes tz-aware). ``Timestamp.__hash__`` vs
-        ``datetime.__hash__`` are not symmetric across all
-        configurations, and sub-second ``time_step`` arithmetic
-        accumulates floating-point drift that misses every boundary.
-        Replaced with **integer step-index** comparison: precompute
-        which step indices land on a chunk boundary, then check
-        ``step_index in interior_chunk_step_indices``. Exact-integer,
-        timezone-independent, drift-immune.
-        """
+        """Substep loop that loads input and writes output one chunk at a time."""
         # Compute chunk boundaries as step indices, not as time values.
         # The first boundary (step_index == 0) is the start; the last
         # boundary (step_index == n_steps) coincides with end_time when
         # the total duration is an integer multiple of chunk_size and
-        # is handled by the post-loop write below. Interior boundaries
-        # are 1 .. n_chunks - 1.
+        # is handled by the write after the loop.
         chunk_size_seconds = self.__chunk_size.total_seconds()
         time_step_seconds = self.__time_step.total_seconds()
         if chunk_size_seconds % time_step_seconds != 0:
@@ -892,18 +1000,11 @@ class Model:
                 current_chunk_start = current_time
 
             LOGGER.info("Running timestep: %s", current_time)
-            # Pattern-alignment spec §10 Q1 — same step-index propagation
-            # as in __process_loop_full above.
-            self.diagnostics.current_step = step_index
-            firing = self.__process_schedule[step_index]
-            wet_mask = self.__compute_wet_mask(current_time) if firing else None
-            for process in firing:
-                process.run(current_time, self.__registry)
-                self.__apply_wet_mask(process, current_time, wet_mask)
+            self.__run_step(current_time, step_index)
             current_time += self.__time_step
             step_index += 1
 
-        # Final chunk — written exactly once for the closing partial chunk.
+        # Final chunk, written exactly once for the closing partial chunk.
         self.__save_output_model(
             start_time=current_chunk_start,
             end_time=self.__end_time,
@@ -911,17 +1012,53 @@ class Model:
         self.__finalize_model()
 
     def __save_output_model(self, start_time: datetime, end_time: datetime) -> None:
+        """Write the output variables for the steps since the last write."""
         if self.__output_data_store is None:
             return
         for variable_name in self.__output_variables:
-            # Phase I-5 (2026-05-21): migrate to the new-style accessor.
-            variable = self.__registry.get_variable(variable_name).get_data()
+            if variable_name in self.__untimed_outputs:
+                data = self.__untimed_output(variable_name)
+            else:
+                data = self.__si_registry.get_variable(variable_name).get_data()
+            if self.__step_wet_masks and variable_name in self.__masked_variables:
+                # Only this window: the masks of earlier steps are gone, and
+                # writing those steps again would undo their NaN.
+                data = data.sel(time=slice(start_time, end_time))
+                data = data.where(self.__wet_at(data))
             self.__output_data_store.write_chunk(
-                data=variable,
-                parameter_name=variable.name,
+                data=data,
+                parameter_name=variable_name,
                 start_time=start_time,
                 end_time=end_time,
             )
+        self.__step_wet_masks.clear()
+        self.__untimed_records.clear()
+
+    def __untimed_output(self, variable_name: str) -> xr.DataArray:
+        """Time series of a variable that holds only its current value."""
+        times = [time for time, _ in self.__untimed_records]
+        values = np.stack([record[variable_name] for _, record in self.__untimed_records])
+        data = self.__si_registry.get_variable(variable_name).get_data()
+        dims = getattr(data, "dims", ())
+        return xr.DataArray(
+            values,
+            dims=("time", *dims),
+            coords={
+                "time": pd.DatetimeIndex(times),
+                **{dim: data[dim].values for dim in dims},
+            },
+            name=variable_name,
+        )
+
+    def __wet_at(self, data: xr.DataArray) -> xr.DataArray:
+        """Wet mask for each time in ``data``; steps without a mask are wet."""
+        times = [time for time, _ in self.__step_wet_masks]
+        dry = xr.DataArray(
+            np.stack([~np.asarray(mask) for _, mask in self.__step_wet_masks]),
+            dims=("time", *self.__step_wet_masks[0][1].dims),
+            coords={"time": pd.DatetimeIndex(times)},
+        )
+        return ~dry.reindex(time=data["time"], fill_value=False)
 
 
-__all__ = ["Model"]
+__all__ = ["Model", "set_logging_config"]

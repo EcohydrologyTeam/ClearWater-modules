@@ -1,20 +1,13 @@
-"""Tests for the headless NSM1 demo builder (Phase 8.A).
+"""Tests of the NSM1 demo builder
+``clearwater_modules_v3.examples.nsm1_demo_setup``.
 
-Covers ``clearwater_modules_v3.examples.nsm1_demo_setup``:
-
-* :func:`build_nsm1_demo` returns a runnable handle whose 11 Process
-  instances all advance state without raising. This validates the
-  Phase 8.A acceptance criterion that ``Nitrogen()`` instantiates
-  and runs without ``AttributeError`` on the five legacy
-  algal-uptake attributes (``floating_algae_nitrogen_weight``,
-  ``benthic_algae_nitrogen_weight``, ``algal_chlorophyll``,
-  ``benthic_algea_faction_uptake_from_nitrate``,
-  ``fraction_bottom_area``).
-* The v2 algae overlays read the canonical v3 inorganic-P state
-  name ``tip`` (no ``phosphorus_total_inorganic`` mirror needed).
-* The default initial-conditions and parameter dicts cover every
-  state variable and every Process class declared by the v3 NSM1
-  module.
+* :func:`build_nsm1_demo` returns a handle whose 11 processes all run.
+* ``Nitrogen()`` runs with its own default values for the three algal uptake
+  attributes (``floating_algae_nitrogen_weight``,
+  ``benthic_algae_nitrogen_weight``, ``algal_chlorophyll``).
+* The algae processes read inorganic phosphorus under the name ``tip``.
+* The default initial conditions and parameters cover every NSM1 state
+  variable and process.
 """
 
 from __future__ import annotations
@@ -73,9 +66,8 @@ def test_default_initial_conditions_covers_all_nsm1_states():
 
 
 def test_default_initial_conditions_no_legacy_phosphorus_name():
-    """Phase 8.A Fix 2: the canonical v3 inorganic-P state name is
-    ``tip``. The legacy v2 name ``phosphorus_total_inorganic`` must
-    not appear in the default IC dict."""
+    """Inorganic phosphorus is named ``tip`` in the default initial
+    conditions, and the v2 name ``phosphorus_total_inorganic`` is absent."""
     ic = default_initial_conditions()
     assert "tip" in ic
     assert "phosphorus_total_inorganic" not in ic
@@ -117,8 +109,7 @@ def test_build_nsm1_demo_returns_runnable_handle():
 
 
 def test_build_nsm1_demo_step_advances_without_attribute_error():
-    """Phase 8.A Fix 1 acceptance: a fresh ``Nitrogen()`` runs without
-    ``AttributeError`` on the five legacy algal-uptake attributes."""
+    """A new ``Nitrogen()`` has the five algal uptake attributes and runs."""
     demo = build_nsm1_demo()
     t = datetime(2026, 1, 1, 0, 0, 0)
     # A single step exercises every Process's ``run`` and the
@@ -142,22 +133,18 @@ def test_build_nsm1_demo_run_60_substeps_stable():
 
 
 def test_build_nsm1_demo_phosphorus_persists_to_tip():
-    """Phase 8.A Fix 2 acceptance: after running, the inorganic-P
-    state lives at the registry key ``tip`` (not
-    ``phosphorus_total_inorganic``)."""
+    """After a run, inorganic phosphorus is in the registry as ``tip``."""
     demo = build_nsm1_demo()
     start = datetime(2026, 1, 1, 0, 0, 0)
     demo.step(start)
     assert "tip" in demo.registry
-    # The legacy name must NOT have been mirrored by any v3 Process.
+    # No process may register the v2 name.
     assert "phosphorus_total_inorganic" not in demo.registry
 
 
 def test_nitrogen_legacy_attributes_seeded_from_v3_defaults():
-    """Phase 8.A Fix 1: ``Nitrogen()`` seeds the five legacy
-    algal-uptake attributes from the v3 ``ALGAE_DEFAULTS`` /
-    ``BALGAE_DEFAULTS`` so the uptake paths run with sensible
-    physics-aware defaults rather than raising ``AttributeError``."""
+    """``Nitrogen()`` takes the three algal uptake attributes from
+    ``ALGAE_DEFAULTS`` and ``BALGAE_DEFAULTS``."""
     from clearwater_modules_v3.parameters.algae import DEFAULTS as ALGAE
     from clearwater_modules_v3.parameters.balgae import DEFAULTS as BALGAE
     from clearwater_modules_v3.processes.nitrogen import Nitrogen
@@ -166,10 +153,6 @@ def test_nitrogen_legacy_attributes_seeded_from_v3_defaults():
     assert nitrogen.floating_algae_nitrogen_weight == ALGAE["AWn"]
     assert nitrogen.benthic_algae_nitrogen_weight == BALGAE["BWn"]
     assert nitrogen.algal_chlorophyll == ALGAE["AWa"]
-    # Note the legacy "algea" typo on the attribute name (preserved
-    # for back-compat). 0.5 matches the floating-algae default.
-    assert nitrogen.benthic_algea_faction_uptake_from_nitrate == 0.5
-    assert nitrogen.fraction_bottom_area == 1.0
 
 
 def test_build_nsm1_demo_custom_initial_conditions():
@@ -197,9 +180,8 @@ def test_build_nsm1_demo_custom_process_parameters():
 
 
 def test_nsm1_default_yaml_exists():
-    """Phase 8.A Fix 3: ``nsm1_default.yml`` ships with the v3
-    package as the canonical reference for "what NSM1 looks like with
-    v3 defaults"."""
+    """``nsm1_default.yml`` ships with the package and has the NSM1
+    defaults."""
     from pathlib import Path
 
     import clearwater_modules_v3

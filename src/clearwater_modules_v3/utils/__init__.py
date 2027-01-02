@@ -1,9 +1,8 @@
 """v3 utilities subpackage.
 
-Phase 1: ``constants`` and ``conversions`` re-export from v2. Phase 1.1
-adds the v3 NSM1 shared physics primitives (``reaeration``, ``sediment``,
-``light``, ``partitioning``) and the new ``numerics`` module that
-implements the resolved Q7 clip-with-log contract for the integrator.
+Physical constants, unit conversions, the physics shared by the NSM1 processes
+(``reaeration``, ``sediment``, ``light``, ``partitioning``), and ``numerics``,
+which clips negative state values and logs each clip.
 """
 
 from clearwater_modules_v3.utils import (

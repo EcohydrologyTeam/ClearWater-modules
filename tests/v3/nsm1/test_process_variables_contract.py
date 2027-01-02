@@ -1,21 +1,14 @@
-"""Contract guards for NSM1 process ``variables`` / ``output_variables``.
+"""Declared ``variables`` and ``output_variables`` of the NSM1 processes.
 
-These pin the two declaration bugs the ``init_from_file`` provider-coverage
-check (``model.py`` Step 8) exposed, and the wet-mask output scope
-(``model.py.__apply_wet_mask``):
+``init_from_file`` requires a provider for every name in ``variables``, and the
+wet mask applies to the names in ``output_variables``.
 
-1. FloatingAlgae declared the orphan ``"floating_algae"`` in ``variables``
-   while it actually reads/writes the canonical ``"algae_floating"`` — so
-   the provider check required a name nothing supplies.
-2. N2 listed the write-only derived diagnostic ``"total_dissolved_gas"``
-   among its required inputs.
-3. ``output_variables`` (the wet-mask scope) must be the written state,
-   not the input forcings, and BenthicAlgae — which subclasses
-   FloatingAlgae — must override it (its state is ``benthic_algae``, not
-   ``algae_floating``).
-
-The end-to-end provider-coverage behavior is covered by
-``tests/v3/test_riverine_init_from_file_integration_v3.py`` (riverine env).
+1. FloatingAlgae declares ``"algae_floating"``, the name it reads and writes.
+2. N2 does not declare ``"total_dissolved_gas"`` as an input, because it only
+   writes it.
+3. ``output_variables`` lists the states a process writes and not its inputs.
+   BenthicAlgae is a subclass of FloatingAlgae and declares its own state,
+   ``benthic_algae``.
 """
 from __future__ import annotations
 
@@ -24,16 +17,16 @@ from clearwater_modules_v3.processes.benthic_algae import BenthicAlgae
 from clearwater_modules_v3.processes.n2 import N2
 
 
-def test_floating_algae_declares_canonical_state_name():
-    """variables names the canonical state ``algae_floating`` (read/written
-    at runtime), not the orphan ``floating_algae``."""
+def test_floating_algae_declares_its_state():
+    """variables names the state ``algae_floating`` (read/written
+    at runtime), not ``floating_algae``."""
     assert "algae_floating" in FloatingAlgae.variables
     assert "floating_algae" not in FloatingAlgae.variables
     assert FloatingAlgae.output_variables == ["algae_floating"]
 
 
 def test_n2_excludes_derived_diagnostic_from_inputs():
-    """total_dissolved_gas is a write-only derived diagnostic — it belongs
+    """total_dissolved_gas is a write-only derived diagnostic - it belongs
     in REGISTRY_DIAGNOSTICS, not in variables (required inputs)."""
     assert "total_dissolved_gas" not in N2.variables
     assert "total_dissolved_gas" in N2.REGISTRY_DIAGNOSTICS

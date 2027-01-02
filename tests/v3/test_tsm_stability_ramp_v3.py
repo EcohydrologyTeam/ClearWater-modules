@@ -1,33 +1,15 @@
-"""Tests for v3's thin-water stability fix (depth ramp + rate cap).
+"""Depth ramp and rate cap of ``Temperature.temperature_change``.
 
-This is the v3 port of ``tests/test_tsm_stability_ramp.py``. The v1 test
-guards the regularizations baked into ``dTdt_water_c``; this v3 port
-guards the same regularizations in
-``Temperature.temperature_change`` (see
-``src/clearwater_modules_v3/processes/temperature.py``, ~lines 295-376).
+``tests/test_tsm_stability_ramp.py`` has the same checks for ``dTdt_water_c``
+of v1. There the input ``q_net`` is already in J/m2 per substep. Here the
+change per substep, before ramp and cap, is
+``flux_net * SA * time_step_seconds / (V * rho * cp)`` with ``flux_net`` in
+W/m2. For a 5-minute substep the cap is
+``dTdt_max_per_hour * dt_hours = 5.0 * (5/60) = 0.4167 K``.
 
-Key v1 -> v3 conventions to keep straight:
-
-- v1's ``dTdt_water_c`` takes a precomputed ``q_net`` that has *already*
-  been multiplied by ``86400 * dt_days`` (so it is energy-per-substep
-  per m^2, J/m^2). v3's ``temperature_change`` instead computes the net
-  flux internally as ``flux_net`` (W/m^2) and multiplies by
-  ``self.time_step_seconds`` inside the method. The math at the call
-  site is therefore different even though the regularization logic is
-  identical.
-
-- v3's per-substep delta T base form is
-  ``flux_net * SA * time_step_seconds / (V * rho * cp)``.
-  For a 5-minute substep ``time_step_seconds = 300`` and the rate cap
-  ``dTdt_max_per_hour * dt_hours = 5.0 * (5/60) = 0.4167 K``.
-
-To isolate the regularization logic from the full energy budget, T1-T5
-monkeypatch ``Temperature.flux_net`` to return a controlled W/m^2 value.
-T6 calls ``temperature_change`` directly with multi-cell inputs, also
-with ``flux_net`` patched, to verify per-cell vector behavior of ramp +
-cap on a heterogeneous depth distribution.
-
-Design memo: ``design/tsm_stability_thin_water.md``.
+The tests replace ``Temperature.flux_net`` by a given W/m2 value, so that only
+the ramp and the cap are tested, for one cell and for several cells with
+different depths.
 """
 from __future__ import annotations
 
@@ -79,13 +61,9 @@ def _stub_temperature_change_inputs(
 
 
 def _patch_flux_net(temp: Temperature, monkeypatch, flux_w_per_m2):
-    """Replace ``flux_components`` (and ``flux_net``) with stubs that
-    return a known W/m^2 value broadcast over the input cells.
-
-    ``_temperature_change_with_factors`` calls ``flux_components`` (audit
-    2026-05-05 open question 3 refactor). ``flux_net`` is a thin
-    wrapper kept for backward compat; we patch both so direct callers
-    of either method see the controlled value.
+    """Replace ``flux_components`` and ``flux_net`` with stubs that return a
+    known W/m^2 value for every cell. ``_temperature_change_with_factors``
+    calls the first; ``flux_net`` is a wrapper around it.
     """
 
     def _stub_net(self, **kwargs):
@@ -110,6 +88,14 @@ def _patch_flux_net(temp: Temperature, monkeypatch, flux_w_per_m2):
 
     monkeypatch.setattr(Temperature, "flux_net", _stub_net, raising=True)
     monkeypatch.setattr(Temperature, "flux_components", _stub_components, raising=True)
+    # A flux that does not depend on the water temperature has no slope, so
+    # the step is ``flux * dt / (depth * rho * cp)``.
+    monkeypatch.setattr(
+        Temperature,
+        "_flux_slopes",
+        lambda self, *args, **kwargs: {"q_net": 0.0},
+        raising=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +105,7 @@ def _patch_flux_net(temp: Temperature, monkeypatch, flux_w_per_m2):
 
 @pytest.fixture
 def temp_module() -> Temperature:
-    """Default Temperature module: 5-min substep, ramp_ref=0.3, cap=5 K/hr."""
+    """Temperature with a 5-min substep."""
     return Temperature(
         0.3,
         1.5,
@@ -130,16 +116,13 @@ def temp_module() -> Temperature:
 
 
 # ---------------------------------------------------------------------------
-# T1 - parity with prior kernel when both regularisations are disabled
+# Plain formula when ramp and cap are disabled
 # ---------------------------------------------------------------------------
 
 
-def test_t1_disabled_matches_legacy_arithmetic(monkeypatch):
-    """ramp=disabled, cap=disabled -> bit-exact prior formula.
-
-    The base form is ``flux_net * SA * dt_seconds / (V * rho * cp)``. With
-    both regularizations off, ``temperature_change`` must reduce to that
-    expression exactly.
+def test_disabled_gives_flux_over_heat_capacity(monkeypatch):
+    """With ramp and cap disabled the result is exactly
+    ``flux_net * SA * dt_seconds / (V * rho * cp)``.
     """
     temp = Temperature(
         0.3,
@@ -175,11 +158,11 @@ def test_t1_disabled_matches_legacy_arithmetic(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# T2 - ramp activates on shallow cell
+# Ramp activates on shallow cell
 # ---------------------------------------------------------------------------
 
 
-def test_t2_ramp_activates_on_shallow_cell(monkeypatch):
+def test_ramp_activates_on_shallow_cell(monkeypatch):
     """Shallow cell (depth < D_ref): ramp = depth/D_ref damps the flux."""
     temp = Temperature(
         0.3,
@@ -219,12 +202,12 @@ def test_t2_ramp_activates_on_shallow_cell(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# T3 - ramp inactive on deep cell
+# Ramp inactive on deep cell
 # ---------------------------------------------------------------------------
 
 
-def test_t3_ramp_inactive_on_deep_cell(monkeypatch):
-    """Deep cell (depth > D_ref): ramp == 1.0; result equals legacy form."""
+def test_ramp_inactive_on_deep_cell(monkeypatch):
+    """Deep cell (depth > D_ref): ramp == 1.0; result equals the plain formula."""
     temp = Temperature(
         0.3,
         1.5,
@@ -259,11 +242,11 @@ def test_t3_ramp_inactive_on_deep_cell(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# T4 - cap activates on extreme flux
+# Cap activates on extreme flux
 # ---------------------------------------------------------------------------
 
 
-def test_t4_cap_activates_on_extreme_flux(monkeypatch):
+def test_cap_activates_on_extreme_flux(monkeypatch):
     """Cap clips |delta_T| to dTdt_max_per_hour * dt_hours.
 
     For a 5-min substep and cap=5 K/hr, the cap is 5/12 ~= 0.4167 K.
@@ -301,7 +284,7 @@ def test_t4_cap_activates_on_extreme_flux(monkeypatch):
     np.testing.assert_allclose(out, cap_value, rtol=1e-12, atol=0.0)
 
 
-def test_t4b_cap_activates_on_extreme_negative_flux(monkeypatch):
+def test_cap_activates_on_extreme_negative_flux(monkeypatch):
     """Cap is symmetric: clips |delta_T| for large negative flux too."""
     temp = Temperature(
         0.3,
@@ -329,11 +312,11 @@ def test_t4b_cap_activates_on_extreme_negative_flux(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# T5 - cap disabled (np.inf) passes extreme flux through unchanged
+# Cap disabled (np.inf) passes extreme flux through unchanged
 # ---------------------------------------------------------------------------
 
 
-def test_t5_cap_disabled_passes_extreme_flux(monkeypatch):
+def test_cap_disabled_passes_extreme_flux(monkeypatch):
     """dTdt_max_per_hour = +inf -> no clipping, raw value preserved."""
     temp = Temperature(
         0.3,
@@ -370,18 +353,18 @@ def test_t5_cap_disabled_passes_extreme_flux(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# T6 - multi-cell round trip with mixed depths
+# Multi-cell round trip with mixed depths
 # ---------------------------------------------------------------------------
 
 
-def test_t6_mixed_depths_round_trip(monkeypatch):
+def test_mixed_depths_round_trip(monkeypatch):
     """Multi-cell DataArray with mixed depths: ramped/unramped cells coexist.
 
     Build a 5-cell input. Cell 0 is shallow (depth=0.05 m); cells 1-4 are
     deep (depth=1.0 m). With ``q_net_depth_ramp_ref=0.3``, cell 0's ramp
     factor is 0.05/0.3 and cells 1-4's ramp factor is 1.0. With
     ``dTdt_max_per_hour=float('inf')`` the cap is a no-op; with the
-    default cap, it should saturate the shallow cell only when the
+    cap, it should saturate the shallow cell only when the
     flux is extreme enough.
     """
     temp_ramp = Temperature(
@@ -434,7 +417,7 @@ def test_t6_mixed_depths_round_trip(monkeypatch):
     cp = float(temp_ramp.water_specific_heat(20.0))
     dt_seconds = temp_ramp.time_step_seconds
 
-    # Deep cells (1-4): ramp factor is 1.0, so ramp and legacy agree exactly.
+    # Deep cells (1-4): the ramp factor is 1.0, so both forms agree exactly.
     expected_deep = flux_w * 1.0 * dt_seconds / (1.0 * rho * cp)
     np.testing.assert_allclose(out_ramp[1:], expected_deep, rtol=1e-12, atol=0.0)
     np.testing.assert_allclose(
@@ -456,10 +439,10 @@ def test_t6_mixed_depths_round_trip(monkeypatch):
     assert np.isfinite(out_legacy).all()
 
 
-def test_t6b_mixed_depths_with_cap(monkeypatch):
+def test_mixed_depths_with_cap(monkeypatch):
     """Cap applies per-cell on multi-cell inputs.
 
-    With an extreme flux and the default cap, every cell's |delta_T|
+    With an extreme flux and a cap of 5 K/hr, every cell's |delta_T|
     saturates at the cap regardless of depth or ramp factor.
     """
     temp = Temperature(

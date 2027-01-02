@@ -1,33 +1,17 @@
-"""M18 non-integer-second timestep test (review-findings 2026-05-04).
+"""Process time steps that are not multiples of the model time step, and time
+steps shorter than a second.
 
-M18 was the deferred concern that
-``__build_process_schedule``'s ``current_seconds % interval == 0.0``
-test is exact for integer-second intervals but is exposed to
-floating-point drift when ``time_step`` is a sub-second
-``timedelta``. The C6 fix added an up-front "process.time_step_seconds
-must be an integer multiple of model time_step_seconds" validation,
-which closes M18 in the integer-second regime. This file pins the
-actual behavior at sub-second cadences and documents the residual
-gap.
+``Model.__build_process_schedule`` requires ``process.time_step_seconds`` to
+be an integer multiple of the model's, and tests it with ``%`` on floats. That
+is exact for whole seconds.
 
-Stub patterns mirror those in
-``tests/v3/test_model_orchestration_v3.py``; copies are inlined.
-
-Scenarios:
-
-1. Integer-second non-divisor: ``time_step=5min``, process=7s.
-   ``init_model()`` raises ``ValueError`` mentioning "integer multiple".
-2. Sub-second 3:1 ratio: ``time_step=0.1s``, process=0.3s. Mathematically
-   an integer multiple, BUT in IEEE-754 ``0.3 % 0.1`` is
-   ``0.09999999999999998 != 0``. Documents the residual M18 gap: the
-   current implementation incorrectly rejects this configuration.
-3. Sub-second 2.5:1 ratio: ``time_step=0.1s``, process=0.25s. Genuinely
-   not an integer multiple; rejected as expected.
-4. Edge: ``time_step=0s``. The current implementation raises
-   ``ZeroDivisionError`` (not ``ValueError``) because
-   ``__count_substeps`` divides by ``time_step.total_seconds()`` before
-   the cadence validation runs. Pins this behavior so a future change
-   that adds an explicit zero-timestep guard surfaces visibly.
+1. ``time_step=5min``, process 7 s: ``ValueError`` with "integer multiple".
+2. ``time_step=0.1s``, process 0.3 s: a multiple in real arithmetic, but
+   ``0.3 % 0.1`` is ``0.09999999999999998`` in floating point, so it is
+   rejected. Time steps below one second are therefore limited to ratios
+   that are exact in floating point.
+3. ``time_step=0.1s``, process 0.25 s: not a multiple; rejected.
+4. ``time_step=0s``: ``ZeroDivisionError`` from ``__count_substeps``.
 """
 
 from __future__ import annotations
@@ -144,25 +128,13 @@ def test_integer_second_non_divisor_rejected_by_build_schedule_directly():
 # ---------------------------------------------------------------------------
 
 
-def test_sub_second_three_to_one_ratio_documents_m18_residual_gap():
-    """``time_step=0.1s`` and process ``time_step=0.3s``: 0.3 / 0.1 == 3
-    in real arithmetic, so this should be a valid 3:1 cadence. In
-    IEEE-754 doubles, however, ``0.3 % 0.1 == 0.09999999999999998 !=
-    0``, and the cadence-multiple validation in
-    ``__build_process_schedule`` rejects it.
+def test_sub_second_three_to_one_ratio_is_rejected():
+    """``time_step=0.1s`` and process ``time_step=0.3s``: 3:1 in real
+    arithmetic, but ``0.3 % 0.1 == 0.09999999999999998`` in floating point,
+    so ``__build_process_schedule`` rejects it.
 
-    This test pins the residual M18 gap: at sub-second time steps the
-    bare ``%`` modulo check misclassifies mathematically-integer
-    multiples as non-divisors. The fix is non-trivial (round to a
-    tolerance, or refactor to integer microseconds); deferred to a
-    future revision. The test is written to fail-loudly if the
-    behavior changes — at which point the assertion below should be
-    updated to confirm the schedule builds correctly with a 3:1 firing
-    cadence.
-
-    If a future fix lands, the expected post-fix behavior is:
-    ``schedule = model._Model__build_process_schedule()`` succeeds, and
-    the process fires at substeps 0, 3, 6, ... within the run window.
+    If the schedule accepts this ratio, change the assertion: the process
+    then runs at substeps 0, 3, 6 and so on.
     """
     proc_03 = _StubProcess("p_0.3sec", time_step=timedelta(seconds=0.3))
     model = _build_model(
@@ -170,7 +142,7 @@ def test_sub_second_three_to_one_ratio_documents_m18_residual_gap():
         time_step=timedelta(seconds=0.1),
         end_time=datetime(2026, 1, 1, 0, 0, 1),  # 1s window -> 10 substeps
     )
-    # Pin current (M18-residual) behavior: validation rejects.
+    # The ratio is rejected.
     with pytest.raises(ValueError, match="integer multiple"):
         model._Model__build_process_schedule()
 
@@ -185,8 +157,8 @@ def test_sub_second_two_point_five_to_one_ratio_rejected():
     2.5 in real arithmetic, genuinely not an integer multiple. The
     cadence-multiple validation correctly rejects this configuration
     (regardless of float-precision concerns; the rejection is correct
-    here even though the residual gap above produces a false positive
-    at 3:1)."""
+    here although the ratio 3:1 above is rejected only because
+    of rounding)."""
     proc_025 = _StubProcess("p_0.25sec", time_step=timedelta(seconds=0.25))
     model = _build_model(
         processes=[proc_025],
@@ -210,10 +182,7 @@ def test_zero_time_step_raises_zero_division_error():
     arithmetic op is ``__count_substeps``, which computes
     ``delta_seconds // 0.0`` and raises ``ZeroDivisionError``.
 
-    This test pins that behavior so a future change that adds an
-    explicit zero-timestep guard (``ValueError`` would be more
-    appropriate than ``ZeroDivisionError`` for the user-facing API)
-    surfaces as a deliberate test update rather than a silent change.
+    A ``ValueError`` from an explicit check is accepted as well.
     """
     p = _StubProcess("p", time_step=timedelta(minutes=5))
     model = _build_model(
@@ -221,19 +190,14 @@ def test_zero_time_step_raises_zero_division_error():
         time_step=timedelta(seconds=0),
         end_time=datetime(2026, 1, 1, 0, 0, 1),
     )
-    # Either ZeroDivisionError or ValueError is acceptable. Pin the
-    # current path (ZeroDivisionError from __count_substeps) and
-    # accept ValueError as a future-friendly alternative so the test
-    # does not fail merely because someone added a clean guard.
+    # ZeroDivisionError comes from __count_substeps.
     with pytest.raises((ZeroDivisionError, ValueError)):
         model._Model__build_process_schedule()
 
 
 def test_zero_time_step_constructor_does_not_validate():
-    """Document the gap: ``Model.__init__`` accepts ``time_step=0``
-    silently. The error only surfaces later when arithmetic is
-    performed. A future improvement is to validate ``time_step >
-    timedelta(0)`` in ``__init__`` or ``validate()``."""
+    """``Model.__init__`` and ``validate()`` accept ``time_step=0``. The
+    error comes later, when the number of substeps is computed."""
     p = _StubProcess("p", time_step=timedelta(minutes=5))
     # No exception at construction time.
     model = _build_model(
@@ -243,4 +207,4 @@ def test_zero_time_step_constructor_does_not_validate():
     )
     # ``validate()`` checks only start_time < end_time; it does not
     # catch the zero time_step.
-    model.validate()  # does not raise (gap)
+    model.validate()  # does not raise

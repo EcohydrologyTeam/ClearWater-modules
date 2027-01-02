@@ -1,24 +1,13 @@
-"""Regression tests for v3 TSM per-component flux diagnostics and the
-equilibrium-temperature Newton-Raphson solver (audit 2026-05-05 open
-questions 2 and 3).
+"""Heat-flux diagnostics and equilibrium temperature of ``Temperature``.
 
-Covered:
-
-1. ``Temperature.flux_components`` returns a dict with the seven
-   Fortran-A pathway-output keys and ``q_net`` matches the manual
-   composition with the magnitudes-only sign convention.
-2. After ``Temperature.run`` writes ``water_temperature``, the seven
-   diagnostic values are cached on the process instance (``self.q_*``).
-3. ``Temperature.run`` writes a diagnostic to the registry only when
-   the user has pre-registered the variable (matching N2's
-   ``total_dissolved_gas`` opt-in pattern).
-4. ``Temperature.equilibrium_temperature`` converges to the
-   physically-correct equilibrium for a uniform meteorological
-   forcing, identified by ``q_net(T_eq) ~= 0``.
-
-Refs:
-    design/clearwater_modules_v3_tsm_audit_2026-05-05.md
-    open questions 2 (TeqC) and 3 (per-component fluxes).
+1. ``Temperature.flux_components`` returns the six fluxes and ``q_net``,
+   and ``q_net`` is their sum with the documented signs.
+2. ``Temperature.run`` stores the seven values on the process
+   (``self.q_*``).
+3. ``Temperature.run`` writes a diagnostic to the registry only when the
+   variable is already registered, like ``total_dissolved_gas`` in N2.
+4. ``Temperature.equilibrium_temperature`` returns the temperature at which
+   ``q_net`` is about 0.
 """
 from __future__ import annotations
 
@@ -217,7 +206,7 @@ def test_run_caches_q_components_on_process() -> None:
 
 
 # ---------------------------------------------------------------------------
-# (3) Optional registry write — the N2 pattern
+# (3) Optional registry write
 # ---------------------------------------------------------------------------
 
 
@@ -229,7 +218,7 @@ def test_run_writes_q_diagnostics_only_when_registered() -> None:
     reg = _StubRegistry()
     _populate_registry(reg)
 
-    # Pre-register two of the seven diagnostic keys.
+    # Register two of the seven diagnostics.
     reg.register("q_net", _arr(np.nan))
     reg.register("q_latent", _arr(np.nan))
 
@@ -330,14 +319,13 @@ def test_equilibrium_temperature_warmer_when_solar_higher() -> None:
 
 
 def test_equilibrium_temperature_writes_to_registry_when_registered() -> None:
-    """``Temperature.run`` writes ``equilibrium_temperature`` only when
-    the user has pre-registered it. Otherwise the Newton-Raphson is
-    skipped (off the hot path)."""
+    """``Temperature.run`` writes ``equilibrium_temperature`` only when it
+    is registered. Otherwise it is not computed."""
     t = Temperature(time_step=timedelta(minutes=5))
     reg = _StubRegistry()
     _populate_registry(reg)
 
-    # Pre-register the diagnostic.
+    # Register the diagnostic.
     reg.register("equilibrium_temperature", _arr(np.nan))
 
     now = datetime(2026, 5, 5, 12, 0, 0)
@@ -355,19 +343,13 @@ def test_equilibrium_temperature_writes_to_registry_when_registered() -> None:
 
 
 # ---------------------------------------------------------------------------
-# (5) Gemini review 2026-05-05 follow-ups
+# (5) Array types, high vapor pressure and NaN cells
 # ---------------------------------------------------------------------------
 
 
 def test_equilibrium_temperature_accepts_multielement_ndarray() -> None:
-    """``equilibrium_temperature`` must not crash on a multi-element
-    ``np.ndarray`` input (Gemini review finding 1).
-
-    Pre-fix: the initial-guess branch fell through to
-    ``float(air_temperature)`` for non-DataArray inputs, which raises
-    ``TypeError`` for arrays of length > 1. Post-fix: an ``np.ndarray``
-    is detected and copied without coercion.
-    """
+    """``equilibrium_temperature`` accepts an ``np.ndarray`` with more than
+    one element."""
     t = Temperature()
     # Multi-cell forcing as plain ndarrays (not DataArrays).
     air = np.array([18.0, 20.0, 22.0])
@@ -431,8 +413,7 @@ def test_equilibrium_temperature_dataarray_and_ndarray_agree() -> None:
 
 
 def test_density_air_sat_finite_when_e_sat_exceeds_pressure() -> None:
-    """``density_air_sat`` must remain finite when ``e_sat > P_atm``
-    (Gemini review finding 2). The fix mirrors the C4 fix at
+    """``density_air_sat`` must remain finite when ``e_sat > P_atm``. The guard is that of
     ``mixing_ratio_air``: zero-mixing-ratio fallback for the
     degenerate-denominator case.
     """
@@ -457,12 +438,11 @@ def test_density_air_sat_finite_when_e_sat_exceeds_pressure() -> None:
 
 
 def test_density_air_sat_unchanged_in_normal_regime() -> None:
-    """The C4-style guard must not perturb ``density_air_sat`` in the
-    normal regime where ``e_sat << P_atm``.
+    """The guard must not change ``density_air_sat`` where
+    ``e_sat << P_atm``.
 
-    Equivalent-to-pre-fix check: at 20 C water, e_sat ~ 23 mb, P_atm
-    1013 mb. The denominator > 0 branch fires, and the output equals
-    the unguarded-formula value to floating-point precision.
+    At 20 deg C e_sat is about 23 mb. The result must equal the plain
+    formula to floating-point precision.
     """
     t = Temperature()
     water_t = 20.0
@@ -485,13 +465,10 @@ def test_density_air_sat_unchanged_in_normal_regime() -> None:
 
 
 def test_equilibrium_temperature_short_circuits_with_mixed_finite_and_nan() -> None:
-    """Convergence check must mask NaN cells (Gemini review finding
-    3) so finite cells can short-circuit the Newton-Raphson loop.
+    """A NaN cell must not affect the iteration of the finite cells.
 
-    Run with both a finite cell and a NaN-forced cell. With the fix,
-    the loop should converge in well under ``max_iterations`` (~3-6
-    iterations). Without the fix, the NaN cell forces ``.all() ==
-    False`` every iteration and the loop runs ``max_iterations``.
+    One finite cell and one cell with NaN forcing: the finite cell converges
+    to the value it has on its own, and the other stays NaN.
     """
     t = Temperature()
     # Cell 0: finite, near-equilibrium scenario (rapid convergence).

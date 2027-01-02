@@ -1,37 +1,20 @@
-"""v3 sediment heat-exchange tests.
+"""Sediment heat exchange of ``Temperature``.
 
-Covers three related fixes (review findings doc, C3 and C10; audit
-2026-05-05 finding F2):
+1. The default ``sediment_diffusivity`` is 0.0432 m2/day, as in the Fortran
+   TSM, and the flux has the size that the Fortran formula gives.
 
-1. **C3** — sediment_diffusivity unit + default + docstring fix. v2/v3
-   inherited a transcription error (default 0.0061, docstring "m^2/s")
-   that does not match the Fortran TSM source
-   (default 0.0432, units m^2/day). This test pins the corrected
-   default and verifies the flux magnitude is consistent with the
-   Fortran formula.
+2. Sediment temperature changes each substep by
+   ``dT_sed/dt = alphas / (0.5 * h2^2) * (T_water - T_sed)``:
 
-2. **C10** — dynamic sediment temperature evolution. The Fortran TSM
-   updates ``T_sed`` each substep via
-   ``dT_sed/dt = alphas / (0.5 * h2^2) * (T_water - T_sed)``. The
-   Python ports (v1, v2) dropped this update, breaking energy
-   conservation between the water and sediment heat reservoirs.
-   v3 restores the Fortran behavior; tests below verify:
+   - The time scale is ``tau = 0.5 * h2^2 / alphas``.
+   - The heat lost by the sediment equals the heat gained by the water, per
+     unit area and substep.
+   - ``evolve_sediment_temperature=False`` turns the change off.
 
-   - The relaxation time constant matches ``tau = 0.5 * h2^2 / alphas``.
-   - The exchange is energy-conservative: heat lost by sediment per
-     unit area equals heat gained by water per unit area, per substep.
-   - ``evolve_sediment_temperature=False`` is a backward-compat opt-out.
-
-3. **F2** (audit 2026-05-05) — when the depth ramp or rate cap is
-   active on the water-side delta, the same scaling factors must be
-   applied to the sediment-side delta to preserve the per-cell
-   water-sediment energy pair-cancellation invariant. Without this,
-   shallow cells (depth < q_net_depth_ramp_ref) leak energy
-   monotonically because the water absorbs ``q_sed * ramp`` of energy
-   per substep while the sediment loses an unattenuated ``q_sed * dt``.
-   v3 fixes this by extracting the ramp factor and rate-cap clip ratio
-   from ``_temperature_change_with_factors`` and applying them to the
-   sediment delta in ``Temperature.run``.
+3. When the depth ramp or the rate cap reduces the change in the water, the
+   same factors apply to the sediment. Otherwise the water would take up
+   ``q_sed * ramp`` while the sediment loses ``q_sed``, and a cell shallower
+   than ``q_net_depth_ramp_ref`` would lose heat at every substep.
 
 References:
     Fortran source:
@@ -50,13 +33,13 @@ from clearwater_modules_v3 import Temperature
 
 
 # ---------------------------------------------------------------------------
-# C3: sediment_diffusivity default + units
+# Default and units of sediment_diffusivity
 # ---------------------------------------------------------------------------
 
 
 def test_sediment_diffusivity_default_matches_fortran():
     """The default sediment_diffusivity must match the Fortran TSM
-    ``alphas = 0.0432`` (m^2/day). Pinning this catches future
+    ``alphas = 0.0432`` (m^2/day). Storing the value here finds
     transcription errors."""
     t = Temperature(wind_a=0.3, wind_b=1.5, wind_c=3.0)
     assert t.sediment_diffusivity == pytest.approx(0.0432, abs=1e-12)
@@ -71,8 +54,7 @@ def test_sediment_density_and_specific_heat_match_fortran():
 
 
 def test_flux_sediment_matches_fortran_formula_at_realistic_inputs():
-    """For shallow-river-typical inputs, the v3 flux should match the
-    Fortran formula
+    """The flux matches the Fortran formula
     ``q_sediment = pb * Cps * alphas / 0.5 / h2 * (T_sed - T_water) / 86400``.
 
     With pb=1600, Cps=1673, alphas=0.0432 m^2/day, h2=0.1 m,
@@ -80,10 +62,6 @@ def test_flux_sediment_matches_fortran_formula_at_realistic_inputs():
 
         q_sediment = 1600 * 1673 * 0.0432 / 0.5 / 0.1 * 10 / 86400
                    ~= 267.7 W/m^2
-
-    This is the canonical magnitude for a strong T_sed > T_water
-    gradient in shallow water. v3's pre-fix default (0.0061) gave
-    ~38 W/m^2, ~7x too low.
     """
     t = Temperature(wind_a=0.3, wind_b=1.5, wind_c=3.0)
     flux = t.flux_sediment(
@@ -93,13 +71,12 @@ def test_flux_sediment_matches_fortran_formula_at_realistic_inputs():
     )
     expected = 1600.0 * 1673.0 * 0.0432 / 0.5 / 0.1 * 10.0 / 86400.0
     assert float(flux) == pytest.approx(expected, rel=1e-12)
-    # Magnitude sanity: the corrected flux is ~267 W/m^2 at this gradient.
-    # A 7x-too-low pre-fix flux would be ~38 W/m^2.
+    # About 267 W/m^2 at this gradient.
     assert float(flux) > 200.0
 
 
 # ---------------------------------------------------------------------------
-# C10: dynamic sediment temperature evolution
+# Change of sediment temperature
 # ---------------------------------------------------------------------------
 
 
@@ -220,10 +197,8 @@ def test_evolve_sediment_temperature_can_be_disabled():
         evolve_sediment_temperature=False,
     )
     assert t.evolve_sediment_temperature is False
-    # The method itself still computes a non-zero value when called
-    # directly — the gate is in `run()`, not in the method. This
-    # makes the method usable for diagnostic / sensitivity-analysis
-    # callers that want the rate without applying the update.
+    # The method still returns the rate when called directly; the switch is
+    # in ``run()``.
     delta = t.sediment_temperature_change(
         water_temperature=25.0,
         sediment_temperature=15.0,
@@ -263,15 +238,12 @@ def test_sediment_temperature_change_works_on_multi_cell_dataarray():
 
 
 # ---------------------------------------------------------------------------
-# F2 (audit 2026-05-05): depth ramp and rate cap apply symmetrically to
-# the sediment-side delta to preserve per-cell water-sediment energy
-# conservation.
+# The depth ramp and the rate cap apply to the sediment as well
 # ---------------------------------------------------------------------------
 
 
 class _StubRegistry:
-    """Minimal VariableRegistry stand-in for the F2 end-to-end tests.
-    Mirrors the pattern in ``tests/v3/test_wet_mask_scope_v3.py``."""
+    """Minimal registry for the tests that call ``run``."""
 
     def __init__(self, initial: dict) -> None:
         self._data = dict(initial)
@@ -361,25 +333,25 @@ def _registry_dict(
     }
 
 
-def test_F2_helper_returns_correct_ramp_when_active():
+def test_helper_returns_correct_ramp_when_active():
     """``_temperature_change_with_factors`` must return ``ramp`` equal to
     ``min(1, depth / q_net_depth_ramp_ref)`` for shallow cells."""
     t = Temperature(
         wind_a=0.3, wind_b=1.5, wind_c=3.0,
         time_step=timedelta(minutes=5),
-        q_net_depth_ramp_ref=0.3,           # default; ramp active when depth < 0.3 m
+        q_net_depth_ramp_ref=0.3,           # ramp active when depth < 0.3 m
         dTdt_max_per_hour=float("inf"),     # cap disabled to isolate ramp
     )
     # Shallow cell: depth = 0.05 m, ramp_ref = 0.3 m -> ramp = 1/6
     inputs = _method_kwargs(volume=5.0, surface_area=100.0)  # depth = 0.05 m
-    delta, ramp, clip_ratio, _components = t._temperature_change_with_factors(**inputs)
+    delta, ramp, clip_ratio, *_ = t._temperature_change_with_factors(**inputs)
     expected_ramp = 0.05 / 0.3
     assert _scalar(ramp) == pytest.approx(expected_ramp, rel=1e-12)
     # Cap disabled -> clip_ratio is 1.0 everywhere.
     assert _scalar(clip_ratio) == pytest.approx(1.0)
 
 
-def test_F2_helper_returns_ramp_one_when_disabled_or_deep():
+def test_helper_returns_ramp_one_when_disabled_or_deep():
     """When the ramp is disabled (q_net_depth_ramp_ref = 0) or the cell
     is deep enough, the helper returns ``ramp = 1.0`` (no scaling)."""
     # Disabled
@@ -390,7 +362,7 @@ def test_F2_helper_returns_ramp_one_when_disabled_or_deep():
         dTdt_max_per_hour=float("inf"),
     )
     inputs = _method_kwargs(volume=5.0, surface_area=100.0)  # would be shallow if active
-    _, ramp, _, _components = t_disabled._temperature_change_with_factors(**inputs)
+    _, ramp, *_ = t_disabled._temperature_change_with_factors(**inputs)
     assert _scalar(ramp) == pytest.approx(1.0)
 
     # Deep cell with ramp enabled
@@ -401,11 +373,11 @@ def test_F2_helper_returns_ramp_one_when_disabled_or_deep():
         dTdt_max_per_hour=float("inf"),
     )
     deep = _method_kwargs(volume=1000.0, surface_area=100.0)  # depth = 10 m, ramp clamped to 1
-    _, ramp, _, _components = t_active._temperature_change_with_factors(**deep)
+    _, ramp, *_ = t_active._temperature_change_with_factors(**deep)
     assert _scalar(ramp) == pytest.approx(1.0)
 
 
-def test_F2_helper_returns_clip_ratio_when_cap_fires():
+def test_helper_returns_clip_ratio_when_cap_fires():
     """When the rate cap clips the water-side delta, the helper must
     return ``clip_ratio = cap / |delta_unclipped|`` so the sediment
     side gets the same proportional scaling."""
@@ -419,7 +391,7 @@ def test_F2_helper_returns_clip_ratio_when_cap_fires():
         dTdt_max_per_hour=0.01,             # very tight cap
     )
     inputs = _method_kwargs(T_water=10.0, T_sed=30.0, volume=100.0, surface_area=100.0)
-    delta, ramp, clip_ratio, _components = t._temperature_change_with_factors(**inputs)
+    delta, ramp, clip_ratio, *_ = t._temperature_change_with_factors(**inputs)
     cap_value = 0.01 * (5.0 / 60.0)
     delta_v = _scalar(delta)
     clip_v = _scalar(clip_ratio)
@@ -471,93 +443,57 @@ def _run_one_substep_capture_deltas(
     return new_T_water - T_water, new_T_sed - T_sed
 
 
-def test_F2_water_sediment_conservation_under_depth_ramp():
-    """When the depth ramp is active (shallow cell), the per-cell
-    water-sediment energy pair-cancellation invariant must still hold.
+def _surface_heat_J_per_substep(t: Temperature, surface_area, ramp):
+    """Heat that entered the water through its surface in the last substep
+    (J), from the saved fluxes: the net flux without the sediment term."""
+    flux = (
+        t.q_sensible + t.q_solar + t.q_longwave_down
+        - t.q_longwave_up - t.q_latent
+    )
+    return _scalar(flux) * ramp * surface_area * t.time_step_seconds
 
-    Method: run two simulations through ``Temperature.run`` with
-    identical setup; one with ``use_sediment_temperature=True``
-    (sediment exchange active) and one with ``use_sediment_temperature=False``
-    (no sediment exchange). The difference in water-side energy change
-    between the two runs is the sediment-flux contribution to water.
-    Pair this with the sediment-side energy change from the active run;
-    they must sum to zero.
 
-    Pre-F2-fix the sediment-side delta was unscaled while the
-    water-side delta was scaled by ``ramp``, breaking the invariant
-    by a factor of ``(1 - ramp)`` in shallow cells.
+@pytest.mark.parametrize("volume, step_minutes, settings, ramp", [
+    (1000.0, 5, {}, 1.0),                          # 10 m, x = 0.0002
+    (1.0, 5, {}, 1.0),                             # 0.01 m, x = 0.2
+    (0.1, 60, {}, 1.0),                            # 0.001 m, x = 25
+    (5.0, 5, {"q_net_depth_ramp_ref": 0.3}, 0.05 / 0.3),
+])
+def test_water_and_sediment_gain_the_heat_that_enters_at_the_surface(
+        volume, step_minutes, settings, ramp):
+    """Heat gained by the water plus heat gained by the sediment equals the
+    heat through the surface, and the sediment loses what ``q_sediment``
+    brings to the water, for a short and a long step and with the depth ramp.
     """
-    # Shallow cell: depth = 0.05 m, ramp_ref = 0.3 m -> ramp ~ 0.167
-    surface_area = 100.0
-    volume = 5.0           # depth = 0.05 m
-    h2 = 0.1
-    T_water = 15.0
-    T_sed = 25.0
-
-    common = dict(
+    surface_area, h2, T_water, T_sed = 100.0, 0.1, 15.0, 25.0
+    t = Temperature(
         wind_a=0.3, wind_b=1.5, wind_c=3.0,
-        time_step=timedelta(minutes=5),
-        q_net_depth_ramp_ref=0.3,
-        dTdt_max_per_hour=float("inf"),  # disable cap to isolate ramp effect
+        time_step=timedelta(minutes=step_minutes), **settings,
     )
-
-    # Run with sediment exchange ON
-    t_on = Temperature(**common, use_sediment_temperature=True)
-    dT_water_with_sed, dT_sed = _run_one_substep_capture_deltas(
-        t_on,
-        T_water=T_water, T_sed=T_sed,
+    dT_water, dT_sed = _run_one_substep_capture_deltas(
+        t, T_water=T_water, T_sed=T_sed,
         surface_area=surface_area, volume=volume, h2=h2,
     )
-
-    # Run with sediment exchange OFF
-    t_off = Temperature(**common, use_sediment_temperature=False)
-    dT_water_no_sed, _ = _run_one_substep_capture_deltas(
-        t_off,
-        T_water=T_water, T_sed=T_sed,
-        surface_area=surface_area, volume=volume, h2=h2,
+    water = _energy_change_water_J_per_substep(t, T_water, volume, dT_water)
+    sediment = _energy_change_sediment_J_per_substep(t, surface_area, h2, dT_sed)
+    surface = _surface_heat_J_per_substep(t, surface_area, ramp)
+    from_sediment = (
+        _scalar(t.q_sediment) * ramp * surface_area * t.time_step_seconds
     )
-
-    # Water-side energy contribution from sediment exchange = E(with) - E(without)
-    dE_water_from_sed = _energy_change_water_J_per_substep(
-        t_on, T_water, volume, dT_water_with_sed - dT_water_no_sed,
-    )
-    # Sediment-side energy change
-    dE_sediment = _energy_change_sediment_J_per_substep(
-        t_on, surface_area, h2, dT_sed,
-    )
-
-    # Conservation: dE_water_from_sed + dE_sediment = 0
-    total = dE_water_from_sed + dE_sediment
-    reference = max(abs(dE_water_from_sed), abs(dE_sediment))
-    assert reference > 0.0, "Test setup produced no sediment exchange"
-    rel_error = abs(total) / reference
-    assert rel_error < 1e-9, (
-        f"Energy non-conservation under depth ramp (F2): "
-        f"dE_water_from_sed={dE_water_from_sed:.6e} J, "
-        f"dE_sediment={dE_sediment:.6e} J, total={total:.6e} J, "
-        f"rel_error={rel_error:.3e}. "
-        f"Expected pair-cancellation; pre-F2-fix breaks by ~(1-ramp) where "
-        f"ramp = depth/ramp_ref = 0.05/0.3 ~ 0.167 in this fixture."
-    )
+    assert sediment < 0.0
+    assert -sediment == pytest.approx(from_sediment, rel=1e-9)
+    assert water + sediment == pytest.approx(
+        surface, abs=1e-9 * max(abs(water), abs(sediment)))
 
 
-def test_F2_sediment_delta_scales_by_ramp_and_clip_ratio_in_run():
-    """Direct verification of the F2 fix: the sediment-side delta
-    written to the registry by ``Temperature.run`` equals
+def test_sediment_delta_scales_by_ramp_and_clip_ratio_in_run():
+    """The sediment change that ``Temperature.run`` writes equals
     ``sediment_temperature_change * ramp * clip_ratio`` from
     ``_temperature_change_with_factors``.
 
-    A direct end-to-end conservation test on the rate-cap-fired path
-    is unsuitable because the cap is non-linear in the total
-    water-side delta: subtracting two runs (with vs without sediment
-    exchange) would not isolate the sediment-attributable share when
-    the cap fires on both runs. Instead, we verify the *implementation*
-    of the F2 scaling at the run() boundary, which combined with the
-    depth-ramp conservation test and the unguarded-path conservation
-    test (``test_water_sediment_energy_conservation_per_substep``)
-    pins the full F2 contract: scaling is correctly applied, scaled
-    deltas conserve energy by the unguarded-pair derivation, and the
-    fix holds for both ramp and cap.
+    With the rate cap active, the difference of two runs does not isolate
+    the sediment contribution, because the cap is not linear in the total
+    change. The scaling is therefore checked directly here.
     """
     from datetime import datetime
     surface_area = 100.0
@@ -575,18 +511,20 @@ def test_F2_sediment_delta_scales_by_ramp_and_clip_ratio_in_run():
         use_sediment_temperature=True,
         evolve_sediment_temperature=True,
     )
-    # Compute the unguarded sediment delta independently.
-    delta_T_sed_unguarded = _scalar(t.sediment_temperature_change(
-        water_temperature=_arr(T_water),
-        sediment_temperature=_arr(T_sed),
-        sediment_thickness=_arr(h2),
-    ))
     # Compute the ramp + clip_ratio that the helper would return.
     method_inputs = _method_kwargs(
         T_water=T_water, T_sed=T_sed,
         surface_area=surface_area, volume=volume, h2=h2,
     )
-    _, ramp, clip_ratio, _components = t._temperature_change_with_factors(**method_inputs)
+    step = t._temperature_change_with_factors(**method_inputs)
+    ramp, clip_ratio = step.ramp, step.clip_ratio
+    # The unguarded sediment change, with the mean water temperature of the
+    # step.
+    delta_T_sed_unguarded = _scalar(t.sediment_temperature_change(
+        water_temperature=_arr(T_water) + step.mean_change,
+        sediment_temperature=_arr(T_sed),
+        sediment_thickness=_arr(h2),
+    ))
     expected_scaled_delta_T_sed = (
         delta_T_sed_unguarded * _scalar(ramp) * _scalar(clip_ratio)
     )
@@ -601,19 +539,18 @@ def test_F2_sediment_delta_scales_by_ramp_and_clip_ratio_in_run():
     t.run(datetime(2026, 1, 1, 0, 0, 0), registry)  # type: ignore[arg-type]
     actual_delta_T_sed = _scalar(registry.get("sediment_temperature")) - T_sed
 
-    # The actual delta must match the predicted scaled delta to
-    # floating-point precision. Pre-F2-fix the actual would equal
-    # `delta_T_sed_unguarded` (no scaling applied to sediment).
+    # The change must match the scaled prediction to floating-point
+    # precision.
     rel_error = abs(actual_delta_T_sed - expected_scaled_delta_T_sed) / (
         abs(expected_scaled_delta_T_sed) + 1e-30
     )
     assert rel_error < 1e-12, (
-        f"F2 scaling mismatch: actual={actual_delta_T_sed:.6e}, "
+        f"Scaling mismatch: actual={actual_delta_T_sed:.6e}, "
         f"expected={expected_scaled_delta_T_sed:.6e} "
         f"(=unguarded {delta_T_sed_unguarded:.6e} * ramp {_scalar(ramp):.4f} "
         f"* clip_ratio {_scalar(clip_ratio):.4f}), rel={rel_error:.3e}. "
-        f"Pre-F2-fix the actual would match the unguarded value, ignoring "
-        f"the cap; the scaled value above must hold for energy conservation."
+        f"An actual value equal to the unguarded one means that the cap was "
+        f"not applied to the sediment, and energy is not conserved."
     )
     # Sanity: the cap fired (scaling factor < 1 because clip_ratio < 1).
     assert _scalar(clip_ratio) < 1.0, (
@@ -623,115 +560,47 @@ def test_F2_sediment_delta_scales_by_ramp_and_clip_ratio_in_run():
 
 
 # ---------------------------------------------------------------------------
-# NSM1/TSM gold-standard D3 (E5): end-to-end MMS energy-conservation test.
+# Energy conservation over many substeps
 #
-# TSM line-review §5.2 named this the highest-value *deferred* test: "an
-# end-to-end MMS test would have caught F2 before it shipped." The
-# existing tests verify the water<->sediment pair-cancellation invariant
-# *instantaneously* (one substep). F2's failure mode is *cumulative*:
-# pre-fix, every depth-ramp substep leaked ~(1 - ramp) of the exchanged
-# energy, so a multi-substep trajectory through the guarded regime
-# drifts without bound. This test closes that gap end-to-end: a
-# manufactured closed water<->sediment reservoir pair (zero net
-# atmospheric flux: air_temperature == water_temperature, solar 0)
-# integrated through the public ``Temperature.run`` over a full
-# 240-substep trajectory with the thin-water depth ramp active every
-# substep. Invariant: the *cumulative* energy the water gains via the
-# sediment pathway exactly cancels the *cumulative* energy the sediment
-# loses.
-#
-# Methodology note (important): the sediment pathway is isolated by the
-# difference of two runs (sediment ON vs OFF). That subtraction is only
-# valid where the water-side transform is **linear**, i.e. the depth
-# ramp (a scalar multiply) — NOT the per-hour dT/dt cap, whose clip
-# ratio is ``cap / |delta_unclipped|`` and so differs between the ON
-# and OFF runs (different unclipped magnitudes); with the cap clipping,
-# ``dT_water_on - dT_water_off`` is no longer the isolated sediment
-# contribution. The cap is therefore disabled here (``inf``), exactly
-# as the existing single-substep under-ramp test does. The clip path's
-# *symmetric* ramp*clip scaling is verified directly and per-substep by
-# ``test_F2_sediment_delta_scales_by_ramp_and_clip_ratio_in_run``; this
-# test adds the orthogonal, previously-missing **cumulative end-to-end**
-# dimension on the ramp path.
+# A pair of water and sediment (air_temperature equal to the initial
+# water_temperature, no solar radiation) runs through ``Temperature.run`` for
+# 240 substeps with the depth ramp active in each. The heat gained by the
+# water and the sediment together must equal the heat through the surface,
+# summed over the run.
 # ---------------------------------------------------------------------------
 
 
-def test_mms_end_to_end_water_sediment_energy_conservation_under_ramp():
-    """End-to-end (240-substep) cumulative energy conservation of the
-    water<->sediment exchange with the F2 depth-ramp guard active every
-    substep. Pre-F2 this accumulates O((1-ramp)) drift per substep and
-    fails grossly; post-fix the cumulative imbalance is ~machine-zero.
-    """
-    # Shallow cell (depth = 0.05 m, ramp_ref = 0.3 m -> ramp = 1/6) so
-    # the depth-ramp F2 guard is active on every substep. Cap disabled
-    # (see the methodology note above: the two-run-diff isolation is
-    # only valid on the linear ramp path).
-    surface_area = 100.0
-    volume = 5.0            # depth = volume / surface_area = 0.05 m
-    h2 = 0.1
-    n_substeps = 240        # 20 h at 5-min substeps
-
-    common = dict(
-        wind_a=0.3, wind_b=1.5, wind_c=3.0,
-        time_step=timedelta(minutes=5),
-        q_net_depth_ramp_ref=0.3,        # ramp active (depth 0.05 < 0.3)
-        dTdt_max_per_hour=float("inf"),  # cap OFF: keep the diff method linear
-    )
-
-    # Manufactured closed system: strong initial gradient so the
-    # coupling is vigorous and the cumulative exchanged energy is large
-    # (a sensitive denominator for the conservation ratio).
+def test_heat_of_water_and_sediment_over_many_substeps_under_the_depth_ramp():
+    """Over 240 substeps (20 h) with the depth ramp active, the heat gained
+    by water and sediment balances the heat through the surface, and the heat
+    that the sediment lost is the heat that the water received from it."""
+    # depth = 0.05 m and ramp_ref = 0.3 m give ramp = 1/6.
+    surface_area, volume, h2 = 100.0, 5.0, 0.1
+    ramp = volume / surface_area / 0.3
     T_water, T_sed = 5.0, 28.0
+    first_difference = T_sed - T_water
 
-    cum_dE_water_from_sed = 0.0
-    cum_dE_sediment = 0.0
-    T_water_0, T_sed_0 = T_water, T_sed
-
-    for _ in range(n_substeps):
-        t_on = Temperature(**common, use_sediment_temperature=True)
-        dT_water_on, dT_sed = _run_one_substep_capture_deltas(
-            t_on, T_water=T_water, T_sed=T_sed,
+    water = sediment = surface = from_sediment = 0.0
+    for _ in range(240):
+        t = Temperature(
+            wind_a=0.3, wind_b=1.5, wind_c=3.0,
+            time_step=timedelta(minutes=5), q_net_depth_ramp_ref=0.3,
+        )
+        dT_water, dT_sed = _run_one_substep_capture_deltas(
+            t, T_water=T_water, T_sed=T_sed,
             surface_area=surface_area, volume=volume, h2=h2,
         )
-        t_off = Temperature(**common, use_sediment_temperature=False)
-        dT_water_off, _ = _run_one_substep_capture_deltas(
-            t_off, T_water=T_water, T_sed=T_sed,
-            surface_area=surface_area, volume=volume, h2=h2,
+        water += _energy_change_water_J_per_substep(t, T_water, volume, dT_water)
+        sediment += _energy_change_sediment_J_per_substep(
+            t, surface_area, h2, dT_sed)
+        surface += _surface_heat_J_per_substep(t, surface_area, ramp)
+        from_sediment += (
+            _scalar(t.q_sediment) * ramp * surface_area * t.time_step_seconds
         )
-
-        # Sediment-pathway contribution to the water column this substep
-        # (valid: ramp-only -> linear water-side transform).
-        dE_water_from_sed = _energy_change_water_J_per_substep(
-            t_on, T_water, volume, dT_water_on - dT_water_off,
-        )
-        dE_sediment = _energy_change_sediment_J_per_substep(
-            t_on, surface_area, h2, dT_sed,
-        )
-        cum_dE_water_from_sed += dE_water_from_sed
-        cum_dE_sediment += dE_sediment
-
-        # Advance the canonical (sediment-ON) state.
-        T_water += dT_water_on
+        T_water += dT_water
         T_sed += dT_sed
 
-    # The trajectory must have done real work, and the depth-ramp F2
-    # guard must have been genuinely active throughout.
-    assert abs(T_sed - T_water) < abs(T_sed_0 - T_water_0), (
-        "Manufactured system did not relax — no exchange to conserve."
-    )
-    assert volume / surface_area < common["q_net_depth_ramp_ref"], (
-        "Depth ramp not active; guarded path not exercised."
-    )
-
-    total = cum_dE_water_from_sed + cum_dE_sediment
-    reference = max(abs(cum_dE_water_from_sed), abs(cum_dE_sediment))
-    assert reference > 0.0, "No cumulative sediment exchange occurred."
-    rel_error = abs(total) / reference
-    assert rel_error < 1e-9, (
-        f"Cumulative water<->sediment energy non-conservation over "
-        f"{n_substeps} ramp-guarded substeps (the F2 end-to-end MMS "
-        f"gate): Sigma dE_water_from_sed={cum_dE_water_from_sed:.6e} J, "
-        f"Sigma dE_sediment={cum_dE_sediment:.6e} J, total={total:.6e} J, "
-        f"rel_error={rel_error:.3e}. Pre-F2 this drifts by ~(1-ramp) per "
-        f"substep (ramp = 0.05/0.3 ~ 0.167) and fails grossly."
-    )
+    assert abs(T_sed - T_water) < first_difference, "no exchange of heat"
+    assert -sediment == pytest.approx(from_sediment, rel=1e-9)
+    assert water + sediment == pytest.approx(
+        surface, abs=1e-9 * max(abs(water), abs(sediment)))

@@ -1,12 +1,8 @@
-"""v3 Phosphorus kinetic regression against frozen v1 reference values.
+"""v3 Phosphorus rates compared with stored reference values.
 
-Migration from ``tests/test_5_phosphorus_calculations_v2.py``.
-
-Note: tests `test_tip_settling_matches_fortran_anchored` and
-`test_fdp_unit_factor_dimensionally_correct` use Fortran-anchored
-formulas (not v1) as the canonical reference, because Phase 9.B
-identified a dimensional bug in v1's ``shared.processes.fdp``. The
-Fortran-anchored formula is inlined below (no v1 import needed).
+The references come from v1, except for the dissolved fraction ``fdp`` and the
+TIP settling that depends on it. Those use the Fortran form, because the unit
+factor in v1 ``shared.processes.fdp`` is inverted.
 """
 from __future__ import annotations
 
@@ -52,9 +48,8 @@ def _fortran_anchored_fdp(use_TIP, Solid, kdpo4):
     return xr.where(use_TIP, 1.0 / (1.0 + kdpo4 * Solid * 1.0e-6), 0.0)
 
 
-def _v1_shared_fdp_buggy(use_TIP, Solid, kdpo4):
-    """Inline reproduction of v1 ``shared.processes.fdp`` (the buggy form,
-    inverted unit factor)."""
+def _v1_shared_fdp(use_TIP, Solid, kdpo4):
+    """v1 ``shared.processes.fdp``, with the inverted unit factor."""
     return xr.where(use_TIP, 1.0 / (1.0 + kdpo4 * Solid / 0.000001), 0.0)
 
 
@@ -192,8 +187,8 @@ def test_tip_partitioning_fdp_matches_fortran():
 
 
 def test_fdp_unit_factor_dimensionally_correct():
-    """Audit C5 (Phase 9.B): v3 ``fdp`` matches the Fortran dimensionally
-    correct form, not the v1 inverted form."""
+    """v3 ``fdp`` matches the Fortran form, not the v1 form with the inverted
+    unit factor."""
     use_TIP = True
     kdpo4 = 0.001
     solid = 10.0
@@ -204,7 +199,7 @@ def test_fdp_unit_factor_dimensionally_correct():
     fortran_value = _fortran_anchored_fdp(
         use_TIP=use_TIP, Solid=xr.DataArray([solid]), kdpo4=kdpo4
     )
-    buggy_v1_value = _v1_shared_fdp_buggy(
+    v1_value = _v1_shared_fdp(
         use_TIP=use_TIP, Solid=xr.DataArray([solid]), kdpo4=kdpo4
     )
 
@@ -216,16 +211,16 @@ def test_fdp_unit_factor_dimensionally_correct():
         float(v3_value.values[0]), float(fortran_value.values[0]),
         rtol=1e-12,
     )
-    expected_buggy = 1.0 / (1.0 + 0.001 * 10.0 / 1.0e-6)
+    expected_v1 = 1.0 / (1.0 + 0.001 * 10.0 / 1.0e-6)
     np.testing.assert_allclose(
-        float(buggy_v1_value.values[0]), expected_buggy, rtol=1e-6
+        float(v1_value.values[0]), expected_v1, rtol=1e-6
     )
     assert float(v3_value.values[0]) > 0.99
-    assert float(buggy_v1_value.values[0]) < 1e-3
+    assert float(v1_value.values[0]) < 1e-3
 
 
-def test_phase9e_vsop_consistent_with_vsap():
-    """Phase 9.E: ``vsop = 0.1`` m/d consistent with ``vsap = 0.15`` m/d."""
+def test_vsop_consistent_with_vsap():
+    """``vsop = 0.1`` m/d is close to ``vsap = 0.15`` m/d."""
     from clearwater_modules_v3.parameters.phosphorus import (
         DEFAULTS as PHOSPHORUS_DEFAULTS,
     )

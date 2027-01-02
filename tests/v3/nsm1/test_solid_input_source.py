@@ -1,29 +1,15 @@
-"""Shared `Solid` (suspended-solids) input source.
+"""``Solid`` (suspended solids, mg/L) is an optional registry input.
 
-Guards `design/clearwater_modules_v3_solid_input_source.md`: `Solid`
-(mg/L) is a single canonical, OPTIONAL registry input read
-registry-first / scalar-fallback (the `wind_shelter_coefficient`
-pattern). `phosphorus`, `floating_algae`, and `benthic_algae` previously
-used a constructor-scalar `self.Solid`; their `run()` now prefers a
-registered per-cell `Solid` field and falls back to `self.Solid` when
-none is provided, threading the resolved value into
-`_change_with_components` -> `utils.partitioning.fdp`. (`pathogen`
-already read `Solid` from the registry and is unchanged.)
+Phosphorus, FloatingAlgae and BenthicAlgae use the registered ``Solid`` field
+if there is one, and ``self.Solid`` otherwise, in
+``utils.partitioning.fdp``.
 
-Two layers of coverage:
-
-1. ``test_run_resolves_solid_*`` (all three processes) monkeypatch
-   ``_change_with_components`` to capture the ``solid`` value ``run()``
-   resolves and forwards — proving registry-first + scalar-fallback at
-   the ``run()`` boundary. This is independent of the downstream
-   kinetics (FloatingAlgae/BenthicAlgae are not runnable bare end-to-end
-   without the configured model wiring ``use_phosphate``; that is a
-   separate pre-existing harness limitation).
-2. ``test_phosphorus_solid_affects_output`` runs Phosphorus end-to-end
-   (it runs standalone cleanly) with ``kdpo4 > 0`` so the resolved
-   ``Solid`` actually moves ``fdp = 1/(1 + kdpo4*Solid*1e-6)`` and the
-   TIP-settling output — proving the resolved value is really used, not
-   just forwarded.
+1. ``test_run_resolves_solid_*`` replace ``_change_with_components`` to record
+   the ``solid`` value that ``run()`` passes to it, for each of the three
+   processes.
+2. ``test_phosphorus_solid_affects_output`` runs Phosphorus with
+   ``kdpo4 > 0``, so that ``Solid`` changes
+   ``fdp = 1/(1 + kdpo4*Solid*1e-6)`` and the settling of TIP.
 """
 from __future__ import annotations
 
@@ -95,9 +81,8 @@ class _StopAfterResolve(Exception):
 def _solid_forwarded_by_run(
     monkeypatch, cls, base_inputs, *, solid_param, registry_solid
 ):
-    """Capture the ``solid`` value ``run()`` resolves and forwards to
-    ``_change_with_components``. Stops execution before the (kinetics)
-    helper body runs, so this is immune to downstream wiring."""
+    """Record the ``solid`` value that ``run()`` passes to
+    ``_change_with_components``, and stop before the kinetics are computed."""
     seen = {}
 
     def _spy(self, **kwargs):
@@ -178,15 +163,12 @@ def test_phosphorus_solid_affects_output():
 
 
 def test_demo_registers_no_solid():
-    """The coupled demo registers no ``Solid``, so every consumer uses its
-    per-process fallback — which is why this change is byte-identical to the
-    `d530a3a` baseline (no re-baseline). The bit-identical trajectory itself
-    is asserted by `test_coupled_demo_parity.py`; this pins the premise.
-    """
+    """The coupled demo registers no ``Solid``, so each process uses its own
+    value there."""
     from clearwater_modules_v3.examples import build_nsm1_demo
 
     demo = build_nsm1_demo()
     assert "Solid" not in demo.registry, (
-        "demo registry unexpectedly carries 'Solid'; the no-re-baseline "
-        "rationale assumes no Solid provider in the demo"
+        "demo registry has 'Solid'; the baseline "
+        "assumes that the demo does not provide it"
     )

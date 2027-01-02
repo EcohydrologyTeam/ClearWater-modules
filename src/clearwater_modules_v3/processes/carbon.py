@@ -1,11 +1,6 @@
 """v3 NSM1 ``Carbon`` Process (POC, DOC, DIC).
 
-Phase 5.A of the v3 NSM1 implementation plan
-(``design/clearwater_modules_v3_nsm1_design_specification.md`` Section 11
-Phase 5, Section 5 Carbon design notes). v3-native (NOT a v2 overlay; v2
-has no Carbon Process).
-
-A single Carbon Process owns three state variables (mg/L):
+One process holds three state variables (mg/L):
 
 * ``poc``  -- particulate organic carbon
 * ``doc``  -- dissolved organic carbon
@@ -25,8 +20,8 @@ Kinetics (mirrors v1 ``processes.py:2439-2870`` and Fortran
     dDOC/dt = + kpoc_tc * POC                                # POC hydrolysis source
               + algal_doc_from_mortality_rate                # FloatingAlgae
               + balgae_doc_from_mortality_rate               # BenthicAlgae
-              + getattr(pom_process, "pom_doc_source_rate",
-                        0)                                   # POM dissolution -> DOC (if POM); mg-C/L_water/d
+              + pom_doc_source_rate                          # bed POM -> DOC; zero unless POM has
+                                                             # pom_dissolution_to_doc=True
               - DOX_attenuation * kdoc_tc * DOC              # DOC -> DIC oxidation
 
     dDIC/dt = + DOX_attenuation * kdoc_tc * DOC              # DOC oxidation -> DIC (mg-C/L/d)
@@ -38,52 +33,65 @@ Kinetics (mirrors v1 ``processes.py:2439-2870`` and Fortran
                        (balgae_respiration_rate
                         - balgae_growth_rate)                # BenthicAlgae C
               + cbod_oxidation_rate / roc                    # CBOD -> DIC oxidation
-              + JDIC / depth                                 # sediment release
+              + SOD_tc / roc / depth                         # sediment release (use_SedFlux False)
+                or JDIC / depth                              # sediment release (use_SedFlux True)
 
 Where:
 
 * ``DOX_attenuation = DOX / (KsOxmc + DOX)`` (Monod attenuation by
-  dissolved oxygen). Reads DOX from the Phase 5.B ``DOX`` Process via
-  ``getattr(self.dox_process, "dox", _DOX_FALLBACK_MG_PER_L)``; the
-  fallback ``8.0 mg/L`` is a typical surface-water saturation value used
-  while DOX is being built concurrently.
+  dissolved oxygen). DOX is read from the registry; without it the value
+  ``8.0 mg/L``, a typical surface-water saturation value, is used.
 * ``kpoc_tc``, ``kdoc_tc`` -- Arrhenius-corrected rate constants from
   ``CARBON_DEFAULTS`` (``kpoc_20``, ``kdoc_20``, ``kpoc_theta``,
   ``kdoc_theta``).
 * ``vsoc`` -- POC settling velocity (m/d), from ``GLOBAL_VAR_DEFAULTS``.
 * ``ka_tc`` -- effective reaeration coefficient from
-  ``utils.reaeration.ka_tc`` (Phase 3.4 N2 pattern). Reused for CO2 since
-  the v1 model assumes CO2 and O2 share the gas-transfer coefficient
-  (a customary simplification for natural waters).
+  ``utils.reaeration.ka_tc``. The factor 0.923 is the exchange coefficient
+  of CO2 divided by that of oxygen; see
+  ``utils.reaeration.CO2_TO_O2_EXCHANGE``. The exchange and
+  the sum of the other DIC terms are solved together, exactly over the step
+  for the free CO2 fraction at its start, with the other terms constant;
+  see ``_co2_exchange``. Carbon shares the reaeration settings with DOX and
+  N2; see ``parameters/shared.py``.
 * ``KH`` -- Henry's-law constant for CO2 (mol/L/atm), temperature-
   corrected via the v1 empirical formula
   ``10**(2385.73 / Tk + 0.0152642 * Tk - 14.0184)``.
-* ``pCO2`` -- atmospheric CO2 partial pressure (ppm; default 383 per the
-  Phase 0.2 audit).
-* ``FCO2`` -- fraction of DIC as free CO2 (depends on pH; per the
-  resolved Q14 simple-tracer assumption, v3 1.0.0 does not solve for pH
-  and uses a constant ``FCO2`` from the parameter file). Documented as a
-  simple-tracer placeholder until the carbonate solver lands (v3 1.x).
+* ``pCO2`` -- atmospheric CO2 partial pressure (ppm; default 383).
+* ``FCO2`` -- fraction of DIC present as free CO2 (unitless). It is
+  computed each step from alkalinity, DIC and temperature with
+  ``utils.carbonate`` when ``alkalinity`` is in the registry. A value
+  given in ``parameters`` is used as a constant instead. With no
+  alkalinity and no user value, the constant 0.2 from the Fortran
+  (``modCarbon.f90:90``) is used and a warning is logged. That value
+  corresponds to about pH 7; the true fraction falls about tenfold for
+  each pH unit above that.
 * ``rca = AWc / AWa`` -- floating algal C:Chl-a stoichiometric ratio
   (mg-C/ug-Chla; per v1 ``rca`` helper at ``processes.py:337-348``).
   ``rcb = BWc / BWd`` -- benthic algal C:dry-weight ratio (mg-C/mg-D;
-  per v1 ``rcb`` helper at ``processes.py:776-786``). v3 (Phase 9.B
-  audit) computes these once at the top of ``run`` rather than passing
-  the raw weights ``AWc`` / ``BWc``; the prior v3 implementation used
-  ``AWc`` / ``BWc`` directly which yielded a 1000x / 100x scaling error
-  in DIC algal coupling. ``Fb`` -- bottom-area fraction.
-* ``JDIC`` -- DIC sediment release flux (g/m^2/d). v1 derives this from
-  SOD (``SOD_tc / roc``); a Phase 5.B sediment integration may rewire
-  this. For Phase 5.A standalone the term is identically zero unless the
-  user passes ``JDIC > 0`` in the parameters dict OR ``use_SedFlux`` is
-  ``True`` AND the SOD-derived path is enabled.
+  per v1 ``rcb`` helper at ``processes.py:776-786``). Both are computed
+  once at the top of ``run``. ``Fb`` -- bottom-area fraction.
+* Sediment release -- with ``use_SedFlux`` False, the carbon oxidized by
+  the sediment oxygen demand returns as DIC, ``SOD_tc / roc / depth``
+  (Fortran ``modCarbon.f90:240-244``; v1 ``DIC_sed_release``). The SOD
+  flux is the one the DOX process removes from oxygen. With
+  ``use_SedFlux`` True, the user value ``JDIC`` (g-C/m^2/d) replaces it.
+  ``JDIC`` must then be given; otherwise DOX would remove oxygen for the
+  sediment and no carbon would return.
+* Switches, as in Fortran ``modCarbon.f90``:
 
-Q10 GS-rates contract: the per-step DOC->DIC oxidation flux
-``self.doc_dic_oxidation_rate`` (mg-C/L/d) is cached as an instance
-attribute after ``run`` completes. Phase 5.B DOX consumes it as an O2
-sink term (multiplied by ``roc = 32/12``).
+  - ``use_POC`` False: ``poc`` does not change and gives no hydrolysis to DOC.
+  - ``use_DOC`` False: ``doc`` does not change and is not oxidized.
+  - ``use_DIC`` False: ``dic`` does not change.
+  - ``use_DOX`` False: DOC oxidation has no oxygen limit (factor 1).
+  - ``use_POM`` False: no DOC from dissolution of bed POM.
+  - ``use_Algae`` / ``use_Balgae`` False: no terms from those algae.
 
-Forward Euler integrator pattern: rates are 1/d, ``dt_days =
+The DOC->DIC oxidation flux ``self.doc_dic_oxidation_rate`` (mg-C/L/d) is
+stored after ``run``. DOX uses it as an O2 sink, multiplied by
+``roc = 32/12``.
+
+POC and DOC take a Forward Euler step. The exchange of CO2 is its mean over
+the step, so DIC uses the same form: rates are mg-C/L/d, ``dt_days =
 time_step.total_seconds() / 86400``, ``state_new = state +
 rate * dt_days``, then ``clip_negative_state`` with diagnostics, then
 ``set_at_time``.
@@ -92,10 +100,7 @@ DEFAULTS sources: the v3 ``CARBON_DEFAULTS`` dict (``parameters.carbon``)
 holds carbon-specific kinetics; reaeration and sediment-flux parameters
 live in ``parameters.dox`` and ``parameters.global_vars`` respectively.
 The merged DEFAULTS are applied to the instance as ``self.<name>``
-attributes, mirroring the Phase 3.4 N2 composed-defaults pattern.
-
-Per design spec Section 11, this Process is **not** wired into the
-package ``__init__`` here -- registration is Phase 5.5 integration.
+attributes.
 """
 
 from __future__ import annotations
@@ -110,14 +115,34 @@ import xarray as xr
 from clearwater_data.custom_types import ArrayLike
 from clearwater_data.variables import VariableRegistry
 
+from clearwater_modules_v3.parameters.shared import (
+    share_parameters,
+    use_temperature_wind_height,
+)
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+from clearwater_modules_v3.utils.carbonate import (
+    apparent_constants,
+    dic_at_co2,
+    solve_ph,
+    speciation,
+)
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
     clip_negative_state,
     sanitize_rate,
 )
-from clearwater_modules_v3.utils.reaeration import kah_20, kaw_20, ka_tc
+from clearwater_modules_v3.utils.reaeration import (
+    CO2_TO_O2_EXCHANGE,
+    ka_tc,
+    kah_20,
+    kaw_20,
+    mean_exchange_rate,
+    validate_reaeration_options,
+    warn_missing_reaeration_inputs,
+    warn_no_reaeration,
+)
+from clearwater_modules_v3.utils.sediment import SOD_tc
 
 
 if TYPE_CHECKING:
@@ -127,9 +152,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# Stub DOX concentration used when the registry/DOX Process is not yet
-# wired in (Phase 5.A standalone; Phase 5.B DOX is being built
-# concurrently). 8.0 mg/L is a typical surface-water saturation value.
+# DOX concentration used when ``oxygen_dissolved`` is not in the registry.
+# 8.0 mg/L is a typical surface-water saturation value.
 _DOX_FALLBACK_MG_PER_L: float = 8.0
 
 
@@ -151,17 +175,16 @@ def henrys_k_co2(t_water_c: ArrayLike) -> ArrayLike:
 class Carbon(Process):
     """v3 NSM1 Carbon Process (POC, DOC, DIC).
 
-    Forward Euler integrator advances POC, DOC, DIC by ``dt_days =
-    time_step / 86400`` each substep. Negative cells are clipped to zero
+    Each step advances POC and DOC by Forward Euler, and solves the exchange
+    of CO2 together with the other DIC terms. Negative cells are clipped to zero
     via ``clip_negative_state`` with diagnostics on
     ``self.diagnostics``.
 
     Step-scoped rate caches consumed by sibling Processes:
 
-    * ``self.doc_dic_oxidation_rate`` -- mg-C/L/d, consumed by Phase 5.B
-      DOX (sink, multiplied by ``roc``).
-    * ``self.poc_hydrolysis_rate``    -- mg-C/L/d, exposed for diagnostic
-      / future POM coupling symmetry.
+    * ``self.doc_dic_oxidation_rate`` -- mg-C/L/d, read by DOX as a sink
+      (multiplied by ``roc``).
+    * ``self.poc_hydrolysis_rate``    -- mg-C/L/d, a diagnostic.
     """
 
     variables = [
@@ -172,25 +195,40 @@ class Carbon(Process):
         "depth",
     ]
 
+    # Inputs that ``run`` uses when they are in the registry. Without them it
+    # uses the parameter of the same name, 8.0 mg/L for oxygen, the constant
+    # ``FCO2`` instead of alkalinity, or no wind shelter.
+    optional_variables = (
+        "oxygen_dissolved",
+        "alkalinity",
+        "velocity",
+        "flow",
+        "topwidth",
+        "slope",
+        "shear_velocity",
+        "wind_speed",
+        "wind_shelter_coefficient",
+    )
+
     # Class-level v3 defaults. Lazy-loaded on first instantiation; the
     # composed dict pulls from ``parameters.carbon`` (kinetics),
     # ``parameters.dox`` (reaeration menu), ``parameters.global_vars``
     # (POC settling velocity, hydraulic forcings), and
     # ``parameters.algae`` / ``parameters.balgae`` (stoichiometric
     # ratios used in the algal-coupling terms).
-    # Wet/dry masking (C5): the per-cell state(s) this process WRITES, so
-    # Model.__apply_wet_mask masks only outputs on dry cells, never the input
-    # forcings. Mirrors n2/floating_algae/temperature. Persisted in run() via
-    # set_at_time("poc"/"doc"/"dic").
+    # State that ``run`` writes. Cells without water, and cells outside the wet
+    # mask, keep these values; see ``processes/base.py``.
     output_variables = ["poc", "doc", "dic"]
+
+    # Processes whose rates Carbon reads in ``run``. Those in the model must
+    # be listed before Carbon.
+    upstream_processes = ("FloatingAlgae", "BenthicAlgae", "POM", "CBOD")
 
     DEFAULTS: dict[str, float | int | bool] = {}
 
-    # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
-    # surface Carbon exposes via the opportunistic-write loop in
-    # ``run``. Each name maps to a ``self.<name>`` cache attribute set
-    # inside ``_change_with_components`` and matches the inventory in
-    # ``design/clearwater_modules_v3_nsm1_appendix_a_diff.md`` §3.
+    # Diagnostics that ``run`` writes when the same name is in the registry.
+    # Each one is a ``self.<name>`` attribute set in
+    # ``_change_with_components``.
     REGISTRY_DIAGNOSTICS: tuple[str, ...] = (
         "poc_hydrolysis_rate",
         "doc_dic_oxidation_rate",
@@ -222,8 +260,7 @@ class Carbon(Process):
         # selected entries from dox / global_vars / algae / balgae /
         # global_parameters so that Carbon can compute the CO2
         # reaeration term and the algal-coupling terms without requiring
-        # those to be passed in by the user). Phase 5.5 integration may
-        # consolidate via the model-level parameter registry.
+        # those to be passed in by the user).
         if not type(self).DEFAULTS:
             from clearwater_modules_v3.parameters.carbon import (
                 DEFAULTS as CARBON_DEFAULTS,
@@ -256,7 +293,14 @@ class Carbon(Process):
                 "kaw_theta",
                 "hydraulic_reaeration_option",
                 "wind_reaeration_option",
+                "min_reaeration_ka",
                 "min_reaeration_depth",
+                "reaeration_override",
+                "wind_input_height",
+                # Sediment oxygen demand (sediment DIC release term).
+                "SOD_20",
+                "SOD_theta",
+                "KsSOD",
             ):
                 composed[k] = DOX_DEFAULTS[k]
             # POC settling velocity + hydraulic forcings.
@@ -284,17 +328,14 @@ class Carbon(Process):
                 composed[k] = GLOBAL_PARAM_DEFAULTS.get(k, True)
             # Algal stoichiometric ratios for DIC photosynthesis /
             # respiration coupling. v3 derives ``rca = AWc / AWa`` and
-            # ``rcb = BWc / BWd`` at run time per the Phase 9.B audit
-            # (Fortran ``modAlgae.f90`` / ``modBenthicAlgae.f90`` use the
-            # same identities); the raw weights ``AWc`` / ``BWc`` are
-            # composed here so the user can override either the raw
-            # weights or the derived ratio knobs.
+            # ``rcb = BWc / BWd`` at run time, as in Fortran
+            # ``modAlgae.f90`` / ``modBenthicAlgae.f90``.
             composed["AWc"] = ALGAE_DEFAULTS["AWc"]   # mg-C raw weight
             composed["AWa"] = ALGAE_DEFAULTS["AWa"]   # ug-Chla per algal unit
             composed["BWc"] = BALGAE_DEFAULTS["BWc"]  # mg-C / g-D raw weight
             composed["BWd"] = BALGAE_DEFAULTS["BWd"]  # mg-D / g-D dry-weight
-            # Sediment release flux placeholder (g-C/m^2/d). Defaults to
-            # zero; user can opt in via ``parameters={"JDIC": ...}``.
+            # Sediment DIC release (g-C/m^2/d), used when use_SedFlux
+            # is True.
             composed["JDIC"] = 0.0
             # Benthic-area fraction (used in the BenthicAlgae DIC
             # coupling term). v2 BenthicAlgae stores this as ``Fb``.
@@ -303,6 +344,7 @@ class Carbon(Process):
 
         # Merge user overrides over the composed defaults.
         user_params = parameters or {}
+        self.user_parameters = dict(user_params)
         unknown_keys = set(user_params) - set(self.DEFAULTS)
         for key in sorted(unknown_keys):
             logger.warning(
@@ -314,13 +356,33 @@ class Carbon(Process):
         merged = {**self.DEFAULTS, **user_params}
         for k, v in merged.items():
             setattr(self, k, v)
+        validate_reaeration_options(
+            "Carbon",
+            self.hydraulic_reaeration_option,
+            self.wind_reaeration_option,
+        )
+        if self.use_SedFlux and "JDIC" not in user_params:
+            raise ValueError(
+                "Carbon: use_SedFlux is True, so the release of DIC from the "
+                "sediment is the parameter JDIC (g-C/m2/d), which is not "
+                "given. Set JDIC, or set use_SedFlux to False to compute the "
+                "release from the sediment oxygen demand."
+            )
 
-        # Step-scoped rate caches consumed by sibling Processes
-        # (Q10 GS-rates contract). doc_dic_oxidation_rate is the sink
-        # term Phase 5.B DOX adds to its O2 integrator after multiplying
-        # by ``roc = 32/12 mg-O2/mg-C``.
+        # Rates of the current step. DOX multiplies
+        # ``doc_dic_oxidation_rate`` by ``roc = 32/12 mg-O2/mg-C`` and uses
+        # it as a sink.
         self.doc_dic_oxidation_rate: ArrayLike = 0.0
         self.poc_hydrolysis_rate: ArrayLike = 0.0
+
+        # Carbon added by the clip at zero DIC (mg-C/L/d).
+        self.dic_clip_source_rate: ArrayLike = 0.0
+        self._warned_dic_clip: bool = False
+
+        # Last pH from the free CO2 calculation, used for any cell where
+        # the solver does not converge.
+        self._prev_ph: ArrayLike | None = None
+        self._warned_constant_fco2: bool = False
 
         # Diagnostics handle: a fresh v3 ``Diagnostics`` until
         # ``init_process`` overrides with the v3 Model's run-level
@@ -328,7 +390,7 @@ class Carbon(Process):
         self.diagnostics: Diagnostics = Diagnostics()
 
         # Coupling flags. Defaulted False so ``run`` works without an
-        # explicit ``init_process`` call (e.g. Tier 1 unit tests).
+        # explicit ``init_process`` call.
         self.use_floating_algae: bool = False
         self.use_benthic_algae: bool = False
         self.use_pom: bool = False
@@ -358,6 +420,7 @@ class Carbon(Process):
         # ``hasattr/has_process`` so absent sibling Processes degrade to
         # zero source/sink contributions in ``run``.
         if hasattr(model, "has_process"):
+            share_parameters(model)
             self.use_floating_algae = model.has_process("FloatingAlgae")
             self.use_benthic_algae = model.has_process("BenthicAlgae")
             self.use_pom = model.has_process("POM")
@@ -374,58 +437,29 @@ class Carbon(Process):
             if self.use_cbod:
                 self.cbod_process = model.get_process("CBOD")
 
-            # Phase H-8 (2026-05-21): adopt Temperature's
-            # wind_input_height for the kaw_20 (CO2 atmospheric
-            # exchange) call. See DOX.init_process for the full
-            # rationale.
-            self.wind_input_height = 2.0
-            if model.has_process("Temperature"):
-                temperature_process = model.get_process("Temperature")
-                self.wind_input_height = float(
-                    getattr(temperature_process, "wind_input_height", 2.0)
-                )
+            use_temperature_wind_height(self, model)
 
     def run(self, time: datetime, registry: VariableRegistry) -> None:
-        """Advance POC, DOC, DIC by one substep using Forward Euler.
+        """Advance POC, DOC and DIC by one time step.
 
-        Pattern-alignment spec §3 patterns A–J: reads forcings at top
-        (A); delegates rate composition to ``_change_with_components``
-        (B); applies Forward Euler with unconditional clip-with-log (C,
-        D); persists primary outputs (E); caches step-scoped rates on
-        ``self.<name>`` (F); opportunistically writes diagnostics (G).
-
-        (The Phase-10 ``_change_legacy_inline`` shadow method and its
-        ``test_carbon_helper_vs_inline.py`` parity test were removed once
-        the helper refactor was settled; the coupled-demo bit-identical
-        baseline parity test is the standing regression guard.)
+        Reads the states and forcings and computes the rates. POC and DOC take
+        a Forward Euler step. DIC uses the mean CO2 exchange over the step
+        (``_co2_exchange``). Negative results are set to zero and logged. Rates
+        that other processes read are stored on ``self``, and any diagnostic
+        name present in the registry is updated.
         """
-        # --- State reads (pattern A) ---
+        # --- State reads ---
         poc = registry.get_at_time("poc", time)
         doc = registry.get_at_time("doc", time)
         dic = registry.get_at_time("dic", time)
         t_water_c = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
 
-        # DOX coupling: prefer the registry (Phase 5.B DOX persists its
-        # state under ``oxygen_dissolved``), then probe a hypothetical
-        # ``self.dox`` cache (not present on Phase 5.B DOX as of writing,
-        # but probed for forward compatibility), then fall back to the
-        # 8.0 mg/L stub. The stub serves Phase 5.A standalone tests
-        # where neither DOX nor the registry has the variable.
-        if self.use_dox and self.dox_process is not None:
-            cached_dox = getattr(self.dox_process, "dox", None)
-            if cached_dox is not None:
-                dox = cached_dox
-            else:
-                dox = _dox_from_registry(registry, time, poc)
-        else:
-            dox = _dox_from_registry(registry, time, poc)
+        # Oxygen at the start of the step, or 8.0 mg/L when the model has none.
+        dox = _dox_from_registry(registry, time, poc)
 
-        # Phase G-3 (2026-05-21): read hydraulic + wind forcings from
-        # registry when present, falling back to constructor-time
-        # scalars. See DOX.run for the rationale. Prior to G-3,
-        # Carbon's CO2 atmospheric exchange was computed against frozen
-        # constructor defaults regardless of registry forcing.
+        # Hydraulic and wind forcings come from the registry when present,
+        # and from the constructor values otherwise.
         wind_speed = (
             registry.get_at_time("wind_speed", time)
             if "wind_speed" in registry else self.wind_speed
@@ -459,7 +493,14 @@ class Carbon(Process):
             if "shear_velocity" in registry else self.shear_velocity
         )
 
-        # --- Fused rate composition (pattern B) ---
+        warn_missing_reaeration_inputs(self, registry)
+        alkalinity = (
+            registry.get_at_time("alkalinity", time)
+            if "alkalinity" in registry and "FCO2" not in self.user_parameters
+            else None
+        )
+
+        # --- Fused rate composition ---
         d_poc, d_doc, d_dic, components = self._change_with_components(
             poc=poc,
             doc=doc,
@@ -467,6 +508,9 @@ class Carbon(Process):
             t_water_c=t_water_c,
             depth=depth,
             dox=dox,
+            free_co2_fraction=self._free_co2_fraction(
+                registry, time, dic, t_water_c
+            ),
             wind_speed=wind_speed,
             velocity=velocity,
             flow=flow,
@@ -474,34 +518,35 @@ class Carbon(Process):
             slope=slope,
             shear_velocity=shear_velocity,
             wind_shelter=wind_shelter,
+            alkalinity=alkalinity,
         )
 
-        # --- Cache step-scoped rates on ``self.<name>`` (pattern F) ---
-        # Names match the REGISTRY_DIAGNOSTICS tuple and the spec §4
-        # inventory. Preserved attribute names: ``doc_dic_oxidation_rate``
-        # and ``poc_hydrolysis_rate`` were already published by Carbon
-        # for DOX consumption; do not rename.
+        # --- Cache step-scoped rates on ``self.<name>`` ---
+        # Names match REGISTRY_DIAGNOSTICS. DOX reads
+        # ``doc_dic_oxidation_rate`` by name.
         for name in self.REGISTRY_DIAGNOSTICS:
             setattr(self, name, components[name])
 
-        # --- Forward Euler in days (pattern C) ---
+        # --- New states ---
         dt_days = self.time_step.total_seconds() / 86400.0
         poc_new = poc + d_poc * dt_days
         doc_new = doc + d_doc * dt_days
         dic_new = dic + d_dic * dt_days
 
-        # --- Clip-with-log per the resolved Q7 contract (pattern D) ---
+        # --- Set negative values to zero and log them ---
         poc_new = clip_negative_state(poc_new, "poc", self.diagnostics)
         doc_new = clip_negative_state(doc_new, "doc", self.diagnostics)
+        dic_unclipped = dic_new
         dic_new = clip_negative_state(dic_new, "dic", self.diagnostics)
+        self._record_dic_clip(dic_new - dic_unclipped, dt_days)
 
-        # --- Persist primary outputs (pattern E) ---
+        # --- Persist primary outputs ---
         registry.set_at_time("poc", time, poc_new)
         registry.set_at_time("doc", time, doc_new)
         registry.set_at_time("dic", time, dic_new)
 
-        # --- Opportunistic diagnostic registry writes (pattern G) ---
-        # Each Appendix-A name is written ONLY if the user has
+        # --- Opportunistic diagnostic registry writes ---
+        # Each name is written ONLY if the user has
         # pre-registered it. Zero cost when not subscribed; lets
         # calibration / validation runs subscribe to any subset.
         for name in self.REGISTRY_DIAGNOSTICS:
@@ -521,6 +566,7 @@ class Carbon(Process):
         t_water_c: ArrayLike,
         depth: ArrayLike,
         dox: ArrayLike,
+        free_co2_fraction: ArrayLike | None = None,
         wind_speed: ArrayLike | None = None,
         velocity: ArrayLike | None = None,
         flow: ArrayLike | None = None,
@@ -528,21 +574,14 @@ class Carbon(Process):
         slope: ArrayLike | None = None,
         shear_velocity: ArrayLike | None = None,
         wind_shelter: ArrayLike | float = 1.0,
+        alkalinity: ArrayLike | None = None,
     ) -> tuple[ArrayLike, ArrayLike, ArrayLike, dict]:
         """Compute ``(d_poc, d_doc, d_dic, components)``.
 
-        Code-motion-only refactor of ``run``'s former inline composition
-        (§11.6): operand order, intermediate names, and arithmetic are
-        preserved verbatim from the pre-refactor body. The ``components``
-        dict is populated from the same intermediates the integrator
-        consumes (no recomputation).
-
-        Phase 2 pattern-alignment spec §6 deliverable. The companion
-        ``_change_legacy_inline`` shadow and its
-        ``test_carbon_helper_vs_inline.py`` parity test were removed once
-        the helper refactor was settled and proven bit-identical; the
-        standing regression guard is the coupled-demo bit-identical
-        baseline parity test (``test_coupled_demo_parity.py``).
+        The ``components`` dict holds the same terms that make up the net
+        rates. ``alkalinity`` (mg-CaCO3/L) is given when
+        ``free_co2_fraction`` was computed from it, and is None when that
+        fraction is a constant.
         """
         # --- Temperature-corrected rate constants (Arrhenius / van't Hoff) ---
         kpoc_tc_value = arrhenius_correction(
@@ -555,22 +594,19 @@ class Carbon(Process):
         # --- DOX-Monod attenuation (DOC -> DIC oxidation only) ---
         # Per Fortran ``modCarbon.f90:198`` and v1 ``processes.py:2629``,
         # DOC oxidation uses ``DOX / (KsOxmc + DOX)`` Monod attenuation.
-        # POC hydrolysis is *not* attenuated by DOX in either reference;
-        # earlier v3 applied the same factor to POC hydrolysis but Phase
-        # 9.B audit removed that factor for parity.
-        dox_attenuation = dox / (self.KsOxmc + dox)
+        # POC hydrolysis does not depend on DOX in either reference.
+        # Without oxygen in the model there is no limit.
+        dox_attenuation = dox / (self.KsOxmc + dox) if self.use_DOX else 1.0
 
-        # --- Stoichiometric C-to-Chla / C-to-D ratios derived from raw
-        # weights (Phase 9.B audit fix; Fortran ``modAlgae.f90`` and v1
-        # ``processes.py`` derive these the same way). Cached once so the
-        # arithmetic below stays in mg-C/L/d cleanly. ---
+        # --- C:Chla and C:dry-weight ratios from the raw weights, as in
+        # Fortran ``modAlgae.f90`` and v1 ``processes.py``. ---
         rca = self.AWc / self.AWa     # mg-C / ug-Chla
         rcb = self.BWc / self.BWd     # mg-C / mg-D
 
         # --- POC kinetic terms (mg-C/L/d) ---
         # POC hydrolysis: pure first-order (no DOX-Monod), per Fortran
         # and v1.
-        poc_hydrolysis = kpoc_tc_value * poc
+        poc_hydrolysis = kpoc_tc_value * poc * bool(self.use_POC)
         poc_settling = self.vsoc / depth * poc
         poc_algal_mortality = self._poc_algal_mortality(poc)
         poc_balgae_mortality = self._poc_balgae_mortality(depth, poc)
@@ -583,19 +619,18 @@ class Carbon(Process):
         )
 
         # --- DOC kinetic terms (mg-C/L/d) ---
-        doc_oxidation = kdoc_tc_value * doc * dox_attenuation
+        doc_oxidation = (
+            kdoc_tc_value * doc * dox_attenuation * bool(self.use_DOC)
+        )
         doc_algal_mortality = self._doc_algal_mortality(doc)
         doc_balgae_mortality = self._doc_balgae_mortality(depth, doc)
-        # POM dissolution -> DOC source (mg-C/L_water/d). The cache
+        # POM dissolution -> DOC source (mg-C/L_water/d). Zero unless
+        # POM was built with ``pom_dissolution_to_doc=True``. The cache
         # ``pom_doc_source_rate`` on POM Process is in water-column
         # volumetric mg-C/L/d, with ``fcom`` (mg-C/mg-D) and ``h2/depth``
-        # (sediment->water-column volume) already applied -- consumer-
-        # ready for direct addition to dDOC/dt. Without those factors
-        # the v3 implementation produces a closed-system C conservation
-        # leak proportional to ``(1 - fcom * h2 / depth)`` per dissolved
-        # mg-D of POM (about 25x overcount at default depth=1 m / h2=0.1
-        # m / fcom=0.4). Defaults to 0 when POM is absent.
-        if self.use_pom and self.pom_process is not None:
+        # (sediment->water-column volume) already applied, so it is added
+        # directly to dDOC/dt. Defaults to 0 when POM is absent.
+        if self.use_pom and self.use_POM and self.pom_process is not None:
             pom_doc_source = getattr(
                 self.pom_process, "pom_doc_source_rate", 0
             )
@@ -611,21 +646,11 @@ class Carbon(Process):
         )
 
         # --- DIC kinetic terms (mg-C/L/d) ---
-        # Phase 9.E DIC unit reconciliation: the v3 (and v1) DIC budget
-        # previously inherited Fortran ``modCarbon.f90:268``'s
-        # ``/ 12000.0`` divisions on every explicit-formula term, which
-        # produces a rate in mol-C/L/d. v1 and v3 store DIC as mg-C/L
-        # (matches Fortran's labeling at ``modMain.f90:301``: "mg-C/L"),
-        # so the mol-C/L/d rates were implicitly being added to a
-        # mg-C/L state -- a 12000x scaling error that effectively froze
-        # DIC dynamics. Phase 9.E removes the ``/ 12000.0`` from every
-        # explicit-formula DIC source/sink and converts the Henry's-law
-        # atmospheric-equilibrium term from mol-C/L to mg-C/L by
-        # multiplying by ``MG_C_PER_MOL_C = 12 g/mol * 1000 mg/g =
-        # 12000``. After the fix every dDIC/dt term is in mg-C/L/d,
-        # consistent with the mg-C/L state. This is a v3 correction
-        # over Fortran/v1; see ``parameter_defaults_corrections.md``
-        # Section 1.11 (Phase 9.E DIC unit reconciliation).
+        # DIC is stored in mg-C/L, and every term below is in mg-C/L/d.
+        # Fortran ``modCarbon.f90:268`` divides these terms by 12000, which
+        # gives mol-C/L/d. The Henry's-law term is converted from mol-C/L to
+        # mg-C/L with ``MG_C_PER_MOL_C = 12 g/mol * 1000 mg/g = 12000``. See
+        # ``parameter_defaults_corrections.md`` Section 1.11.
         MG_C_PER_MOL_C = 12000.0  # 12 g-C/mol * 1000 mg-C/g = mg-C per mol-C
 
         # CO2 atmospheric reaeration: 0.923 * ka_tc * ([CO2*]_eq - [CO2]).
@@ -633,12 +658,9 @@ class Carbon(Process):
         # ``KH * pCO2 / 1e6`` is in mol-C/L; multiply by MG_C_PER_MOL_C
         # to convert to mg-C/L for unit consistency with ``FCO2 * DIC``
         # (both terms now mg-C/L; resulting rate mg-C/L/d).
-        # Forward ALL registry forcings to the reaeration coefficient: the
-        # wind path (wind_speed + wind_shelter) and the hydraulic path
-        # (velocity/flow/topwidth/slope/shear_velocity). Previously only
-        # depth reached _ka_tc, so Carbon's CO2 reaeration used constructor-
-        # scalar velocity/flow even in a coupled run (a latent Phase-G-3 gap);
-        # it now uses the same registry forcings DOX/N2 use.
+        # The reaeration coefficient gets all registry forcings: wind
+        # (wind_speed, wind_shelter) and hydraulics (velocity, flow,
+        # topwidth, slope, shear_velocity).
         ka_tc_value = self._ka_tc(
             t_water_c, depth,
             wind_speed=wind_speed, wind_shelter=wind_shelter,
@@ -646,17 +668,16 @@ class Carbon(Process):
             slope=slope, shear_velocity=shear_velocity,
         )
         kh_co2 = henrys_k_co2(t_water_c)
-        co2_reaeration = (
-            0.923 * ka_tc_value
-            * (kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C - self.FCO2 * dic)
-        )
+        if free_co2_fraction is None:
+            free_co2_fraction = self.FCO2
+        if self.min_reaeration_ka > 0.0:
+            ka_tc_value = np.maximum(ka_tc_value, self.min_reaeration_ka)
+        warn_no_reaeration(self, ka_tc_value, depth)
 
         # Algal photosynthesis / respiration -> DIC source/sink.
         # Floating algae: rates are stored as ug-Chla/L/d on the
         # FloatingAlgae Process; ``rca = AWc / AWa`` is mg-C per
-        # ug-Chla. Product is mg-C/L/d directly (no further unit
-        # conversion needed; Phase 9.E removed the ``/ 12000`` from
-        # this term).
+        # ug-Chla, so the product is in mg-C/L/d.
         algae_growth = self._floating_algae_growth_rate()
         algae_respiration = self._floating_algae_respiration_rate()
         dic_algal_resp = algae_respiration * rca
@@ -665,26 +686,26 @@ class Carbon(Process):
         # Benthic algae: rates are g-D/m^2/d on the BenthicAlgae
         # Process; ``rcb = BWc / BWd`` is mg-C per mg-D = g-C/g-D.
         # ``rcb * balgae * Fb / depth``: g-C/m^2/d / m = g-C/m^3/d =
-        # mg-C/L/d directly. Phase 9.E removed the ``/ 12000``.
+        # mg-C/L/d.
         balgae_growth = self._benthic_algae_growth_rate()
         balgae_respiration = self._benthic_algae_respiration_rate()
         dic_balgae_resp = balgae_respiration * rcb * self.Fb / depth
         dic_balgae_photo = balgae_growth * rcb * self.Fb / depth
 
-        # Sediment release: ``JDIC`` is g-C/m^2/d. ``JDIC / depth``:
-        # g-C/m^3/d = mg-C/L/d directly (1 g/m^3 = 1 mg/L). Phase 9.E
-        # removed the ``/ 12000`` from this term.
+        # Sediment release (mg-C/L/d). ``JDIC`` is g-C/m^2/d, and
+        # g-C/m^2/d / m = mg-C/L/d. Without a sediment flux model, the
+        # oxygen used by SOD returns ``1 / roc`` mg-C per mg-O2, as in
+        # Fortran ``modCarbon.f90:240-244`` (which divides by 12000
+        # because it writes the rate in mol-C/L/d).
         if self.use_SedFlux:
             dic_sed_release = self.JDIC / depth
         else:
-            dic_sed_release = 0.0
+            dic_sed_release = self._sod_flux(t_water_c, depth, dox) / self.roc
 
         # CBOD oxidation -> DIC source. Per Fortran
         # ``modCarbon.f90:262-266`` and v1 ``processes.py:2793-2814``.
         # ``cbod_oxidation_rate`` is mg-O2/L/d; dividing by ``roc =
-        # 32/12 g-O2/g-C`` gives mg-C/L/d directly. Phase 9.E removed
-        # the ``/ 12000``. (Phase 9.B audit C3 added the missing source
-        # term itself; Phase 9.E corrects its unit scaling.)
+        # 32/12 g-O2/g-C`` gives mg-C/L/d.
         if self.use_cbod and self.cbod_process is not None:
             cbod_ox_rate = getattr(
                 self.cbod_process, "cbod_oxidation_rate", 0
@@ -695,9 +716,8 @@ class Carbon(Process):
         else:
             dic_cbod_oxidation = 0.0
 
-        d_dic = (
+        dic_source = (
             doc_oxidation
-            + co2_reaeration
             + dic_algal_resp
             - dic_algal_photo
             + dic_balgae_resp
@@ -705,23 +725,44 @@ class Carbon(Process):
             + dic_cbod_oxidation
             + dic_sed_release
         )
+        dt_days = self.time_step.total_seconds() / 86400.0
+        co2_reaeration = self._co2_exchange(
+            CO2_TO_O2_EXCHANGE * ka_tc_value,
+            kh_co2 * self.pCO2 / 1.0e6 * MG_C_PER_MOL_C,
+            free_co2_fraction,
+            dic,
+            dic_source,
+            t_water_c,
+            alkalinity,
+            dt_days,
+        )
+        d_dic = dic_source + co2_reaeration
 
         # --- NaN guards on the rates (mirrors Nitrogen) ---
-        d_poc = sanitize_rate(d_poc)
-        d_doc = sanitize_rate(d_doc)
+        # A state that is switched off does not change.
+        d_poc = sanitize_rate(d_poc) * bool(self.use_POC)
+        d_doc = sanitize_rate(d_doc) * bool(self.use_DOC)
         d_dic = sanitize_rate(d_dic)
 
-        # --- Components dict (pattern G + F single source of truth) ---
-        # Each name matches REGISTRY_DIAGNOSTICS and the spec §4
-        # inventory. Preserved attribute names ``doc_dic_oxidation_rate``
-        # and ``poc_hydrolysis_rate`` carry the same sanitize_rate
-        # treatment as in the pre-refactor code so DOX (sibling consumer)
-        # reads identical values.
-        #
-        # Sanitize NaN at the cache source: a NaN here propagates via
-        # DOX's rate sum and zeroes the entire cell's DOX rate, freezing
-        # the cell at IC. When DOC/POC are 0 the contribution is 0
-        # regardless.
+        # --- Limit on CO2 loss to the air ---
+        # The algae processes limit their uptake to the DIC present, and the
+        # other terms add DIC. CO2 loss can therefore not exceed the rest of
+        # the DIC in this step. The small remainder keeps round-off from
+        # making DIC negative.
+        shortfall = 1.0e-9 * dic - (dic + d_dic * dt_days)
+        reduce = (shortfall > 0.0) & (co2_reaeration < 0.0)
+        if np.any(np.asarray(reduce)):
+            excess = np.minimum(shortfall / dt_days, -co2_reaeration)
+            co2_reaeration = xr.where(
+                reduce, co2_reaeration + excess, co2_reaeration
+            )
+            d_dic = xr.where(reduce, d_dic + excess, d_dic)
+        d_dic = d_dic * bool(self.use_DIC)
+
+        # --- Components dict ---
+        # Names match REGISTRY_DIAGNOSTICS. NaN is replaced here because a
+        # NaN would spread through DOX's rate sum and set the whole DOX rate
+        # of that cell to zero. When DOC or POC is 0 the contribution is 0.
         components = {
             "poc_hydrolysis_rate": sanitize_rate(poc_hydrolysis),
             "doc_dic_oxidation_rate": sanitize_rate(doc_oxidation),
@@ -733,11 +774,155 @@ class Carbon(Process):
             "carbon_balgae_photo_rate": sanitize_rate(dic_balgae_photo),
             "carbon_cbod_oxidation_rate": sanitize_rate(dic_cbod_oxidation),
         }
+        if not self.use_DIC:
+            # The remaining terms act on DIC only, which does not change.
+            for name in self.REGISTRY_DIAGNOSTICS:
+                if name not in ("poc_hydrolysis_rate", "doc_dic_oxidation_rate"):
+                    components[name] = components[name] * 0.0
 
         return d_poc, d_doc, d_dic, components
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _record_dic_clip(self, added: ArrayLike, dt_days: float) -> None:
+        """Store the carbon added by the zero clip and warn the first time.
+
+        Algal uptake and CO2 loss are limited to the DIC present, so the clip
+        acts only if another term removes too much DIC, such as a negative
+        ``JDIC``. It then adds ``added`` (mg-C/L) that no other state
+        supplied, and ``dic_clip_source_rate`` (mg-C/L/d) reports it.
+        """
+        self.dic_clip_source_rate = sanitize_rate(added / dt_days)
+        if not self._warned_dic_clip and np.any(
+            np.asarray(self.dic_clip_source_rate) > 0.0
+        ):
+            logger.warning(
+                "Carbon: more DIC was removed than was present, and DIC was "
+                "set to zero, which adds carbon. See dic_clip_source_rate. "
+                "Check JDIC and the time steps of the processes."
+            )
+            self._warned_dic_clip = True
+
+    def _co2_exchange(
+        self,
+        k: ArrayLike,
+        co2_sat: ArrayLike,
+        free_co2_fraction: ArrayLike,
+        dic: ArrayLike,
+        source: ArrayLike,
+        t_water_c: ArrayLike,
+        alkalinity: ArrayLike | None,
+        dt_days: float,
+    ) -> ArrayLike:
+        """Mean rate of CO2 exchange with the air over the step (mg-C/L/d).
+
+        ``dDIC/dt = k * (co2_sat - f * DIC) + S``, where ``S`` is the sum of
+        the other DIC terms and ``f`` is the free CO2 fraction at the start of
+        the step. For that ``f`` and a constant ``S`` the exact solution over
+        the step is used (``mean_exchange_rate``).
+
+        When ``f`` comes from alkalinity it changes as DIC changes. DIC then
+        goes to the value at which free CO2 is ``co2_sat + S / k`` at the
+        present alkalinity, and the total change is limited to that value.
+        It is computed only when a cell could reach it. The total change is
+        ``gain * (co2_sat + S / k - f * DIC)``, and DIC must change by at
+        least the difference in CO2, so a ``gain`` of 1 or less cannot pass
+        it. If ``co2_sat + S / k`` is negative, the value is 0. The exchange is
+        never above ``k * co2_sat``, its rate at zero DIC.
+
+        Args:
+            k | 1/d | exchange coefficient of CO2.
+            co2_sat | mg-C/L | CO2 in equilibrium with the air.
+            free_co2_fraction | unitless | CO2 / DIC at the start of the step.
+            dic | mg-C/L | DIC at the start of the step.
+            source | mg-C/L/d | sum of the other DIC terms.
+            t_water_c | deg C | water temperature.
+            alkalinity | mg-CaCO3/L | None when the fraction is a constant.
+            dt_days | d | time step.
+
+        Returns:
+            mg-C/L/d | positive into the water.
+        """
+        rate = mean_exchange_rate(
+            k, co2_sat, dic, source, dt_days, free_co2_fraction
+        )
+        if alkalinity is None:
+            return rate
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x = k * free_co2_fraction * dt_days
+            gain = xr.where(x > 0.0, -np.expm1(-x) / x, 1.0) * k * dt_days
+            co2_end = co2_sat + source / k
+        can_pass = ((gain > 1.0) | (co2_end < 0.0)) & (k > 0.0) & np.isfinite(k)
+        if not np.any(np.asarray(can_pass)):
+            return rate
+        kw, k1, k2 = apparent_constants(t_water_c)
+        co2_end = xr.where(can_pass, np.maximum(co2_end, 0.0), co2_sat)
+        to_end = (
+            dic_at_co2(co2_end, alkalinity, kw, k1, k2) - dic
+        ) / dt_days
+        net = rate + source
+        limited = xr.where(
+            to_end > 0.0,
+            np.clip(net, 0.0, np.maximum(to_end, 0.0)),
+            np.clip(net, np.minimum(to_end, 0.0), 0.0),
+        )
+        limited = np.minimum(limited - source, k * co2_sat)
+        return xr.where(can_pass, limited, rate)
+
+    def _free_co2_fraction(
+        self,
+        registry: VariableRegistry,
+        time: datetime,
+        dic: ArrayLike,
+        t_water_c: ArrayLike,
+    ) -> ArrayLike:
+        """Fraction of DIC present as free CO2 (unitless).
+
+        Solves the carbonate equilibrium for pH from alkalinity
+        (mg-CaCO3/L), DIC (mg-C/L) and water temperature (deg C) at zero
+        ionic strength, then returns ``[CO2*] / DIC``. A user value of
+        ``FCO2`` takes precedence and is returned unchanged.
+        """
+        if "FCO2" in self.user_parameters:
+            return self.FCO2
+        if "alkalinity" not in registry:
+            if not self._warned_constant_fco2:
+                logger.warning(
+                    "Carbon: no 'alkalinity' in the registry, so the free CO2 "
+                    "fraction is the constant FCO2 = %s. If that is above "
+                    "the true fraction, too much DIC is lost to the air. "
+                    "Add the Alkalinity process or set FCO2.",
+                    self.FCO2,
+                )
+                self._warned_constant_fco2 = True
+            return self.FCO2
+
+        alkalinity = registry.get_at_time("alkalinity", time)
+        kw, k1, k2 = apparent_constants(t_water_c)
+        ph, _ = solve_ph(alkalinity, dic, kw, k1, k2, prev_ph=self._prev_ph)
+        self._prev_ph = ph
+        return speciation(ph, 1.0, k1, k2)[0]
+
+    def _sod_flux(
+        self,
+        t_water_c: ArrayLike,
+        depth: ArrayLike,
+        dox: ArrayLike,
+    ) -> ArrayLike:
+        """Oxygen used by the sediment oxygen demand (mg-O2/L/d).
+
+        Returns the DOX process's own flux when that process is in the
+        model. Carbon runs before DOX in each step, so both use the oxygen
+        value from the start of the step. Without a DOX process the flux is
+        ``SOD_tc / depth`` with no oxygen limit, as in Fortran
+        ``modGlobalParam.f90:249-256`` when ``use_DOX`` is off.
+        """
+        if self.use_dox and self.dox_process is not None:
+            return self.dox_process._sod_flux(t_water_c, depth, dox)
+        return SOD_tc(self.SOD_20, self.SOD_theta, t_water_c) / depth
 
     def _ka_tc(
         self,
@@ -754,24 +939,9 @@ class Carbon(Process):
     ) -> ArrayLike:
         """Effective reaeration coefficient (1/d), temperature-corrected.
 
-        Uses the same hydraulic + wind reaeration menu as DOX/N2. The
-        ``kah_20`` and ``kaw_20`` utilities wrap ``np.select`` outputs in
-        bare ``xr.DataArray`` constructors that produce a ``dim_0``
-        anonymous axis rather than preserving the ``depth`` dim. To keep
-        the downstream rate arithmetic in the proper per-cell shape, we
-        re-wrap the combined ``ka_tc`` result with ``depth``'s dims if
-        the value count matches; otherwise we fall through to scalar
-        broadcasting.
-
-        Phase J+1 (Corvallis 2026-05-23): the six hydraulic/wind-state
-        kwargs were missing from this signature (carbon.py only) while
-        the Phase G-3 kwarg-to-self fallback body referenced them as
-        locals, producing ``UnboundLocalError``. Sibling helpers in
-        ``n2.py:_change_with_components`` and ``dox.py:_ka_tc`` carry
-        the same six kwargs in their signatures; restored here for
-        parity.
+        Uses the same hydraulic and wind formulas as DOX and N2.
         """
-        # Phase G-3 kwarg-to-self fallback.
+        # An argument that is None uses the constructor value.
         if wind_speed is None:
             wind_speed = self.wind_speed
         if velocity is None:
@@ -836,8 +1006,8 @@ class Carbon(Process):
     def _poc_algal_mortality(self, poc: ArrayLike) -> ArrayLike:
         """Floating algal mortality routed to POC (mg-C/L/d).
 
-        Reads the cache ``algal_poc_from_mortality_rate`` populated by
-        the Phase 2.A FloatingAlgae Process (``f_pocp * rca * ap_death``).
+        Reads ``algal_poc_from_mortality_rate`` set by FloatingAlgae
+        (``f_pocp * rca * ap_death``).
         """
         if not (self.use_floating_algae and self.use_Algae):
             return _zeros_like(poc)
@@ -852,8 +1022,7 @@ class Carbon(Process):
     def _doc_algal_mortality(self, doc: ArrayLike) -> ArrayLike:
         """Floating algal mortality routed to DOC (mg-C/L/d).
 
-        Reads the cache ``algal_doc_from_mortality_rate`` populated by
-        the Phase 2.A FloatingAlgae Process
+        Reads ``algal_doc_from_mortality_rate`` set by FloatingAlgae
         (``(1 - f_pocp) * rca * ap_death``).
         """
         if not (self.use_floating_algae and self.use_Algae):
@@ -891,8 +1060,7 @@ class Carbon(Process):
     ) -> ArrayLike:
         """Benthic algal mortality routed to POC (mg-C/L/d).
 
-        Reads the cache ``balgae_poc_from_mortality_rate`` populated by
-        the Phase 2.A BenthicAlgae Process
+        Reads ``balgae_poc_from_mortality_rate`` set by BenthicAlgae
         (``f_pocb * rcb * (kdb_tc * Ab * Fb * Fw) / depth``).
         """
         if not (self.use_benthic_algae and self.use_Balgae):
@@ -910,8 +1078,7 @@ class Carbon(Process):
     ) -> ArrayLike:
         """Benthic algal mortality routed to DOC (mg-C/L/d).
 
-        Reads the cache ``balgae_doc_from_mortality_rate`` populated by
-        the Phase 2.A BenthicAlgae Process.
+        Reads ``balgae_doc_from_mortality_rate`` set by BenthicAlgae.
         """
         if not (self.use_benthic_algae and self.use_Balgae):
             return _zeros_like(doc)
@@ -934,11 +1101,9 @@ def _dox_from_registry(
     time: datetime,
     template: ArrayLike,
 ) -> ArrayLike:
-    """Read DOX from the registry; fall back to a constant stub.
+    """Read DOX from the registry; use a constant when it is absent.
 
-    Phase 5.A standalone fallback used when the DOX Process is absent
-    AND ``oxygen_dissolved`` is not in the registry. 8.0 mg/L is a
-    typical surface-water saturation value.
+    The constant 8.0 mg/L is a typical surface-water saturation value.
     """
     if "oxygen_dissolved" in registry:
         return registry.get_at_time("oxygen_dissolved", time)

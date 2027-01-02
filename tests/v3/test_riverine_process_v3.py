@@ -5,14 +5,12 @@ plan (``plan02_2x1`` in the ClearWater-riverine repo) with the five NSM
 constituents (Ap/NH4/NO3/TIP/DOX) and drive the modules bridge against
 the resulting transport mesh -- no stub ``riverine_instance``/``MeshView``.
 
-Covers the chunk-safe re-bridge added in the riverine MeshView-compat
-change (``design/clearwater_modules_v3_riverine_process_meshview_compat.md``):
+Covers the re-bridge after a chunk load and the use of ``MeshView``:
 
-- MeshView item access (``mesh["Ap"]``) replaces attribute access.
-- The constituent gate is widened: no ``has_process("FloatingAlgae")``
-  guard; present constituents bridge unconditionally.
-- The inorganic-P name is reconciled to ``tip`` (was
-  ``phosphorus_total_inorganic``).
+- The mesh is read by item (``mesh["Ap"]``).
+- Every constituent in the mesh is bridged, whether or not a process such as
+  ``FloatingAlgae`` is in the model.
+- Inorganic P is registered as ``tip``, not ``phosphorus_total_inorganic``.
 - ``depth`` is bridged from ``mesh["coupling_depth"]`` (the resolved cell
   mean water-column depth, a length), not ``wetted_surface_area`` (area).
   ``init_process`` first calls
@@ -27,9 +25,7 @@ xarray; the riverine pixi ``dev`` env has a working one, and PYTHONPATH
 adds the modules source so no install is needed). Run from the modules
 repo dir::
 
-    PYTHONPATH=/Users/todd/GitHub/ecohydrology/ClearWater-modules/src \\
-      /Users/todd/GitHub/ecohydrology/ClearWater-riverine/.pixi/envs/dev/bin/python \\
-      -m pytest tests/v3/test_riverine_process_v3.py -q
+    pytest tests/v3/test_riverine_process_v3.py
 
 Plain ``python``/``conda`` fails on the chunked zarr path with
 ``'Float64' object has no attribute 'value'``.
@@ -41,14 +37,15 @@ import tempfile
 from datetime import timedelta
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 import yaml
 
-import clearwater_riverine as cwr
+h5py = pytest.importorskip("h5py")
+cwr = pytest.importorskip("clearwater_riverine")
+
 from clearwater_data.variables import DataArrayVariable, VariableRegistry
 from clearwater_riverine.fork_compat import MeshView
 from clearwater_riverine.variables import CHANGE_IN_TIME
@@ -60,9 +57,7 @@ from clearwater_modules_v3.processes.riverine import Riverine
 # The bundled plan lives in the ClearWater-riverine repo, a sibling of the
 # modules repo. Resolve it relative to this file so the test is location
 # independent.
-_RIVERINE_REPO = (
-    Path(__file__).resolve().parents[3] / "ClearWater-riverine"
-)
+_RIVERINE_REPO = Path(cwr.__file__).resolve().parents[2]
 PLAN02 = _RIVERINE_REPO / "tests" / "data" / "simple_test_cases" / "plan02_2x1"
 PLAN02_HDF = "clearWaterTestCases.p02.hdf"
 
@@ -163,8 +158,7 @@ def _even_chunk_size():
 
 
 class _DummyModel:
-    """Stub model. ``init_process`` keeps the ``model`` param for interface
-    compatibility but no longer reads it; this just satisfies the call."""
+    """Stub model for ``init_process``."""
 
     def has_process(self, process_type) -> bool:  # pragma: no cover - defensive
         return False
@@ -200,7 +194,7 @@ def test_init_process_bridges_all_constituents_and_depth():
     ):
         assert canonical in registry, f"{canonical!r} not bridged"
 
-    # Inorganic-P reconciled to ``tip``; old name absent.
+    # Inorganic P has the name ``tip`` only.
     assert "tip" in registry
     assert "phosphorus_total_inorganic" not in registry
 
@@ -293,8 +287,7 @@ def test_init_process_raises_when_coupling_depth_missing():
 
 
 # ---------------------------------------------------------------------------
-# Chunk-safety: the key regression test for the stale-after-chunk-1 bug,
-# driven against a REAL chunked instance across a real chunk boundary.
+# A real chunked instance across a chunk boundary
 # ---------------------------------------------------------------------------
 
 
@@ -314,7 +307,7 @@ def test_rebridge_picks_up_new_chunk_objects():
     np.testing.assert_array_equal(
         _read(registry, "depth"), np.asarray(inst.mesh["coupling_depth"])
     )
-    chunk1_id = id(registry.get_variable("Ap"))
+    first_chunk = registry.get_variable("Ap")
 
     # Drive across the chunk boundary. update() reloads the next chunk,
     # re-registering FRESH DataArrays; run()'s re-bridge must follow them.
@@ -322,9 +315,9 @@ def test_rebridge_picks_up_new_chunk_objects():
     t = pd.Timestamp(start)
     crossed = False
     for _ in range(n_steps + 2):
-        t = t + pd.Timedelta(seconds=dt_s)
         process.run(t, registry)
-        if id(registry.get_variable("Ap")) != chunk1_id:
+        t = t + pd.Timedelta(seconds=dt_s)
+        if registry.get_variable("Ap") is not first_chunk:
             crossed = True
             break
     assert crossed, "never crossed a chunk boundary"
@@ -340,15 +333,15 @@ def test_rebridge_picks_up_new_chunk_objects():
 
 
 # ---------------------------------------------------------------------------
-# Full NSM1 state set: the map covers every NSM1 state under its fork name.
+# Full NSM1 state set: the map covers every NSM1 state that the water carries.
+# Attached algae and organic matter in the bed are not in it.
 # ---------------------------------------------------------------------------
 
-# The full 16-entry fork-name -> canonical mapping the bridge installs. Pinned
+# The full 14-entry fork-name -> canonical mapping the bridge installs. Pinned
 # here as an independent copy so the test fails loudly if the production map in
 # Riverine._MESH_TO_CANONICAL is changed without updating the contract.
 _EXPECTED_MAP = {
     "Ap": "algae_floating",
-    "Ab": "benthic_algae",
     "NH4": "ammonium",
     "NO3": "nitrate",
     "OrgN": "organic_nitrogen",
@@ -359,7 +352,6 @@ _EXPECTED_MAP = {
     "DOC": "doc",
     "DIC": "dic",
     "CBOD": "cbod",
-    "POM": "pom",
     "DOX": "oxygen_dissolved",
     "Alk": "alkalinity",
     "PX": "pathogen",
@@ -371,18 +363,18 @@ def test_mesh_to_canonical_map_contract():
     prod = Riverine._MESH_TO_CANONICAL
     assert prod == _EXPECTED_MAP
     # No duplicate fork names or canonical targets.
-    assert len(prod) == 16
-    assert len(set(prod.values())) == 16
+    assert len(prod) == 14
+    assert len(set(prod.values())) == 14
     # Every entry is a non-empty str -> non-empty str.
     for fork, canonical in prod.items():
         assert isinstance(fork, str) and fork
         assert isinstance(canonical, str) and canonical
-    # DOX is retained (it was in the original five and must not be dropped).
+    # DOX must be in the map.
     assert prod["DOX"] == "oxygen_dissolved"
 
 
 def test_init_process_bridges_full_nsm1_state_set():
-    """A config carrying all 16 fork constituents bridges every canonical
+    """A config carrying all 14 fork constituents bridges every canonical
     alias to the registry, each tracking its source mesh array."""
     inst, registry = _build_real_riverine(constituents=list(_EXPECTED_MAP))
     _init(inst, registry)

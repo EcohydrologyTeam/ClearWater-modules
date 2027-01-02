@@ -1,23 +1,17 @@
-"""Bit-identical parity check against the Phase 0 baseline.
+"""Check that the NSM1 demo reproduces the baseline trajectory exactly.
 
-Runs the same v3 NSM1 demo (4,320 substeps, fixed RNG seed, no
-``REGISTRY_DIAGNOSTICS`` names pre-registered) and asserts the
-resulting state-variable trajectory equals the committed Phase 0
-baseline NetCDF *bit-identically* across every variable, every cell,
-every substep.
+Runs the v3 NSM1 demo with the settings stored in the baseline file, with no
+``REGISTRY_DIAGNOSTICS`` names registered, and compares every state variable
+at every substep and cell without a tolerance.
 
-This is the runner that enforces clause §11.2 of
-``design/clearwater_modules_v3_nsm1_pattern_alignment_specification.md``.
-Every per-Process phase commit (Phase 1 through Phase 10) runs this
-check; failure rolls the phase back.
-
-Usage:
+Usage (from the repository root):
     pixi run --environment dev python tests/v3/nsm1/baseline/check_baseline_parity.py
-        [--baseline tests/v3/nsm1/baseline/baseline_coupled_trajectory_d82a5ed.nc]
+        [--baseline tests/v3/nsm1/baseline/baseline_coupled_trajectory_alk100_dic24.nc]
 
 Exit code:
-    0 — bit-identical match
-    1 — mismatch on at least one variable; prints the offending list
+    0: all values are identical
+    1: at least one variable differs; the variables are printed
+    2: the baseline file was not found
 """
 
 from __future__ import annotations
@@ -26,7 +20,7 @@ import argparse
 import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC = _REPO_ROOT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -118,8 +112,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--baseline",
-        default="tests/v3/nsm1/baseline/baseline_coupled_trajectory_d82a5ed.nc",
-        help="Path to the Phase 0 baseline NetCDF",
+        default="tests/v3/nsm1/baseline/baseline_coupled_trajectory_alk100_dic24.nc",
+        help="Path to the baseline NetCDF",
     )
     args = parser.parse_args()
 

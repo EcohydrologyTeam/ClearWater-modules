@@ -2,7 +2,7 @@ model:
   start_datetime: '2022-05-13 08:00:00'
   end_datetime: '2022-05-14 20:00:00'
   time_step: '30s'
-  chunk_time_step: '36hr'
+  chunk_size: '36h'
   simulation_directory: data/sumwere_creek_coarse/
   output_variables: ["water_temperature", "water_temperature_transport", "tracer"]
 processes:
@@ -10,9 +10,6 @@ processes:
     configuration_path: riverine.yml
     time_step: '30s'
 - temperature:
-    wind_a: 0.3
-    wind_b: 1.5
-    wind_c: 3.0
     time_step: '30s'
     use_sediment_temperature: False
 data_sources:

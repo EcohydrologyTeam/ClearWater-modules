@@ -1,4 +1,4 @@
-"""Phase 7 opportunistic-registry-write contract for CBOD."""
+"""Registry diagnostics of CBOD."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     from clearwater_modules_v3.processes.cbod import CBOD
 
     ic = default_initial_conditions()
@@ -48,7 +48,7 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         assert np.isfinite(arr).all()
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
     a = demo_a.registry.get("cbod").values.copy()
@@ -60,10 +60,9 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
-    """Pattern G zero-cost-when-unused: subscribing to CBOD diagnostics
-    must NOT change CBOD trajectory or downstream DOX/Carbon (which
-    consume cbod_oxidation_rate via getattr)."""
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
+    """Registering the diagnostics does not change CBOD, or the DOX and
+    Carbon states that depend on ``cbod_oxidation_rate``."""
     from clearwater_modules_v3.processes.cbod import CBOD
 
     demo_a = build_nsm1_demo()
@@ -83,12 +82,12 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
             a, b,
             err_msg=(
                 f"{state_name} differs between subscribed and unsubscribed "
-                "runs; pattern G zero-cost-when-unused invariant violated"
+                "runs"
             ),
         )
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     from clearwater_modules_v3.processes.cbod import CBOD
 
     ic = default_initial_conditions()
@@ -107,7 +106,7 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(cached, from_registry)
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     from clearwater_modules_v3.processes.cbod import CBOD
 
     subscribed = (CBOD.REGISTRY_DIAGNOSTICS[0],)
@@ -128,7 +127,7 @@ def test_g_partial_subscription_writes_only_requested_names() -> None:
         assert name not in demo.registry
 
 
-def test_g_cbod_oxidation_rate_consumed_by_dox(demo_setup_check=None) -> None:
+def test_cbod_oxidation_rate_consumed_by_dox(demo_setup_check=None) -> None:
     """``cbod_oxidation_rate`` is consumed by DOX via getattr; it must
     stay populated on self after run regardless of registry
     subscription."""

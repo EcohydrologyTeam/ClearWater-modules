@@ -1,12 +1,8 @@
 """v3 NSM1 Pathogen (PX) Process.
 
-Phase 3.1 (v3 NSM1 design spec, Section 11 + Section 5 Pathogen design
-notes): direct port of v1's pathogen kinetics as a v3-native Process
-(no v2 overlay exists). Pathogen is an independent constituent — it has
-no coupling to other Phase 3 Processes — so the implementation only
-reads its own state plus the standard environmental forcings (water
-temperature, depth, solar radiation) and any optional light-extinction
-contributions (Solid / POC / Ap) the registry may carry.
+Pathogen does not interact with the other NSM1 processes. It reads its own
+state, water temperature, depth and solar radiation, and the optional
+light-extinction inputs (Solid / POC / Ap) when they are in the registry.
 
 Kinetics (v1 ``processes.py`` lines 3141-3227):
 
@@ -20,31 +16,34 @@ Where:
 * ``kdx_tc = arrhenius_correction(kdx_20, kdx_theta, T)`` — temperature-
   corrected natural decay rate (1/d).
 * ``apx`` — pathogen sunlight-inactivation efficiency
-  ((W/m^2)^-1 d^-1). v3 default ``apx = 0.017`` is the Auer & Niehaus
-  (1993) / Chapra (1997) canonical value (Phase 9.F.B; was a 1.0
-  placeholder in v1/v3 pre-9.F.B).
+  ((W/m^2)^-1 d^-1). The default is from Chapra (1997, Eq. 27.4); see
+  ``parameters/pathogen.py``.
 * ``I0`` — surface broadband solar irradiance ``q_solar`` (W/m^2).
-  Phase 9.F.B reverted the earlier Phase 3.1 substitution
-  ``I0 = q_solar * Fr_PAR`` because pathogen inactivation is largely
-  UVA/UVB-mediated rather than PAR-mediated; the canonical
-  Auer/Niehaus/Chapra/QUAL2K formulation operates on total broadband
-  ``q_solar``.
+  Total broadband irradiance is used, not PAR, because pathogen
+  inactivation is largely caused by UVA/UVB. Chapra (1997, Example 27.1)
+  and QUAL2K also use it.
 * ``KEXT`` — Beer-Lambert composite extinction coefficient (1/m),
   computed via ``utils.light.L``. Inputs (``Solid``, ``POC``, ``Ap``)
-  are read from the registry when present; missing inputs default to
-  zero with a one-time warning so the Pathogen Process can run
-  stand-alone for the Tier 1 conservation harness.
-* ``vx`` — pathogen net settling velocity (m/d). v3 default
-  ``vx = 1.38`` is the Auer & Niehaus (1993) / Chapra (1997) canonical
-  value (Phase 9.F.B; was a 1.0 placeholder in v1/v3 pre-9.F.B).
+  are read from the registry when present. Otherwise the parameter
+  ``Solid`` is used, and ``POC`` and ``Ap`` are zero with a one-time
+  warning.
+* ``vx`` — pathogen net settling velocity (m/d). The default is that of
+  the QUAL2K example workbooks; see ``parameters/pathogen.py``.
 
-State variable name: ``pathogen`` (matches Tier 1 conftest fixture and
-constituent diff Section 4 / Appendix A).
+Every loss is first order in PX, so the step is solved exactly, with the
+temperature, light and depth constant over the step:
 
-Per the resolved Q7 clip-with-log contract, the post-Forward-Euler
-state is passed through ``clip_negative_state`` and any clip events
-are recorded on the run-level ``Diagnostics`` handle (resolved Q10:
-state at ``time=t_current`` is the Jacobi state).
+    PX(t + dt) = PX(t) * exp(-K * dt)
+    K = kdx_tc + apx * I0 * (light factor) + vx / depth          (1/d)
+
+The result is between 0 and PX(t) for any time step. The stored death, light
+and settling rates are means over the step: each is its rate at the start of
+the step times ``(1 - exp(-K * dt)) / (K * dt)``. This divides the loss among
+the three in proportion to their rates, and their sum times the step is the
+loss of PX.
+
+State variable name: ``pathogen``. A negative value supplied to the process is
+set to zero by ``clip_negative_state``, which logs each event.
 """
 
 from __future__ import annotations
@@ -59,14 +58,15 @@ import xarray as xr
 from clearwater_data.custom_types import ArrayLike
 from clearwater_data.variables import VariableRegistry
 
+from clearwater_modules_v3.parameters.shared import share_parameters
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
-from clearwater_modules_v3.utils.light import L
+from clearwater_modules_v3.utils.light import L, read_doc
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
     clip_negative_state,
-    sanitize_rate,
 )
+from clearwater_modules_v3.utils.wet_cells import zero_in_dry_cells
 
 if TYPE_CHECKING:
     from clearwater_modules_v3.model import Model
@@ -82,13 +82,14 @@ logger = logging.getLogger(__name__)
 # The default values match v3 ``global_vars.DEFAULTS`` /
 # ``global_parameters.DEFAULTS`` / ``algae.DEFAULTS``.
 _LIGHT_DEFAULTS: dict[str, float | bool] = {
-    "lambda0": 0.02,        # 1/m; background extinction
+    "lambda0": 0.2,         # 1/m; background extinction (water and color)
     "lambda1": 0.0088,      # 1/m / (ug-Chla/L); linear chlorophyll self-shading
-    "lambda2": 0.054,       # unitless; non-linear chlorophyll self-shading
+    "lambda2": 0.054,       # 1/m / (ug-Chla/L)^(2/3); non-linear chlorophyll self-shading
+    "Solid": 1.0,           # mg/L; suspended solids, as in the algae processes
     "lambdas": 0.052,       # L/mg/m; ISS extinction parameter
-    "lambdam": 0.174,       # L/mg/m; POM extinction parameter (matches v3 global_vars and Fortran/QUAL2K; corrected from 0.0174 in Phase 9.C)
+    "lambdam": 0.174,       # L/mg/m; POM extinction parameter (matches v3 global_vars and Fortran/QUAL2K)
+    "lambdad": 0.0,         # L/mg/m; DOC extinction parameter; 0 leaves the term out
     "fcom": 0.4,            # unitless; carbon-to-organic-matter mass ratio
-    "Fr_PAR": 0.47,         # unitless; PAR fraction of total solar radiation
     "use_Algae": True,      # bool; floating-algae module switch
     "use_POC": True,        # bool; POC module switch
 }
@@ -98,9 +99,8 @@ class Pathogen(Process):
     """v3 NSM1 Pathogen (PX) Process.
 
     Independent constituent: reads only its own state plus environmental
-    forcings; writes only ``pathogen`` back to the registry. Forward-Euler
-    integrator on a per-cell rate of change in 1/d, mirroring the Phase
-    2.A FloatingAlgae pattern.
+    forcings; writes only ``pathogen`` back to the registry. First-order
+    loss, solved exactly over each step; see the module docstring.
     """
 
     variables = [
@@ -109,32 +109,18 @@ class Pathogen(Process):
         "depth",
         "solar_radiation",
     ]
+    optional_variables = ("Solid", "poc", "doc", "algae_floating", "ap")
 
-    # Class-level v3 defaults. Lazy-loaded on first instantiation to
-    # mirror the v2 nitrogen.py pattern (the lazy-load is a defensive
-    # match for the v2 <-> v3 circular import; in v3-native modules the
-    # circular import is not active, but the same idiom keeps the file
-    # consistent with the established style in v2 process classes).
-    # Wet/dry masking (C5): the per-cell state this process WRITES, so
-    # Model.__apply_wet_mask masks only the output on dry cells, never the
-    # input forcings. Mirrors n2/floating_algae/temperature. Persisted in
-    # run() via set_at_time("pathogen").
+    # Class-level v3 defaults, loaded on first instantiation.
+    # State that ``run`` writes. Cells without water, and cells outside the wet
+    # mask, keep these values; see ``processes/base.py``.
     output_variables = ["pathogen"]
 
     DEFAULTS: dict[str, float | int | bool] = {}
 
-    # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
-    # surface Pathogen exposes via the opportunistic-write loop in
-    # ``run``. Each name maps to a ``self.<name>`` cache attribute set
-    # inside ``_rate_with_components`` and matches the inventory in
-    # ``design/clearwater_modules_v3_nsm1_appendix_a_diff.md`` §3.
-    #
-    # Per pattern-alignment spec §10 Q5: Pathogen is a single-state
-    # rate-form integrator, so the canonical helper is named
-    # ``_rate_with_components`` (returns ``(rate, components)``) rather
-    # than ``_change_with_components`` (which returns
-    # ``(delta_state(s)..., components)``). The naming reflects the
-    # integrator's argument shape.
+    # Diagnostics that ``run`` writes when the same name is in the registry.
+    # Each one is a ``self.<name>`` attribute set in
+    # ``_change_with_components``.
     REGISTRY_DIAGNOSTICS: tuple[str, ...] = (
         "pathogen_natural_death_rate",
         "pathogen_light_death_rate",
@@ -153,13 +139,12 @@ class Pathogen(Process):
                 with the class-level ``DEFAULTS`` (v3
                 ``PATHOGEN_DEFAULTS``). Unknown keys log a warning and
                 are ignored.
-            time_step: Substep cadence for this Process. Forward Euler
-                converts to days as ``time_step.total_seconds() / 86400``.
+            time_step: Substep cadence for this Process, converted to days
+                as ``time_step.total_seconds() / 86400``.
         """
         Process.__init__(self, time_step)
 
         # --- v3-style parameter merge (DEFAULTS + user overrides) ---
-        # Lazy-load PATHOGEN_DEFAULTS (mirror v2 nitrogen.py:91-93 pattern).
         if not type(self).DEFAULTS:
             from clearwater_modules_v3.parameters.pathogen import (
                 DEFAULTS as PATHOGEN_DEFAULTS,
@@ -167,6 +152,7 @@ class Pathogen(Process):
             type(self).DEFAULTS = PATHOGEN_DEFAULTS
 
         user_params = parameters or {}
+        self.user_parameters = dict(user_params)
         unknown_keys = set(user_params) - set(self.DEFAULTS) - set(_LIGHT_DEFAULTS)
         for key in sorted(unknown_keys):
             logger.warning(
@@ -175,6 +161,8 @@ class Pathogen(Process):
                 key,
             )
         merged = {**self.DEFAULTS, **user_params}
+        for k in unknown_keys:
+            merged.pop(k)
         for k, v in merged.items():
             setattr(self, k, v)
 
@@ -193,7 +181,6 @@ class Pathogen(Process):
         self.diagnostics: Diagnostics = Diagnostics()
 
         # One-time-warning latch for missing optional registry inputs.
-        self._warned_missing_solid = False
         self._warned_missing_poc = False
         self._warned_missing_ap = False
 
@@ -216,73 +203,87 @@ class Pathogen(Process):
         model_diagnostics = getattr(model, "diagnostics", None)
         if model_diagnostics is not None:
             self.diagnostics = model_diagnostics
+        share_parameters(model)
 
     def run(self, time: datetime, registry: VariableRegistry) -> None:
-        """Advance the pathogen state by one substep via Forward Euler.
+        """Advance the pathogen state by one substep with the exact solution.
 
-        Pattern-alignment spec §3 patterns A–J: reads forcings at top
-        (A); delegates rate composition to ``_rate_with_components``
-        (B — rate-form per spec §10 Q5); applies Forward Euler with
-        unconditional clip-with-log (C, D); persists primary output
-        (E); caches step-scoped rates on ``self.<name>`` (F);
-        opportunistically writes diagnostics (G).
-
+        Reads the states and forcings, computes the first-order loss rate
+        ``K`` (1/d), and multiplies the state by ``exp(-K * dt)``. The mean
+        loss rates over the step are stored on ``self``, and any diagnostic
+        name present in the registry is updated.
         """
-        # --- State and forcing reads (pattern A) ---
+        # --- State and forcing reads ---
         px = registry.get_at_time("pathogen", time)
         water_temperature = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
         q_solar = registry.get_at_time("solar_radiation", time)
 
-        # Optional light-extinction inputs. Default to zero (with a
-        # one-time warning per missing input) so the Pathogen Process
-        # can run stand-alone for the Tier 1 closed-system harness,
-        # where these reservoirs may not be populated.
-        solid = self._get_optional(registry, "Solid", "_warned_missing_solid", time)
+        # Optional light-extinction inputs. ``Solid`` is the parameter when it
+        # is not in the registry. The others default to zero (with a
+        # one-time warning per missing input) so that Pathogen can run alone.
+        solid = (
+            registry.get_at_time("Solid", time)
+            if "Solid" in registry
+            else self.Solid
+        )
         poc = self._get_optional(registry, "poc", "_warned_missing_poc", time)
         # Canonical floating-algae state is ``algae_floating`` (registered
         # by FloatingAlgae and mapped from the riverine "Ap" constituent).
-        # Prefer it; fall back to the legacy ``ap`` name only during
-        # migration (pathogen_algae_name design spec, 2026-05-30).
+        # Prefer it; use the older name ``ap`` when it is absent.
         ap = self._get_optional(
             registry, "algae_floating", "_warned_missing_ap", time, fallback="ap"
         )
 
-        # --- Fused rate composition (pattern B; rate-form per §10 Q5) ---
-        rate, components = self._rate_with_components(
-            px=px,
-            water_temperature=water_temperature,
-            depth=depth,
-            q_solar=q_solar,
-            solid=solid,
-            poc=poc,
-            ap=ap,
-        )
+        # --- Loss rates per unit of pathogen (1/d) ---
+        # With a concentration of 1, the rates are the first-order
+        # coefficients. Division by the depth of a dry cell is undefined;
+        # those rates are set to 0.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rate, coefficients = self._rate_with_components(
+                px=1.0,
+                water_temperature=water_temperature,
+                depth=depth,
+                q_solar=q_solar,
+                solid=solid,
+                poc=poc,
+                ap=ap,
+                doc=read_doc(registry, "doc", time, self.lambdad, "Pathogen"),
+            )
 
-        # --- Cache step-scoped rates on ``self.<name>`` (pattern F) ---
+        # --- Exact first-order step ---
+        # Rates are 1/d; convert dt from seconds to days.
+        dt_days = self.time_step.total_seconds() / 86400.0
+        x = -rate * dt_days  # K * dt, unitless
+        px_new = px * np.exp(-x)
+
+        # Mean over the step of PX / PX(t). ``expm1`` keeps its digits when x
+        # is small; the limit for x = 0 is 1.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            mean_fraction = xr.where(x != 0.0, -np.expm1(-x) / x, 1.0)
+
+        # --- Cache mean rates over the step on ``self.<name>`` ---
+        # The state of a dry cell can be NaN; its rates are 0.
+        components = {
+            name: zero_in_dry_cells(coefficient * px * mean_fraction, depth)
+            for name, coefficient in coefficients.items()
+        }
         for name in self.REGISTRY_DIAGNOSTICS:
             setattr(self, name, components[name])
 
-        # --- Forward Euler (pattern C) ---
-        # Rates are 1/d; convert dt from seconds to days.
-        dt_days = self.time_step.total_seconds() / 86400.0
-        px_new = px + rate * dt_days
-
-        # --- Clip-with-log per Q7 (pattern D) ---
-        # Step attribution is automatic via ``diagnostics.current_step``
-        # (Phase 0.6 Q1).
+        # --- Set negative values to zero and log them ---
         px_new = clip_negative_state(px_new, "pathogen", self.diagnostics)
 
-        # --- Persist primary output (pattern E) ---
+        # --- Persist primary output ---
         registry.set_at_time("pathogen", time, px_new)
 
-        # --- Opportunistic diagnostic registry writes (pattern G) ---
+        # --- Opportunistic diagnostic registry writes ---
         for name in self.REGISTRY_DIAGNOSTICS:
             if name in registry:
                 registry.set_at_time(name, time, components[name])
 
     # ------------------------------------------------------------------
-    # Rate-composition helpers (rate-form per spec §10 Q5)
+    # Rate-composition helpers
     # ------------------------------------------------------------------
 
     def _rate_with_components(
@@ -295,42 +296,36 @@ class Pathogen(Process):
         solid: ArrayLike,
         poc: ArrayLike,
         ap: ArrayLike,
+        doc: ArrayLike = 0.0,
     ) -> tuple[ArrayLike, dict]:
         """Compute ``(rate, components)`` for Pathogen.
 
         ``rate`` is the net per-day PX rate of change (cfu/100mL/d or
         whatever PX-unit is supplied). ``components`` carries the three
         positive-magnitude sub-rates: natural death, light-induced
-        death, and settling. The integrator applies them as sinks via
-        ``rate = -(natural + light + settling)``.
+        death, and settling, with
+        ``rate = -(natural + light + settling)``. These are the rates at the
+        given ``px``; ``run`` passes 1 to get the coefficients in 1/d.
 
-        Code-motion-only refactor (§11.6): operand order and
-        sub-flux helpers preserved verbatim from the pre-Phase-8
-        ``rate()`` body. ``rate()`` is retained for back-compat with
-        any external caller; it now delegates to this helper.
-
-        The companion shadow ``_rate_legacy_inline`` returns just
-        ``rate`` and is used by
-        ``tests/v3/nsm1/test_pathogen_helper_vs_inline.py``.
+        ``rate()`` returns only the net rate, from this method.
         """
         natural_death = self._rate_natural_decay(px, water_temperature)
-        light_death = self._rate_light_decay(px, depth, q_solar, solid, poc, ap)
+        light_death = self._rate_light_decay(px, depth, q_solar, solid, poc, ap, doc)
         settling = self._rate_settling(px, depth)
 
         rate = -(natural_death + light_death + settling)
-
-        # NaN/inf guard at the net rate (defense-in-depth; primary
-        # dry-cell defense is the orchestration-layer wet-mask in
-        # Model).
-        rate = sanitize_rate(rate)
 
         components = {
             "pathogen_natural_death_rate": natural_death,
             "pathogen_light_death_rate": light_death,
             "pathogen_settling_rate": settling,
         }
+        components = {
+            name: zero_in_dry_cells(value, depth)
+            for name, value in components.items()
+        }
 
-        return rate, components
+        return zero_in_dry_cells(rate, depth), components
 
     # ------------------------------------------------------------------
     # Kinetic helpers
@@ -345,6 +340,7 @@ class Pathogen(Process):
         solid: ArrayLike,
         poc: ArrayLike,
         ap: ArrayLike,
+        doc: ArrayLike = 0.0,
     ) -> ArrayLike:
         """Compute the per-cell rate of change of PX (1/d * PX).
 
@@ -354,7 +350,7 @@ class Pathogen(Process):
         """
         return -(
             self._rate_natural_decay(px, water_temperature)
-            + self._rate_light_decay(px, depth, q_solar, solid, poc, ap)
+            + self._rate_light_decay(px, depth, q_solar, solid, poc, ap, doc)
             + self._rate_settling(px, depth)
         )
 
@@ -378,6 +374,7 @@ class Pathogen(Process):
         solid: ArrayLike,
         poc: ArrayLike,
         ap: ArrayLike,
+        doc: ArrayLike = 0.0,
     ) -> ArrayLike:
         """Light-induced pathogen decay (cfu/100mL/d).
 
@@ -388,23 +385,14 @@ class Pathogen(Process):
 
         Units note: ``q_solar`` is total incident solar radiation in
         W/m^2 (consistent with ``utils.light.PAR`` and
-        ``parameters/global_vars.py``). v1's docstring mislabeled the
-        parameter as 1/d but the value (500) and consumption pattern
-        (Beer-Lambert scaling) are unambiguously W/m^2; the v3 port
-        treats it as W/m^2 throughout (Phase 9.F docstring fix; see
-        ``parameter_defaults_corrections.md`` Section 2.7).
+        ``parameters/global_vars.py``). The v1 docstring gives 1/d, but the
+        value (500) and the Beer-Lambert use are in W/m^2. See
+        ``parameter_defaults_corrections.md`` Section 2.7.
 
-        Phase 9.F.B reverted the Phase 3.1 substitution
-        ``I0 = q_solar * Fr_PAR`` and now passes total broadband
-        ``q_solar`` directly into the depth-averaged Beer-Lambert
-        integral, matching v1, Fortran, and the canonical
-        Auer & Niehaus (1993) / Chapra (1997) / QUAL2K formulation.
-        Pathogen inactivation is largely UVA/UVB-mediated, not
-        PAR-mediated, so the PAR substitution was a v3-introduced
-        deviation rather than a port improvement (the v3 default
-        ``apx = 0.017`` is the Auer/Niehaus canonical value tied to
-        broadband irradiance, so reverting the substitution restores
-        the canonical literature calibration). See
+        Total broadband ``q_solar`` is used, not PAR, as in v1, Fortran,
+        Chapra (1997, Example 27.1) and QUAL2K. Pathogen inactivation is
+        largely caused by UVA/UVB, and the default ``apx`` is per unit of
+        broadband irradiance. See
         ``parameter_defaults_corrections.md`` Section 1.15.
         """
         i0 = q_solar
@@ -420,6 +408,8 @@ class Pathogen(Process):
             Ap=ap,
             use_Algae=self.use_Algae,
             use_POC=self.use_POC,
+            lambdad=self.lambdad,
+            DOC=doc,
         )
         # Guard against (KEXT*depth -> 0) by short-circuiting the
         # depth-averaged light-availability factor to 1 in that limit
@@ -459,17 +449,11 @@ class Pathogen(Process):
         """Read an optional registry variable; default to 0 with a
         one-time warning when missing.
 
-        Used for ``Solid`` / ``poc`` / ``algae_floating`` —
-        light-extinction inputs that may not be populated when Pathogen
-        runs stand-alone.
+        Used for the light-extinction inputs ``poc`` and ``algae_floating``.
 
-        When ``fallback`` is given, the canonical ``name`` is preferred
-        and ``fallback`` is consulted only if ``name`` is absent. This
-        mirrors the ``tip`` / ``phosphorus_total_inorganic`` precedence
-        pattern used in the algae processes for migration back-compat
-        (here: canonical ``algae_floating`` preferred, legacy ``ap``
-        fallback). The zero-with-warning default fires only when neither
-        name is present.
+        When ``fallback`` is given, it is read only if ``name`` is absent
+        (``algae_floating``, then the older name ``ap``). The value is 0,
+        with a warning, when neither name is present.
         """
         if name in registry:
             return registry.get_at_time(name, time)

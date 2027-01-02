@@ -1,28 +1,17 @@
-"""Pathogen reads the canonical floating-algae name (algae_floating).
+"""Pathogen reads floating algae from the registry as ``algae_floating``.
 
-Guards the fix from ``design/clearwater_modules_v3_pathogen_algae_name.md``:
-the Pathogen process used to read the phytoplankton state for its
-light-extinction / shading term under the name ``ap``, which no process
-registers (the canonical name is ``algae_floating``, registered by
-FloatingAlgae and mapped from the riverine ``Ap`` constituent). In a
-coupled run this silently used zero algal shading and emitted a
-fallback warning every step.
+Algae shade the water and reduce the loss of pathogens by sunlight. Pathogen
+reads ``algae_floating``, the name that FloatingAlgae registers, and uses
+``ap`` only if that name is absent. These tests check that:
 
-The fix prefers ``algae_floating`` and falls back to the legacy ``ap``
-only when the canonical name is absent (the ``tip`` /
-``phosphorus_total_inorganic`` precedence pattern). These tests pin:
+- ``algae_floating`` changes the light term, with no warning;
+- ``ap`` gives the same result as ``algae_floating``;
+- ``algae_floating`` is used when both are present;
+- with neither name the input is zero and one warning is logged.
 
-- canonical ``algae_floating`` drives the shading term (no warning;
-  result differs from the zero-algae case);
-- the legacy ``ap`` fallback is value-equivalent during migration;
-- ``algae_floating`` is preferred when both are present;
-- when neither name is present, the input is treated as zero with a
-  single one-time warning.
-
-Light-extinction physics check (utils.light.L): more algae -> larger
-KEXT -> smaller (1 - exp(-KEXT*d)) / (KEXT*d) factor -> SMALLER
-light-death magnitude. So a bloom reduces the (positive-magnitude)
-``pathogen_light_death_rate`` relative to zero algae.
+More algae give a larger KEXT (utils.light.L), a smaller factor
+(1 - exp(-KEXT*d)) / (KEXT*d), and so a smaller
+``pathogen_light_death_rate``.
 """
 from __future__ import annotations
 
@@ -73,13 +62,13 @@ def _light_rate(registry) -> np.ndarray:
 
 
 def test_algae_floating_drives_shading_no_warning(caplog):
-    """Canonical ``algae_floating`` is read and shades the light term; no
+    """``algae_floating`` is read and shades the light term; no
     missing-input warning; result differs from (is below) zero-algae."""
     with caplog.at_level(logging.WARNING, logger=PATHOGEN_LOGGER):
         rate_bloom = _light_rate(_registry(algae_floating=50.0))
     assert not any(
         "not present" in r.getMessage() for r in caplog.records
-    ), "canonical algae_floating present -> must not emit a fallback warning"
+    ), "algae_floating present -> must not emit a fallback warning"
 
     rate_zero = _light_rate(_registry(algae_floating=0.0))
     assert np.all(rate_bloom > 0.0)
@@ -87,35 +76,35 @@ def test_algae_floating_drives_shading_no_warning(caplog):
     assert np.all(rate_bloom < rate_zero)
 
 
-def test_legacy_ap_fallback_matches_canonical():
-    """During migration, reading the legacy ``ap`` (canonical absent) is
+def test_ap_gives_same_result():
+    """Reading ``ap`` when ``algae_floating`` is absent is
     value-equivalent to reading ``algae_floating`` with the same value."""
-    rate_canonical = _light_rate(_registry(algae_floating=50.0))
-    rate_legacy = _light_rate(_registry(ap=50.0))
-    np.testing.assert_array_equal(rate_canonical, rate_legacy)
+    rate_algae = _light_rate(_registry(algae_floating=50.0))
+    rate_ap = _light_rate(_registry(ap=50.0))
+    np.testing.assert_array_equal(rate_algae, rate_ap)
 
 
-def test_canonical_preferred_when_both_present():
+def test_algae_floating_used_when_both_present():
     """When both names are present, ``algae_floating`` wins over ``ap``."""
     rate_both = _light_rate(_registry(algae_floating=50.0, ap=999.0))
-    rate_canonical_only = _light_rate(_registry(algae_floating=50.0))
-    np.testing.assert_array_equal(rate_both, rate_canonical_only)
+    rate_algae_only = _light_rate(_registry(algae_floating=50.0))
+    np.testing.assert_array_equal(rate_both, rate_algae_only)
 
-    # And it must NOT match the result of using the legacy value.
-    rate_legacy_value = _light_rate(_registry(ap=999.0))
-    assert not np.allclose(rate_both, rate_legacy_value)
+    # And it must NOT match the result of using ``ap``.
+    rate_ap_value = _light_rate(_registry(ap=999.0))
+    assert not np.allclose(rate_both, rate_ap_value)
 
 
 def test_missing_both_treated_as_zero():
-    """With neither name present, the algae input is treated as zero —
-    same light term as an explicit zero-algae registry."""
+    """With neither name present, the algae input is zero, and the
+    light term is the same as with an explicit zero."""
     rate_missing = _light_rate(_registry())  # neither algae_floating nor ap
     rate_zero = _light_rate(_registry(algae_floating=0.0))
     np.testing.assert_array_equal(rate_missing, rate_zero)
 
 
 def test_missing_both_warns_once(caplog):
-    """The missing-input warning names the canonical variable and fires
+    """The missing-input warning names ``algae_floating`` and fires
     only once (the one-time latch), even across multiple substeps."""
     reg = _registry()  # neither algae_floating nor ap
     p = Pathogen()

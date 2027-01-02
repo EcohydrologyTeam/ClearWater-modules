@@ -1,20 +1,13 @@
-"""v3 ``Model`` provider-coverage check (Change C).
+"""Every process input must have a provider.
 
-Design: ``design/clearwater_modules_v3_riverine_process_meshview_compat.md``
-(section "Change C").
+After the data sources, the hotstart, ``init_process`` (with the Riverine
+bridge) and ``from_hotstart``, ``Model.__init_model`` checks that every name
+in ``process.variables`` is in the registry. If not, it raises a ``KeyError``
+with the variable and the processes that declare it, before the first
+substep.
 
-``Model.__init_model`` runs a one-shot coverage check after every provider
-has had its chance to populate the registry — data sources (step 1),
-hotstart seed (step 2), ``init_process`` incl. the riverine bridge
-(step 3), and ``from_hotstart`` (step 4). Any ``process.variables`` entry
-still absent from the registry has no provider and would otherwise surface
-as a latent runtime ``KeyError`` mid-substep. The check turns that into a
-clear init-time ``KeyError`` naming the variable and the declaring
-process(es).
-
-These tests use the same lightweight ``_StubRegistry`` / ``_StubProcess``
-construction as ``test_model_robustness_v3.py`` so no real ``Model`` data
-source or transport solve is needed.
+The tests use a stub registry and stub processes, so no data source or
+transport is needed.
 """
 
 from __future__ import annotations
@@ -168,7 +161,7 @@ def test_fully_provided_model_initializes_cleanly():
     error (no false positive from the coverage check)."""
     consumer = _StubProcess("consumer", variables=["tip", "depth"])
     model = _build_model(processes=[consumer])
-    # Pre-register the declared inputs (a pre-registration provider).
+    # Register the declared inputs before the model starts.
     model._Model__registry.register("tip", xr.DataArray(np.zeros(3)))
     model._Model__registry.register("depth", xr.DataArray(np.zeros(3)))
     model.init_model()

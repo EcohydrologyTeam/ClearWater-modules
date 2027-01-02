@@ -1,26 +1,21 @@
-"""v3 NSM1 numerical safety-net utilities.
+"""Checks on NSM1 states and rates.
 
-Implements the resolved Q7 clipping contract for the v3 NSM1 integrator
-(design spec Section 5 step 4 and Section 14 Q7). Each ``Process.run``
-calls ``clip_negative_state`` after the Forward Euler update; clips are
+Each NSM1 ``Process.run`` calls ``clip_negative_state`` after the Forward Euler update; clips are
 counted on a run-level ``Diagnostics`` object and structured log records
 are appended with rate-limiting so that high-volume off-design events do
-not flood logs. Tier 1 closed-system tests assert that ``clip_events`` is
-empty under physically reasonable inputs.
+not flood logs. ``clip_events`` is empty for a run in which no state went
+negative.
 
 The clip target is exactly 0, not a small epsilon. Monod ratios
 ``C / (C + K)`` are well-defined at ``C = 0``; any kinetic formula that
 divides directly by a clipped state is reformulated rather than the clip
 threshold being adjusted.
 
-Defense-in-depth NaN/inf sanitization is provided by ``sanitize_rate``,
-which catches both ``NaN`` and ``inf`` cells (e.g., ``x / depth`` at
+``sanitize_rate`` catches both ``NaN`` and ``inf`` cells (e.g., ``x / depth`` at
 ``depth == 0`` produces ``inf``, not ``NaN``) and replaces them with 0
-before they reach the Forward Euler update. The primary defense for dry
-cells is the orchestration-layer wet-mask gating in ``Model``; the
-sanitizer is the secondary defense that protects unconfigured-wet-mask
-runs and also handles missing forcings that ``xr.DataArray`` operations
-turn into ``NaN``.
+before they reach the Forward Euler update. This is for cells without water,
+where a rate has no meaning. In a cell with water ``Process`` raises an error
+for a missing input before the rates are computed.
 """
 
 from dataclasses import dataclass, field
@@ -42,30 +37,28 @@ class Diagnostics:
     Attributes:
         clip_events: per-state-variable count of cells clipped to zero,
             aggregated across all calls to ``clip_negative_state`` for the
-            run. Tier 1 closed-system tests assert this dict is empty.
+            run.
         clip_log: structured log records for the first
             ``detail_limit_per_call`` clips per call. Each record is a dict
             with keys ``name``, ``cell_index``, ``value_before``, and
             ``step``. Subsequent clips in the same call contribute only to
             the aggregate count, not to the detailed log.
         detail_limit_per_call: maximum number of structured detail records
-            emitted per call to ``clip_negative_state``; defaults to 10 per
-            the Q7 contract.
+            emitted per call to ``clip_negative_state``; defaults to 10.
         current_step: integrator substep counter maintained by ``Model``;
             ``clip_negative_state`` reads this as the default value for
-            the ``step`` field of every log record. Resolves
-            pattern-alignment spec §10 Q1: the step index source is the
-            ``Diagnostics`` field set by ``Model``'s substep loop, not
-            a per-Process counter or a kwarg passed through every
-            ``run`` signature. ``-1`` is the "no step set" sentinel; the
-            log record then reads ``step=None`` for back-compat with the
-            1.0.0 ``step=None`` convention.
+            the ``step`` field of every log record. ``-1`` means that no
+            step is set; the log record then has ``step=None``.
+        dry_cells: cells without water in the current ``run``, or ``None``.
+            They get their state back after the run, so a clip there is not
+            counted.
     """
 
     clip_events: dict[str, int] = field(default_factory=dict)
     clip_log: list[dict[str, Any]] = field(default_factory=list)
     detail_limit_per_call: int = _DEFAULT_DETAIL_LIMIT
     current_step: int = -1
+    dry_cells: Any = field(default=None, repr=False, compare=False)
 
 
 def clip_negative_state(
@@ -76,28 +69,24 @@ def clip_negative_state(
 ) -> ArrayLike:
     """Clip negative values of a state variable to exactly zero.
 
-    Implements the v3 NSM1 clip-with-log contract. Negative cells are
+    Negative cells are
     counted in ``diagnostics.clip_events[name]``; up to
     ``diagnostics.detail_limit_per_call`` per-cell records are appended to
     ``diagnostics.clip_log`` and any remaining clips contribute only to a
     single aggregate ``clipped_aggregate`` record. The clip target is
     exactly 0.
 
-    Resolves pattern-alignment spec §10 Q2 (graceful no-op when
-    ``diagnostics is None``) and Q1 (default step index comes from
-    ``diagnostics.current_step``):
-
     * Callers may pass ``diagnostics=None`` to clip without
       counting/logging. The container-type return contract is preserved
-      (``xr.DataArray`` in → ``xr.DataArray`` out; ``np.ndarray`` in →
-      ``np.ndarray`` out; scalar in → scalar out). This lets every
+      (``xr.DataArray`` in -> ``xr.DataArray`` out; ``np.ndarray`` in ->
+      ``np.ndarray`` out; scalar in -> scalar out). This lets every
       ``Process.run`` invoke ``clip_negative_state(state, name,
       self.diagnostics)`` without an ``isinstance`` / ``is not None``
       guard branch.
     * Callers may omit ``step``; when ``diagnostics`` is provided and
       ``step is None``, the default is taken from
-      ``diagnostics.current_step`` (sentinel ``-1`` is normalised to
-      ``None`` to match the 1.0.0 log convention). ``Model``'s substep
+      ``diagnostics.current_step`` (``-1`` is recorded as
+      ``None``). ``Model``'s substep
       loop sets ``current_step`` on every iteration.
 
     Args:
@@ -152,7 +141,14 @@ def clip_negative_state(
     if n_clipped == 0:
         return state
 
-    if diagnostics is not None:
+    if diagnostics is not None and diagnostics.dry_cells is not None:
+        dry = np.asarray(diagnostics.dry_cells)
+        counted = negative_mask & ~dry if dry.shape == negative_mask.shape else negative_mask
+        n_clipped = int(counted.sum())
+    else:
+        counted = negative_mask
+
+    if diagnostics is not None and n_clipped > 0:
         diagnostics.clip_events[name] = (
             diagnostics.clip_events.get(name, 0) + n_clipped
         )
@@ -168,7 +164,7 @@ def clip_negative_state(
         )
 
         detail_limit = diagnostics.detail_limit_per_call
-        flat_indices = np.flatnonzero(negative_mask.ravel())
+        flat_indices = np.flatnonzero(counted.ravel())
         detail_indices = flat_indices[:detail_limit]
         multi_index = np.unravel_index(detail_indices, values.shape)
         flat_values = values.ravel()
@@ -210,21 +206,16 @@ def clip_negative_state(
 def sanitize_rate(rate: ArrayLike) -> ArrayLike:
     """Replace NaN and inf cells with 0; preserves container type.
 
-    Defense-in-depth guard for Process rate computations. Catches:
+    For rates computed in ``Process.run``. Catches:
 
     * ``NaN`` from missing forcings or from undefined arithmetic
       (e.g., ``0 / 0`` propagated through ``xr.DataArray`` operations).
     * ``inf`` from division by zero (e.g., ``x / depth`` at
       ``depth == 0``).
 
-    The primary defense for dry cells is the orchestration-layer
-    wet-mask gating in ``Model.__apply_wet_mask`` (it overwrites
-    Process outputs with ``NaN`` after the Process runs at any cell
-    where the wet-mask threshold is not met). ``sanitize_rate`` is
-    the secondary defense: it protects unconfigured-wet-mask runs
-    and Tier 1 unit tests where wet-mask is not active. It also
-    means that even at wet cells, a transient ``NaN`` or ``inf``
-    in any sub-rate term cannot poison the Forward Euler update.
+    With a rate of 0 the state of the cell does not change in that step. In
+    a cell without water this is the correct result. In a wet cell it means
+    that a missing input stops the reaction for that step.
 
     Handles the three input container types Process rates may
     appear as in v3:

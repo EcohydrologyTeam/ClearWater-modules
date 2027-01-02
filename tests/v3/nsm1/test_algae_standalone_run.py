@@ -1,19 +1,8 @@
-"""FloatingAlgae / BenthicAlgae are runnable when bare-constructed.
+"""FloatingAlgae and BenthicAlgae run without a Model.
 
-Regression for a latent bug: the nutrient-availability flags
-``use_nitrate`` / ``use_ammonium`` / ``use_phosphate`` (read by
-``run()``'s ``limit_nitrogen`` / ``limit_phosphorus`` terms) were set
-only in ``init_process(model, ...)``. A process constructed directly and
-run without going through the Model — as unit tests and isolated
-harnesses do — never had them set, so ``run()`` raised
-``AttributeError: 'FloatingAlgae' object has no attribute
-'use_phosphate'`` (and likewise for BenthicAlgae, which inherits
-FloatingAlgae.__init__).
-
-The fix sets the three flags to ``True`` in ``FloatingAlgae.__init__``
-(BenthicAlgae inherits it). ``init_process`` still overrides them when
-the process is wired to a Model, so configured / coupled runs are
-unchanged (verified by ``test_coupled_demo_parity.py``).
+``__init__`` sets ``use_nitrate``, ``use_ammonium`` and ``use_phosphate`` to
+``True``, so a process that is built directly can run. With a Model,
+``init_process`` sets them.
 """
 from __future__ import annotations
 
@@ -71,7 +60,7 @@ def test_bare_construction_runs_one_substep(cls, state_name, state_value):
     and updates its primary state to a finite value."""
     proc = cls()
     reg = _registry(state_name, state_value)
-    proc.run(START, reg)  # previously raised AttributeError on use_phosphate
+    proc.run(START, reg)  # needs use_phosphate from __init__
     out = np.asarray(reg.get(state_name).values)
     assert out.shape == (N,)
     assert np.isfinite(out).all()

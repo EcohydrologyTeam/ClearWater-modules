@@ -1,16 +1,12 @@
 """v3 NSM1 Particulate Organic Matter (POM) Process.
 
-Phase 3.2 of the v3 NSM1 implementation plan (design spec Section 11
-Phase 3, Section 4 component inventory). v3-native (no v2 overlay
-exists; v2 has no POM Process).
-
 Kinetics follow v1 ``clearwater_modules/nsm1/processes.py`` lines
 2185-2329 (``kpom_tc``, ``POM_algal_settling``, ``POM_dissolution``,
 ``POM_POC_settling``, ``POM_benthic_algae_mortality``, ``POM_burial``,
 ``dPOMdt``, ``POM``):
 
     dPOM/dt =   POM_algal_settling             (floating algae source)
-              - POM_dissolution                (POM -> DOC sink)
+              - POM_dissolution                (bed decay sink)
               + POM_POC_settling               (POC settling source)
               + POM_benthic_algae_mortality    (benthic algae source)
               - POM_burial                     (sediment loss)
@@ -18,60 +14,55 @@ Kinetics follow v1 ``clearwater_modules/nsm1/processes.py`` lines
 Where (per v1):
 
     POM_algal_settling          = vsap * Ap * rda / h2          ; rda = AWd/AWa
-    POM_dissolution             = kpom_tc * POM
+    POM_dissolution             = kpom_tc * POM                 ; at the bed temperature
     POM_POC_settling            = vsoc * POC / h2 / fcom
     POM_benthic_algae_mortality = Ab * kdb_tc * Fb * (1 - Fw) / h2
     POM_burial                  = vb * POM / h2
 
+The dissolution rate uses ``sediment_temperature`` when it is in the
+registry, and otherwise ``water_temperature``. Fortran does the same
+(``modPOM.f90:87``, ``modMain.f90:2150-2151``). v1 always uses the water
+temperature.
+
 POM is normalized by ``h2`` (active sediment layer thickness, m), not by
-water depth. The Phase 3.2 task brief mentioned a ``vsom_20`` settling
-velocity divided by ``depth`` -- v1 has no such parameter. The v1 burial
-term ``vb / h2 * POM`` is the closest analogue and is used here. See the
-"v1/v2 ambiguities" note in the Phase 3.2 report.
+water depth.
 
-Conceptual note (Phase 9.F.C documentation fix, corrections doc
-Section 2.5): NSM1's POM state variable represents the **bed-sediment
-POM compartment** (Fortran ``POM2`` -- the "2" suffix denotes Di Toro's
-"layer 2", i.e. the lower anaerobic sediment layer), NOT the
-water-column POM. v1 and v3 dropped the ``2`` subscript when porting
-from Fortran, but the conceptual identity is preserved via the
-``h2`` divisor. ``h2 = 0.1`` m matches the Di Toro (2001) / QUAL2K
-v2.11 §5.6 convention for the lower anaerobic layer thickness ``H_2``
-(approx 10 cm), and ``h2`` plays the role of converting areal
-water-column fluxes (m * mg/L/d) into bed volumetric concentration
-changes (mg/L/d). The water-column algal/POC/benthic-mortality source
-terms in the equations above carry the ``/ h2`` factor for exactly
-this dimensional reason. Implementing the full two-layer Di Toro
-diagenesis (separate ``H_1`` aerobic layer, full nutrient flux model)
-is the future NSM2 sediment-diagenesis scope; v3 NSM1 1.0.0 carries
-only the ``H_2`` layer with first-order burial/dissolution kinetics,
-matching v1 and Fortran exactly.
+The POM state is the **bed-sediment** organic matter, not the water-column
+POM. It is Fortran ``POM2``, where the "2" is Di Toro's "layer 2", the
+lower anaerobic sediment layer; v1 and v3 name it ``POM``. ``h2 = 0.1`` m
+matches the Di Toro (2001) / QUAL2K v2.11 Section 5.6 thickness ``H_2`` of
+that layer (approx 10 cm). Dividing by ``h2`` converts areal water-column
+fluxes (m * mg/L/d) into bed concentration changes (mg/L/d). One layer with
+first-order dissolution and burial is modeled, as in v1 and Fortran. See
+Section 2.5 of ``parameter_defaults_corrections.md``.
 
-Forward-Euler integrator pattern (Phase 2.A / 2.B): rates are 1/d,
+Forward Euler: rates are 1/d,
 ``dt_days = time_step.total_seconds() / 86400``, ``state_new = state +
 rate * dt_days``, then ``clip_negative_state`` with diagnostics, then
 ``set_at_time``.
 
-Phase 3.5 inter-process coupling: the Phase 2.A FloatingAlgae /
-BenthicAlgae Processes now cache:
+Where the dissolved POM carbon goes: by default it leaves the POM state and
+is not added to any water-column state, as in the Fortran (``modPOM.f90``
+dissolves POM2 to DOM2 inside the bed) and in v1. Its oxygen use and DIC
+release are represented by the prescribed sediment oxygen demand
+(``SOD_20`` on DOX), which removes oxygen and returns ``SOD / roc`` of DIC.
+Setting ``pom_dissolution_to_doc=True`` adds the dissolved carbon to
+water-column DOC, where its oxidation uses oxygen in addition to SOD. A
+user who turns it on should lower ``SOD_20`` to the part of the demand that
+does not come from this POM.
+
+Rates read from FloatingAlgae and BenthicAlgae (mg/L/d):
 
 * ``algal_pom_from_settling_rate``    -- v1 ``vsap * Ap * rda / h2``
 * ``balgae_pom_from_mortality_rate``  -- v1 ``kdb_tc * Ab * Fb * (1 - Fw)
                                           / h2``
 
-so POM.run reads them via ``getattr(...)`` (consumer-ready fluxes,
-already in mg/L/d). POM also caches its own ``pom_hydrolysis_rate``
-for the Phase 5.A Carbon consumer to read as a DOC source term. The
-cache is in **mg-C/L/d (water-column volumetric)**, computed as
-``fcom * kpom_tc * pom * h2 / depth``: the raw POM-mass dissolution
-rate (``kpom_tc * pom``, mg-D/L_sed/d) is multiplied by ``fcom`` (mg-C
-per mg-D, the carbon mass fraction of organic dry weight) and by
-``h2 / depth`` (sediment-volume to water-column-volume conversion).
-This matches the symmetric ``poc_hydrolysis_rate`` cache on Carbon
-(mg-C/L/d) and ensures the POM dissolution pathway is mass-conserving
-in carbon terms. Without these factors, every mg of dry POM dissolved
-would produce 1 mg of DOC at default depth=1 m / h2=0.1 m / fcom=0.4
--- a 25x overcount that fails closed-system C conservation.
+With ``pom_dissolution_to_doc=True``, POM also stores
+``pom_doc_source_rate`` for Carbon to read as a DOC source, in mg-C/L/d of
+water: ``fcom * kpom_tc * pom * h2 / depth``. The dissolution rate
+(``kpom_tc * pom``, mg-D/L of bed/d) is multiplied by ``fcom`` (mg-C per
+mg-D, the carbon fraction of organic dry weight) and by ``h2 / depth``
+(bed volume to water-column volume), which conserves carbon.
 """
 
 from datetime import datetime, timedelta
@@ -80,12 +71,14 @@ import logging
 import numpy as np
 import xarray as xr
 
+from clearwater_modules_v3.parameters.shared import share_parameters
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
 from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
 from clearwater_modules_v3.utils.numerics import clip_negative_state
+from clearwater_modules_v3.utils.wet_cells import zero_in_dry_cells
 
 from typing import TYPE_CHECKING
 
@@ -98,12 +91,11 @@ logger = logging.getLogger(__name__)
 
 # Inline fallback defaults for parameters that live in v3 ``global_vars``
 # / ``global_parameters`` rather than in ``pom`` itself. Used only when
-# the user does not pass them in the ``parameters`` dict; Phase 3.5
-# integration may wire these via the model-level parameter registry.
+# the user does not pass them in the ``parameters`` dict.
 _POM_GLOBAL_DEFAULTS = {
     "vsoc": 0.01,    # m/d; POC settling velocity (v3 global_vars)
     "fcom": 0.4,     # unitless; fraction of sediment as combustible OM (v3 global_vars)
-    "vb": 6.85e-6,   # m/d; sediment burial velocity (= 0.0025 m/yr = 0.25 cm/yr; matches v3 global_vars after Phase 9.F.A correction)
+    "vb": 6.85e-6,   # m/d; sediment burial velocity (= 0.0025 m/yr = 0.25 cm/yr; matches v3 global_vars)
     "use_Algae": True,
     "use_Balgae": True,
     "use_POC": True,
@@ -119,37 +111,36 @@ class POM(Process):
       * Floating algae settling -> POM (source)
       * POC settling            -> POM (source)
       * Benthic algae mortality -> POM (source, fraction routed to water)
-      * POM dissolution         -> DOC (sink)
+      * POM dissolution         -> bed decay, or DOC when
+        ``pom_dissolution_to_doc`` is True (sink)
       * POM burial              -> sediment (sink)
     """
 
     variables = ["pom", "water_temperature", "depth"]
+    optional_variables = ("poc", "sediment_temperature")
 
-    # Class-level v3 defaults (Section 3.4 of design spec). Lazy-loaded
-    # on first instantiation to be consistent with the lazy pattern used
-    # by Nitrogen / FloatingAlgae (originally introduced to break the
-    # v2 <-> v3 circular import). POM is v3-native, but the lazy pattern
-    # keeps consistency with the rest of v3.
-    # Wet/dry masking (C5): the per-cell state this process WRITES, so
-    # Model.__apply_wet_mask masks only the output on dry cells, never the
-    # input forcings. Mirrors n2/floating_algae/temperature. Persisted in
-    # run() via set_at_time("pom").
+    # Class-level v3 defaults, loaded on first instantiation.
+    # State that ``run`` writes. Cells without water, and cells outside the wet
+    # mask, keep these values; see ``processes/base.py``.
     output_variables = ["pom"]
+
+    # Processes whose rates POM reads in ``run``. Those in the model must
+    # be listed before POM.
+    upstream_processes = ("FloatingAlgae", "BenthicAlgae")
 
     DEFAULTS: dict[str, float | int | bool] = {}
 
-    # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
-    # surface POM exposes via the opportunistic-write loop in ``run``.
-    # Each name maps to a ``self.<name>`` cache attribute set inside
-    # ``_change_with_components`` and matches the inventory in
-    # ``design/clearwater_modules_v3_nsm1_appendix_a_diff.md`` §3.
+    # Diagnostics that ``run`` writes when the same name is in the registry.
+    # Each one is a ``self.<name>`` attribute set in
+    # ``_change_with_components``.
     #
     # Note: ``pom_doc_source_rate`` (consumer-ready unit-converted DOC
     # source rate that Carbon reads via getattr) is NOT in
     # REGISTRY_DIAGNOSTICS — it is set as a side effect of the helper
     # for sibling consumption but not exposed to the registry; the
     # raw POM dissolution rate is exposed instead under
-    # ``pom_hydrolysis_rate``.
+    # ``pom_hydrolysis_rate``. ``pom_settling_rate`` is the burial rate, and
+    # ``pom_algal_mortality_rate`` is the settling of floating algae.
     REGISTRY_DIAGNOSTICS: tuple[str, ...] = (
         "pom_hydrolysis_rate",
         "pom_settling_rate",
@@ -180,6 +171,7 @@ class POM(Process):
             type(self).DEFAULTS = POM_DEFAULTS
 
         user_params = parameters or {}
+        self.user_parameters = dict(user_params)
         # Allowed user keys: POM_DEFAULTS keys plus the inline coupling
         # defaults (vsoc, fcom, vb, use_*) that POM reads from the
         # global parameter groups.
@@ -192,6 +184,8 @@ class POM(Process):
                 key,
             )
         merged = {**self.DEFAULTS, **user_params}
+        for k in unknown_keys:
+            merged.pop(k)
         for k, v in merged.items():
             setattr(self, k, v)
 
@@ -213,12 +207,10 @@ class POM(Process):
         self.floating_algae_process = None
         self.benthic_algae_process = None
 
-        # Phase 3.5 inter-process coupling: step-scoped rate cache
-        # (Q10 GS-rates contract). Carbon consumes this as a DOC source
-        # term (POM hydrolysis -> DOC). Units: **mg-C/L/d** (water-column
-        # volumetric), with ``fcom`` and ``h2/depth`` already applied.
-        # Initialized to 0 so a Carbon consumer that reads this attribute
-        # before POM.run is ever called gets a defined value.
+        # Rate read by Carbon as a DOC source (mg-C/L/d of water, with
+        # ``fcom`` and ``h2 / depth`` already applied). Zero unless
+        # ``pom_dissolution_to_doc`` is True. Set to 0 here so Carbon can
+        # read it before POM has run.
         self.pom_doc_source_rate: ArrayLike = 0.0
 
     @ProcessFactory.register("pom")
@@ -228,6 +220,7 @@ class POM(Process):
 
     def init_process(self, model: "Model", registry: VariableRegistry) -> None:
         """Capture cross-process refs and the run-level Diagnostics handle."""
+        share_parameters(model)
         self.use_floating_algae = model.has_process("FloatingAlgae")
         self.use_benthic_algae = model.has_process("BenthicAlgae")
 
@@ -235,6 +228,8 @@ class POM(Process):
             self.floating_algae_process = model.get_process("FloatingAlgae")
         if self.use_benthic_algae:
             self.benthic_algae_process = model.get_process("BenthicAlgae")
+        if self.pom_dissolution_to_doc:
+            self._check_carbon_fractions()
 
         # Capture the v3 Model's run-level Diagnostics handle so
         # ``clip_negative_state`` records clip events on the canonical
@@ -244,63 +239,82 @@ class POM(Process):
         if model_diagnostics is not None:
             self.diagnostics = model_diagnostics
 
+    def _check_carbon_fractions(self) -> None:
+        """Require algae and bed POM to have the same carbon fraction.
+
+        Algae enter bed POM as dry weight, and the DOC source converts dry
+        weight to carbon with ``fcom``. A different algal carbon fraction
+        would add or remove carbon on the way through the bed.
+        """
+        fractions = []
+        if self.use_floating_algae:
+            algae = self.floating_algae_process
+            fractions.append(("FloatingAlgae AWc / AWd", algae.AWc / algae.AWd))
+        if self.use_benthic_algae:
+            algae = self.benthic_algae_process
+            fractions.append(("BenthicAlgae BWc / BWd", algae.BWc / algae.BWd))
+        for label, fraction in fractions:
+            if not np.allclose(fraction, self.fcom, rtol=1e-9, atol=0.0):
+                raise ValueError(
+                    f"POM: pom_dissolution_to_doc=True needs {label} "
+                    f"({fraction}) to equal fcom ({self.fcom}), or carbon is "
+                    "not conserved between algae, bed POM and DOC."
+                )
+
     def run(self, time: datetime, registry: VariableRegistry) -> None:
         """Run the POM process for one time step.
 
-        Pattern-alignment spec §3 patterns A–J: reads forcings at top
-        (A); delegates rate composition to ``_change_with_components``
-        (B); applies Forward Euler with unconditional clip-with-log
-        (C, D); persists primary output (E); caches step-scoped rates
-        on ``self.<name>`` (F); opportunistically writes diagnostics
-        (G).
+        Reads the states and forcings, computes the rates, and takes one
+        Forward Euler step. Negative results are set to zero and logged. Rates
+        that other processes read are stored on ``self``, and any diagnostic
+        name present in the registry is updated.
 
-        deferred item: the ``pom_doc_source_rate`` cache (consumed by
-        Carbon via getattr) now lives in ``_change_with_components``
-        rather than inside the public ``rate()`` method, so the cache
-        does not depend on a side effect of an externally-callable
-        helper.
+        ``_change_with_components`` sets ``pom_doc_source_rate``, which Carbon
+        reads.
         """
-        # --- State and forcing reads (pattern A) ---
+        # --- State and forcing reads ---
         pom = registry.get_at_time("pom", time)
-        water_temperature = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
 
         # POC source (only present if POC Process / state is registered).
-        # In closed-system Tier 1 mode without a Carbon Process the POC
-        # state may still be present in the conftest fixture; reading it
-        # is a no-op as long as ``use_POC`` is set appropriately by the
-        # Phase 3.5 wiring. To keep Phase 3.2 mass-conserving in the
-        # closed-system test (vsoc=0), we read POC defensively.
+        # Without it the POC settling source is 0.
         if "poc" in registry:
             poc = registry.get_at_time("poc", time)
         else:
             poc = xr.zeros_like(pom)
 
-        # --- Fused rate composition (pattern B) ---
-        rate, components = self._change_with_components(
-            pom=pom,
-            water_temperature=water_temperature,
-            poc=poc,
-            depth=depth,
-        )
+        # The bed decays at its own temperature when one is supplied.
+        if "sediment_temperature" in registry:
+            bed_temperature = registry.get_at_time("sediment_temperature", time)
+        else:
+            bed_temperature = registry.get_at_time("water_temperature", time)
 
-        # --- Cache step-scoped rates on ``self.<name>`` (pattern F) ---
+        # --- Fused rate composition ---
+        # Division by the depth of a dry cell is undefined; those rates are
+        # set to 0.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rate, components = self._change_with_components(
+                pom=pom,
+                bed_temperature=bed_temperature,
+                poc=poc,
+                depth=depth,
+            )
+
+        # --- Cache step-scoped rates on ``self.<name>`` ---
         for name in self.REGISTRY_DIAGNOSTICS:
             setattr(self, name, components[name])
 
-        # --- Forward Euler in days (pattern C) ---
+        # --- Forward Euler in days ---
         dt_days = self.time_step.total_seconds() / 86400.0
         pom_new = pom + rate * dt_days
 
-        # --- Clip-with-log per Q7 (pattern D) ---
-        # Step attribution is automatic via ``diagnostics.current_step``
-        # (Phase 0.6 Q1).
+        # --- Set negative values to zero and log them ---
         pom_new = clip_negative_state(pom_new, "pom", self.diagnostics)
 
-        # --- Persist primary output (pattern E) ---
+        # --- Persist primary output ---
         registry.set_at_time("pom", time, pom_new)
 
-        # --- Opportunistic diagnostic registry writes (pattern G) ---
+        # --- Opportunistic diagnostic registry writes ---
         for name in self.REGISTRY_DIAGNOSTICS:
             if name in registry:
                 registry.set_at_time(name, time, components[name])
@@ -313,7 +327,7 @@ class POM(Process):
         self,
         *,
         pom: ArrayLike,
-        water_temperature: ArrayLike,
+        bed_temperature: ArrayLike,
         poc: ArrayLike,
         depth: ArrayLike,
     ) -> tuple[ArrayLike, dict]:
@@ -323,38 +337,23 @@ class POM(Process):
         ``components`` is the dict[str, ArrayLike] indexed by
         ``REGISTRY_DIAGNOSTICS``.
 
-        Code-motion-only refactor of ``run``'s former inline
-        composition (§11.6): operand order, intermediate names, and
-        sub-flux helpers are preserved verbatim from the body of
-        ``rate()`` (the pre-Phase-7 entry point).
-
-        **Phase 7 cache relocation**: the ``self.pom_doc_source_rate``
-        cache that Carbon reads via getattr is now set here as a side
-        effect (not inside the public ``rate()`` method). The ``rate()``
-        method retains its prior behaviour for back-compat with
-        external tests that call ``pom.rate(...)`` directly, but the
-        canonical write path is via this helper.
-
+        Also sets ``self.pom_doc_source_rate``, which Carbon reads.
+        ``rate()`` computes the same net rate for direct callers.
         """
         # Temperature-corrected dissolution rate.
         kpom_tc = arrhenius_correction(
-            water_temperature, self.kpom_20, self.kpom_theta
+            bed_temperature, self.kpom_20, self.kpom_theta
         )
 
         # Sink: dissolution. POM mass loss is in mg-D/L_sed/d (POM state
         # is dry-mass-per-sediment-volume). Used as a sink in dPOM/dt.
         rate_dissolution = kpom_tc * pom
 
-        # Phase 5.A consumer-ready DOC source rate (mg-C/L_water/d).
-        # The raw POM dissolution rate (mg-D/L_sed/d) becomes a DOC
-        # source by (1) converting dry mass to carbon mass via
-        # ``fcom`` (mg-C/mg-D) and (2) converting sediment volumetric
-        # to water-column volumetric via ``h2 / depth``. Matches the
-        # convention of ``poc_hydrolysis_rate`` on Carbon (mg-C/L/d
-        # water-column). Required for closed-system C conservation.
-        # Phase 7: cache moved here from ``rate()`` per spec §6 Phase 7.
-        self.pom_doc_source_rate = (
-            self.fcom * rate_dissolution * self.h2 / depth
+        # DOC source for Carbon (mg-C/L/d of water). The dissolution rate
+        # (mg-D/L of bed/d) is converted to carbon with ``fcom`` (mg-C/mg-D)
+        # and to water-column volume with ``h2 / depth``.
+        self.pom_doc_source_rate = zero_in_dry_cells(
+            self._doc_source(rate_dissolution, depth), depth
         )
 
         # Sink: burial.
@@ -367,11 +366,9 @@ class POM(Process):
         else:
             rate_poc_settling = xr.zeros_like(pom)
 
-        # Source: floating-algae settling. Phase 3.5 inter-process
-        # coupling: the FloatingAlgae Process caches
-        # ``algal_pom_from_settling_rate`` (mg/L/d) on each ``run``
-        # invocation. Read it via ``getattr`` so a missing cache
-        # (FloatingAlgae not yet run, or absent) degrades to zero.
+        # Source: floating-algae settling, from
+        # ``algal_pom_from_settling_rate`` (mg/L/d) set by FloatingAlgae. It
+        # is 0 when FloatingAlgae is absent or has not run.
         if self.use_floating_algae and self.use_Algae and self.floating_algae_process is not None:
             rate_algal_settling = getattr(
                 self.floating_algae_process,
@@ -407,11 +404,27 @@ class POM(Process):
             "pom_algal_mortality_rate": rate_algal_settling,
             "pom_balgae_mortality_rate": rate_benthic_mortality,
         }
+        components = {
+            name: zero_in_dry_cells(value, depth)
+            for name, value in components.items()
+        }
 
-        return rate, components
+        return zero_in_dry_cells(rate, depth), components
+
     # ------------------------------------------------------------------
     # Kinetic helpers
     # ------------------------------------------------------------------
+
+    def _doc_source(
+        self, rate_dissolution: ArrayLike, depth: ArrayLike
+    ) -> ArrayLike:
+        """Water-column DOC source from bed POM (mg-C/L/d).
+
+        ``rate_dissolution`` is mg-D per litre of bed per day. Returns zero
+        when ``pom_dissolution_to_doc`` is False.
+        """
+        source = self.fcom * rate_dissolution * self.h2 / depth
+        return source if self.pom_dissolution_to_doc else 0.0 * source
 
     def rate(
         self,
@@ -423,71 +436,13 @@ class POM(Process):
     ) -> ArrayLike:
         """Compute the rate of change of POM (mg/L/d).
 
-        Returns the sum of source/sink terms per v1 ``dPOMdt``.
+        Returns the sum of source/sink terms per v1 ``dPOMdt``, with the bed
+        at ``water_temperature``. ``run`` does not use this method.
         """
-        # Temperature-corrected dissolution rate.
-        kpom_tc = arrhenius_correction(
-            water_temperature, self.kpom_20, self.kpom_theta
+        net_rate, _ = self._change_with_components(
+            pom=pom,
+            bed_temperature=water_temperature,
+            poc=poc,
+            depth=registry.get_at_time("depth", time),
         )
-
-        # Sink: dissolution. POM mass loss is in mg-D/L_sed/d (POM state
-        # is dry-mass-per-sediment-volume). Used as a sink in dPOM/dt.
-        rate_dissolution = kpom_tc * pom
-
-        # Phase 5.A consumer-ready DOC source rate (mg-C/L_water/d).
-        # The raw POM dissolution rate (mg-D/L_sed/d) becomes a DOC
-        # source by (1) converting dry mass to carbon mass via
-        # ``fcom`` (mg-C/mg-D) and (2) converting sediment volumetric
-        # to water-column volumetric via ``h2 / depth``. Matches the
-        # convention of ``poc_hydrolysis_rate`` on Carbon (mg-C/L/d
-        # water-column). Required for closed-system C conservation.
-        depth = registry.get_at_time("depth", time)
-        self.pom_doc_source_rate = (
-            self.fcom * rate_dissolution * self.h2 / depth
-        )
-
-        # Sink: burial.
-        rate_burial = self.vb * pom / self.h2
-
-        # Source: POC settling. Disabled when ``use_POC`` is False or
-        # when ``vsoc == 0`` (closed-system mode).
-        if self.use_POC:
-            rate_poc_settling = self.vsoc * poc / self.h2 / self.fcom
-        else:
-            rate_poc_settling = xr.zeros_like(pom)
-
-        # Source: floating-algae settling. Phase 3.5 inter-process
-        # coupling: the Phase 2.A FloatingAlgae Process caches
-        # ``algal_pom_from_settling_rate`` (v1 ``vsap * Ap * (AWd/AWa) /
-        # h2``, mg/L/d) on each ``run`` invocation. Read it via
-        # ``getattr`` so a missing cache (FloatingAlgae not yet run, or
-        # absent) degrades to zero.
-        if self.use_floating_algae and self.use_Algae and self.floating_algae_process is not None:
-            rate_algal_settling = getattr(
-                self.floating_algae_process,
-                "algal_pom_from_settling_rate",
-                0,
-            )
-        else:
-            rate_algal_settling = xr.zeros_like(pom)
-
-        # Source: benthic-algae mortality. Phase 3.5 inter-process
-        # coupling: the Phase 2.A BenthicAlgae Process caches
-        # ``balgae_pom_from_mortality_rate`` (v1 ``Ab * kdb_tc * Fb *
-        # (1 - Fw) / h2``, mg/L/d). Same getattr-with-zero fallback.
-        if self.use_benthic_algae and self.use_Balgae and self.benthic_algae_process is not None:
-            rate_benthic_mortality = getattr(
-                self.benthic_algae_process,
-                "balgae_pom_from_mortality_rate",
-                0,
-            )
-        else:
-            rate_benthic_mortality = xr.zeros_like(pom)
-
-        return (
-            rate_algal_settling
-            - rate_dissolution
-            + rate_poc_settling
-            + rate_benthic_mortality
-            - rate_burial
-        )
+        return net_rate

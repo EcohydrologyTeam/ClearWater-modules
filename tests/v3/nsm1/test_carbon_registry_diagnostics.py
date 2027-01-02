@@ -1,14 +1,8 @@
-"""Phase 2 opportunistic-registry-write contract for Carbon.
+"""Registry diagnostics of Carbon.
 
-Asserts pattern G (pattern-alignment spec §3): when a name in
-``Carbon.REGISTRY_DIAGNOSTICS`` is pre-registered, the value cached on
-``Carbon`` is written to the registry each substep; when no name is
-pre-registered, the state-variable outputs (POC, DOC, DIC) are
-bit-identical to the no-diagnostics baseline.
-
-Retained through the entire pattern-alignment work (unlike the
-helper-vs-inline shadow file). After Phase 10, the corresponding tests
-for the other 10 Processes follow this template.
+A name in ``Carbon.REGISTRY_DIAGNOSTICS`` that is registered before the run
+receives the value stored on the process at every substep. Registering the
+names does not change POC, DOC and DIC.
 """
 
 from __future__ import annotations
@@ -35,7 +29,7 @@ def _carbon_process(demo):
 
 
 # ---------------------------------------------------------------------------
-# Pattern G contract — opportunistic registry writes
+# Registry writes
 # ---------------------------------------------------------------------------
 
 
@@ -53,7 +47,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     """Pre-register every Carbon REGISTRY_DIAGNOSTICS name; assert
     each is written each substep with finite values."""
     ic = default_initial_conditions()
@@ -82,11 +76,9 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         )
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
-    """When no Carbon diagnostic is pre-registered, the state-variable
-    trajectory must be bit-identical to a reference baseline that also
-    skips pre-registration. This is the zero-cost-when-not-subscribed
-    invariant under pattern G."""
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
+    """Two runs with no Carbon diagnostic registered give identical
+    trajectories."""
     # Reference: no diagnostics pre-registered, capture state outputs.
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
@@ -111,10 +103,8 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
         )
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
-    """The core pattern G invariant: subscribing to diagnostic outputs
-    must NOT change the state-variable trajectory. This is what makes
-    the opportunistic-write pattern zero-risk for existing consumers."""
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
+    """Registering the diagnostics does not change POC, DOC and DIC."""
     from clearwater_modules_v3.processes.carbon import Carbon
 
     # Run A: no diagnostics pre-registered.
@@ -136,15 +126,15 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
             a, b,
             err_msg=(
                 f"{state_name} differs between subscribed and unsubscribed "
-                "runs; pattern G zero-cost-when-unused invariant violated"
+                "runs"
             ),
         )
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     """When subscribed, the values written to the registry must equal
-    the values cached on ``self.<name>`` (pattern F). Verifies the
-    single-source-of-truth contract between the components dict, the
+    the values cached on ``self.<name>``. Verifies the
+    agreement between the components dict, the
     instance attributes, and the registry writes."""
     from clearwater_modules_v3.processes.carbon import Carbon
 
@@ -156,7 +146,7 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
     demo = build_nsm1_demo(initial_conditions=ic)
     carbon = _carbon_process(demo)
 
-    # One substep — registry write must reflect the cached value.
+    # One substep - registry write must reflect the cached value.
     demo.step(START)
 
     for name in carbon.REGISTRY_DIAGNOSTICS:
@@ -165,15 +155,14 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(
             cached, from_registry,
             err_msg=(
-                f"{name}: registry value differs from self.{name}; "
-                "pattern F/G single-source-of-truth violated"
+                f"{name}: registry value differs from self.{name}"
             ),
         )
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     """Subscribing to a subset (not all) of REGISTRY_DIAGNOSTICS writes
-    only those names; un-subscribed names are NOT silently added to the
+    only those names; un-subscribed names are not added to the
     registry by Carbon."""
     from clearwater_modules_v3.processes.carbon import Carbon
 

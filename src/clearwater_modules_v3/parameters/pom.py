@@ -1,28 +1,38 @@
 """v3 NSM1 particulate organic matter (POM) parameter defaults.
 
-Consumed by: ``POM`` Process.
-Source: v1 ``clearwater_modules/nsm1/constants.py`` ``POMStaticVariables`` /
-``DEFAULT_POM``.
+Consumed by: ``POM`` Process. The comment above each entry names the source of
+the value.
 
-Corrections applied:
+``kpom_20`` is a value for labile material, such as fresh algal detritus.
+Refractory material decays at about 0.01 1/d or less: 0.001 in CE-QUAL-W2 and
+0.005 in ICM for refractory particles, and 0.005 in the NSM report.
 
-* ``h2`` FIXME cleared (Phase 9.F.C). Phase 0 flagged ``h2`` with
-  "unclear physical role" but the v1 ``static_variables.py:921``
-  declaration and Fortran ``modGlobalParam.f90:38`` both define
-  ``h2`` unambiguously as the **active sediment layer thickness (m)**.
-  ``h2 = 0.1`` matches the Di Toro (2001) / QUAL2K convention for the
-  lower anaerobic sediment layer thickness ``H_2`` (10 cm; QUAL2K
-  v2.11 §5.6 Eq. 214). NSM1's POM state variable represents bed-
-  sediment POM (Fortran ``POM2`` — the "2" suffix denoting Di Toro's
-  layer 2), and ``h2`` is the divisor that converts areal water-column
-  fluxes (m * mg/L/d) into volumetric concentration changes (mg/L/d)
-  in that bed layer. The Phase 0 audit comment reflected a
-  documentation gap, not a substantive issue. See
-  ``parameter_defaults_corrections.md`` Section 2.5.
+``h2`` is the active sediment layer thickness (m), as in v1
+``static_variables.py:921`` and Fortran ``modGlobalParam.f90:38``. ``h2 = 0.1``
+matches the thickness ``H_2`` of the lower anaerobic sediment layer in QUAL2K
+(10 cm; v2.11 Section 5.6, p. 68, and Eq. 214, p. 70). The NSM report has 0.01.
+The POM state is the organic matter in that layer (Fortran ``POM2``), and
+dividing by ``h2`` converts areal water-column fluxes (m * mg/L/d) into
+concentration changes there (mg/L/d). See
+``parameter_defaults_corrections.md`` Sections 2.5 and 3.13.
+
+Sources:
+
+* NSM report: Zhang and Johnson (2016), ERDC/EL TR-16-1, Table 6.
+* ICM: Cerco and Cole (1995), CE-QUAL-ICM, Technical Report EL-95-15.
+* CE-QUAL-W2: User Manual, Version 4.2.2, Part 3.
+* Chapra: Chapra (1997), *Surface Water-Quality Modeling*.
+* QUAL2K: Chapra, Pelletier and Tao (2008), Version 2.11. It has no built-in
+  rates; its workbooks hold the rates of worked examples.
 """
 
 DEFAULTS: dict[str, float | int | bool] = {
-    'kpom_20': 0.1,         # 1/d; POM dissolution rate at 20 C
-    'h2': 0.1,              # m; active sediment layer thickness (Di Toro 2001 / QUAL2K H_2 anaerobic-layer convention, ~10 cm). Divides areal water-column fluxes (m * mg/L/d) into bed volumetric concentrations (mg/L/d). Phase 9.F.C documentation fix; see corrections doc Section 2.5.
+    # Labile material: CE-QUAL-W2 0.08, LPOMDK (POM card); ICM 0.075 (Table 5-16, p. 5-16);
+    # Chapra 0.1 (Table 35.4, p. 639)
+    'kpom_20': 0.1,         # 1/d; POM dissolution rate at 20 C. See corrections doc Section 3.13.
+    # QUAL2K Section 5.6 (p. 68), anaerobic layer
+    'h2': 0.1,              # m; active sediment layer thickness (QUAL2K H_2). Divides areal water-column fluxes (m * mg/L/d) into bed volumetric concentrations (mg/L/d). See corrections doc Section 2.5.
+    # NSM report (p. 65)
     'kpom_theta': 1.047,    # unitless; Arrhenius coefficient for POM dissolution
+    'pom_dissolution_to_doc': False,# bool; True adds dissolved bed POM carbon to water-column DOC. False leaves its oxygen use to the prescribed SOD (SOD_20), so bed decay is charged to oxygen once.
 }

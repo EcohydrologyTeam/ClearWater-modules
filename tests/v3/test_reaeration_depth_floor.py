@@ -1,24 +1,16 @@
-"""Opt-in depth floor in the oxygen-reaeration path.
+"""Optional depth floor of the reaeration functions.
 
-Guards the ``min_reaeration_depth`` parameter added to
-``utils.reaeration.kah_20`` and ``utils.reaeration.ka_tc`` (and threaded
-through DOX / N2 / Carbon via the shared ``parameters.dox`` reaeration
-menu).
+The reaeration coefficient has inverse-depth terms (``depth**-1.85`` in
+``kah_20``; ``kaw_tc / depth`` in ``ka_tc``). Coupled HEC-RAS-2D runs have
+cells of about 1e-6 m, or exactly 0, at a wetting front. There ``ka_tc``
+reaches about 1e11 1/d, and the Forward Euler update of the gases is unstable.
 
-Motivation: the reaeration coefficient carries inverse-depth terms
-(``depth**-1.85`` in ``kah_20``; ``kaw_tc / depth`` in ``ka_tc``). A
-coupled HEC-RAS-2D transport run delivers a physically faithful per-cell
-mean depth that is legitimately ~1e-6 m (or exactly 0) at a wetting
-front. Ungated, those cells drive ``ka_tc`` to ~1e11/d and a
-Forward-Euler blow-up in the N2 / DIC atmospheric-exchange term.
-
-``min_reaeration_depth`` clamps ``depth = max(depth, min_reaeration_depth)``
-BEFORE the inverse-depth terms evaluate. Default ``0.0`` is OFF and
-byte-identical to the prior unfloored expression — it mirrors the
-existing opt-in CE-QUAL-W2-style ``min_reaeration_ka`` (a floor on the
-result) and the TSM ``q_net_depth_skip_threshold`` guards. This test
-proves (a) default-off back-compat, (b) the floor clamps a tiny / zero
-depth, and (c) the parameter threads through a DOX process run.
+``min_reaeration_depth`` replaces the depth by
+``max(depth, min_reaeration_depth)`` before these terms are evaluated. The
+default ``0.0`` is off. It is a parameter of ``kah_20`` and ``ka_tc``, and of
+DOX, N2 and Carbon through ``parameters.dox``. The tests check that the
+default leaves the formulas unchanged, that the floor limits very small and
+zero depths, and that the parameter reaches the DOX process.
 """
 from __future__ import annotations
 
@@ -145,9 +137,11 @@ def test_ka_tc_floor_handles_zero_depth():
 
 def _dox_hydraulic_only(min_reaeration_depth=0.0):
     """DOX with only the hydraulic reaeration path active (option 5,
-    wind off), so atm_reaeration_rate isolates the depth-driven kah_20."""
+    wind off, no SOD), so atm_reaeration_rate isolates the depth-driven
+    kah_20."""
     return DOX(
         parameters={
+            "SOD_20": 0.0,
             "hydraulic_reaeration_option": 5,
             "wind_reaeration_option": 1, "kaw_20_user": 0.0,  # wind off
             "min_reaeration_depth": min_reaeration_depth,
@@ -171,8 +165,9 @@ def _atm_rate(proc, reg):
 
 
 def test_dox_min_reaeration_depth_default_off_backcompat():
-    """No / zero min_reaeration_depth reproduces the prior (unfloored) run."""
+    """With no floor, or a floor of zero, the results are the same."""
     rate_absent = _atm_rate(DOX(parameters={
+        "SOD_20": 0.0,
         "hydraulic_reaeration_option": 5,
         "wind_reaeration_option": 1, "kaw_20_user": 0.0,
     }), _dox_registry(1e-6))
@@ -180,14 +175,16 @@ def test_dox_min_reaeration_depth_default_off_backcompat():
     np.testing.assert_array_equal(rate_absent, rate_explicit_off)
 
 
-def test_dox_min_reaeration_depth_prevents_blowup():
-    """min_reaeration_depth clamps the sub-physical newly-wet depth: the
-    floored reaeration matches a run AT the floor depth and is orders of
-    magnitude below the unfloored spike."""
-    rate_unfloored = _atm_rate(_dox_hydraulic_only(0.0), _dox_registry(1e-6))
-    rate_floored = _atm_rate(_dox_hydraulic_only(0.01), _dox_registry(1e-6))
-    rate_at_floor = _atm_rate(_dox_hydraulic_only(0.0), _dox_registry(0.01))
+def test_dox_min_reaeration_depth_sets_the_rate():
+    """With a limit of 0.2 m a cell of 1e-6 m has the rate of a cell of 0.2 m.
+    Without a limit the cell reaches saturation in one step and stays there."""
+    registry = _dox_registry(1e-6)
+    process = _dox_hydraulic_only(0.0)
+    _atm_rate(process, registry)
+    np.testing.assert_allclose(
+        registry.get("oxygen_dissolved"), process.dox_sat, rtol=1e-12)
 
+    rate_floored = _atm_rate(_dox_hydraulic_only(0.2), _dox_registry(1e-6))
+    rate_at_floor = _atm_rate(_dox_hydraulic_only(0.0), _dox_registry(0.2))
     np.testing.assert_allclose(rate_floored, rate_at_floor, rtol=1e-9, atol=0.0)
-    assert np.all(np.abs(rate_unfloored) > 1e6)
-    assert np.all(np.abs(rate_floored) < np.abs(rate_unfloored) / 1e6)
+

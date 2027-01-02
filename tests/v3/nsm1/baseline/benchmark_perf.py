@@ -1,26 +1,13 @@
-"""Phase 10 perf benchmark — pattern-alignment overhead measurement.
+"""Time the coupled NSM1 demo with and without registry diagnostics.
 
-Measures per-substep wall time on the 5-cell synthetic mesh in two
-modes:
+Measures the mean wall time per substep on the 5-cell demo mesh in two modes:
 
-1. **No-subscription** — base pattern-aligned NSM1 with no Appendix A
-   diagnostic names pre-registered. The opportunistic-write loop is
-   ``n × O(1)`` membership checks per substep with zero registry
-   writes. Should be effectively equivalent to the pre-refactor cost.
-2. **Full-subscription** — every Appendix A diagnostic name
-   pre-registered. The opportunistic-write loop pays
-   ``n × set_at_time`` per substep (~80 writes per substep across
-   all 11 Processes).
+1. No subscription: no ``REGISTRY_DIAGNOSTICS`` name is registered, so the
+   processes write no diagnostics to the registry.
+2. Full subscription: every ``REGISTRY_DIAGNOSTICS`` name of the 11 processes
+   is registered, so each one is written at every substep.
 
-Spec §8 perf budgets (pattern-alignment spec):
-
-- No-subscription: ≤ 5% wall-clock overhead vs pre-refactor baseline.
-- Full-subscription: ≤ 15% wall-clock overhead vs no-subscription.
-
-The pre-refactor baseline was 17.6 ms/step on the 5-cell mesh
-(measured at Phase 0). This script does NOT enforce the budget — it
-prints the measurements so they can be recorded in the Phase 10.A
-closeout.
+The script prints the times and does not enforce a limit.
 
 Usage:
     pixi run --environment dev python tests/v3/nsm1/baseline/benchmark_perf.py
@@ -34,7 +21,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC = _REPO_ROOT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -46,7 +33,6 @@ import xarray as xr
 N_WARMUP_SUBSTEPS = 60
 N_MEASURED_SUBSTEPS = 500
 START = datetime(2026, 1, 1, 0, 0, 0)
-PHASE_0_BASELINE_MS_PER_STEP = 17.6  # documented baseline
 
 
 def _build_demo_unsubscribed():
@@ -99,8 +85,7 @@ def _run(demo, n_warmup: int, n_measured: int) -> float:
 
 
 def main() -> int:
-    print(f"Phase 10 perf benchmark")
-    print(f"  Phase 0 baseline: {PHASE_0_BASELINE_MS_PER_STEP} ms/step")
+    print("NSM1 demo benchmark")
     print(f"  Warmup substeps:  {N_WARMUP_SUBSTEPS}")
     print(f"  Measured substeps: {N_MEASURED_SUBSTEPS}")
     print()
@@ -118,16 +103,11 @@ def main() -> int:
         demo_subscribed, N_WARMUP_SUBSTEPS, N_MEASURED_SUBSTEPS
     )
     print(f"Full subscription:  {full_sub_ms:.2f} ms/step "
-          f"({n_names} Appendix A names registered)")
+          f"({n_names} diagnostic names registered)")
 
     print()
-    overhead_vs_baseline = (no_sub_ms / PHASE_0_BASELINE_MS_PER_STEP - 1.0) * 100
     overhead_subscribed = (full_sub_ms / no_sub_ms - 1.0) * 100
-    print(f"Overhead summary:")
-    print(f"  no-sub vs Phase 0 baseline:  {overhead_vs_baseline:+.1f}%  "
-          f"(budget: ≤ 5.0%)")
-    print(f"  full-sub vs no-sub:          {overhead_subscribed:+.1f}%  "
-          f"(budget: ≤ 15.0%)")
+    print(f"Full subscription vs no subscription: {overhead_subscribed:+.1f}%")
 
     return 0
 

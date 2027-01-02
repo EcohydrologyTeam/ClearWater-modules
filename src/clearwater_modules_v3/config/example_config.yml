@@ -1,0 +1,113 @@
+# Example configuration for a coupled transport and temperature run.
+# Replace the file names with your own, then run:
+#
+#   from clearwater_modules_v3 import init_from_file
+#   init_from_file("example_config.yml").run()
+
+# The `model` section defines the model configuration parameters.
+model:
+  # Start and end of the simulation, as strings that pandas.to_datetime can parse:
+  # https://pandas.pydata.org/docs/reference/api/pandas.to_datetime.html
+  start_datetime: '2022-05-14 00:00:00'
+  end_datetime: '2022-05-15 00:00:00'
+  # Main time step of the model, as a string that pandas.Timedelta can parse:
+  # https://pandas.pydata.org/docs/reference/api/pandas.Timedelta.html
+  # With Riverine it must equal the output interval of the hydrodynamic file.
+  time_step: '30s'
+  # Existing directory for the input, output and temporary files of the model.
+  # Relative file names below start from this directory.
+  simulation_directory: 'temp'
+  # Variables written to `model_outputs.zarr` in the simulation directory.
+  output_variables: ["water_temperature"]
+  # Optional: run in chunks of this length (pandas.Timedelta format).
+  # Chunks slow down small models, but are needed for models that do not fit in memory.
+  chunk_size: '2h'
+
+# The `processes` section lists the processes to run and their settings.
+# At each time step they run in the order given here:
+# - riverine must be first, because the other processes act on the state it has
+#   transported to the current time;
+# - a process that uses the rates of another process must come after it.
+# A wrong order stops the run with an error.
+processes:
+
+# Transport with ClearWater-Riverine.
+- riverine:
+    # Required
+    configuration_path: riverine_config.yml
+    # Optional; must equal the model time_step.
+    time_step: '30s'
+
+# Water temperature from an energy balance on the water column.
+- temperature:
+    # Wind function f(W) = (wind_a + wind_b * W^wind_c) / 1e6, with the wind speed W
+    # in m/s at wind_function_height. These are the defaults: the coefficients of Brady,
+    # Graves and Geyer (1969), 9.2 W/m2/mmHg, 0.46 W/m2/mmHg/(m/s)^2 and 2, in the
+    # units used here.
+    # Set all three together, because wind_a and wind_b depend on wind_c.
+    wind_a: 4.59
+    wind_b: 0.2295
+    wind_c: 2.0
+    # Height at which the wind was measured (m). Default 2.0.
+    wind_input_height: 2.0
+    # Height of the wind in the wind function (m); the measured wind is converted to it.
+    # Default 7.0, as in QUAL2K. Use 2.0 to follow CE-QUAL-W2.
+    wind_function_height: 7.0
+    # Multiply evaporation and sensible heat by a function of the stability of the air
+    # (Richardson number). Default false, as in CE-QUAL-W2.
+    use_richardson_stability: false
+    # Optional; a multiple of the model time_step.
+    time_step: '60s'
+
+# The `data_sources` section defines the input data. Each source has a name, which the
+# `variable_map` section uses, and:
+# - `provider`: the type of source, csv or float;
+# - `data`: the settings of that provider.
+data_sources:
+
+  # A CSV file with one time column and one column per parameter.
+  weather:
+    provider: csv
+    data:
+      # Required
+      file_path: weather.csv
+      time_field: Datetime
+
+  # A constant. One constant can supply several variables.
+  cloudiness_constant:      # fraction, 0 to 1
+    provider: float
+    data:
+      value: 0.1
+  air_pressure_constant:    # mb
+    provider: float
+    data:
+      value: 1013.0
+  vapor_pressure_constant:  # mb
+    provider: float
+    data:
+      value: 10.0
+  sediment_temperature_constant:  # deg C, the initial condition
+    provider: float
+    data:
+      value: 15.0
+  sediment_thickness_constant:    # m
+    provider: float
+    data:
+      value: 0.1
+
+# The `variable_map` section links each model variable to a source. Each line has:
+# - the variable name in the model;
+# - the source name, followed for a CSV source by a pipe (|) and the column name.
+# The order of the lines has no effect.
+variable_map:
+  # deg C
+  air_temperature: weather|air_temperature
+  # W/m2, net of reflection at the water surface
+  solar_radiation: weather|solar
+  # m/s
+  wind_speed: weather|wind_speed
+  cloudiness: cloudiness_constant
+  atmospheric_pressure: air_pressure_constant
+  atmospheric_vapor_pressure: vapor_pressure_constant
+  sediment_temperature: sediment_temperature_constant
+  sediment_thickness: sediment_thickness_constant

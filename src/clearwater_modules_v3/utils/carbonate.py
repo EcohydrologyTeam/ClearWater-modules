@@ -1,38 +1,25 @@
-"""Carbonate-system equilibrium solver (S4-3).
+"""Carbonate-system equilibrium solver.
 
-Pure, vectorized (numpy / xarray) helpers for the NSM2 pH / carbonate
-speciation solver. Kept in ``utils`` so the numerics are unit-testable
-in isolation (Tier-3 analytical equilibria; Tier-5 NSM2-Fortran parity
-at I=0).
+Vectorized (numpy / xarray) functions for pH, carbonate speciation and the
+un-ionized ammonia fraction.
 
-Provenance / decisions (``design/nsm2_alkalinity_ph_fortran_extraction.md``):
-
-* **Kw / K1 / K2** are the NSM2 Fortran ``modAlkalinity``
-  ``ComputeAlkalinityDerivedVariables`` temperature formulas VERBATIM
-  (freshwater, I=0).
-* **D-A-3 ionic-strength correction:** a Davies-equation activity
-  correction is applied to the apparent constants. The Davies bracket
-  ``sqrt(I)/(1+sqrt(I)) - 0.3*I`` is **exactly 0 at I=0**, so the
-  correction vanishes and the I=0 path collapses byte-exactly to the
-  NSM2 constants (the mandatory carve-out -> Tier-5 parity at I=0 for
-  ANY value of the Davies ``A``). ``A=0.5092`` (25 C Debye-Huckel);
-  FIXME(s4-3-review): A(T) refinement and the apparent-constant
-  gamma-ratio assignment vs Millero / CE-QUAL-W2 are the Tier-3 /
-  Tier-6 validation targets (they do not affect the I=0 identity).
-* **D-A-4 graceful failure:** Newton-Raphson (the NSM2 analytic step)
-  -> Bisection fallback over [3, 13] for non-converged cells -> hold
-  the previous pH (or 7.0) for any still-bad cell. Never raises /
-  aborts (the NSM2 Fortran ``stop`` is replaced; v3 clip-with-log
-  convention). Tier-5 parity is asserted on the convergent path,
-  where v3 == NSM2 exactly.
+* **Kw / K1 / K2** are the temperature formulas of Fortran
+  ``modAlkalinity`` ``ComputeAlkalinityDerivedVariables`` (fresh water,
+  ionic strength I = 0).
+* **Ionic strength:** a Davies-equation activity correction is applied to
+  the constants. The Davies bracket ``sqrt(I)/(1+sqrt(I)) - 0.3*I`` is
+  exactly 0 at I = 0, so the constants there equal the Fortran ones.
+  ``A=0.5092`` (25 deg C Debye-Huckel) is used at all temperatures.
+* **Solution method:** Newton-Raphson with the Fortran analytic step, then
+  bisection over pH 3 to 13 for cells that have not converged. A cell that
+  still fails keeps its previous pH, or 7.0. No error is raised.
 * **f_NH3** uses the Emerson et al. (1975) ammonium pKa(T) =
-  0.09018 + 2729.92/Tk (the canonical aquatic-toxicity relation; W2 /
-  QUAL2K). Tier-6 W2 cross-check.
+  0.09018 + 2729.92/Tk, as in CE-QUAL-W2 and QUAL2K.
 
-Unit conventions: v3 ``dic`` is mg-C/L (Phase 9.E) and ``alkalinity``
-is mg-CaCO3/L. The NSM2 charge-balance residual is in mol/L and eq/L;
-``dic_mol = dic_mgC / 12000`` and ``alk_eq = alk_mgCaCO3 / 50000``
-(the NSM2 ``modAlkalinity`` conventions).
+Unit conventions: ``dic`` is mg-C/L and ``alkalinity`` is mg-CaCO3/L. The
+charge-balance residual is in mol/L and eq/L;
+``dic_mol = dic_mgC / 12000`` and ``alk_eq = alk_mgCaCO3 / 50000``, as in
+Fortran ``modAlkalinity``.
 """
 
 from __future__ import annotations
@@ -43,7 +30,7 @@ import xarray as xr
 from clearwater_data.custom_types import ArrayLike
 
 MG_C_PER_MOL = 12000.0          # mg-C per mol-C
-MG_CACO3_PER_EQ = 50000.0       # NSM2 modAlkalinity Alk/50000 (eq/L)
+MG_CACO3_PER_EQ = 50000.0       # Fortran modAlkalinity: Alk/50000 (eq/L)
 _DAVIES_A = 0.5092              # 25 C Debye-Huckel; see module docstring
 
 
@@ -57,9 +44,8 @@ def apparent_constants(
 ) -> tuple[ArrayLike, ArrayLike, ArrayLike]:
     """Return ``(Kw, K1, K2)`` (mol/L scale).
 
-    NSM2 ``modAlkalinity`` T-only formulas, then a Davies
-    ionic-strength activity correction that is identically 1 at I=0
-    (=> byte-exact NSM2 at freshwater).
+    Fortran ``modAlkalinity`` temperature formulas, then a Davies
+    ionic-strength activity correction that is exactly 1 at I = 0.
     """
     tk = t_water_c + 273.15
     kw0 = 10.0 ** (
@@ -80,8 +66,7 @@ def apparent_constants(
         - 563713.9 / (tk ** 2)
     )
     # Davies: log10(gamma_z) = -A z^2 (sqrt(I)/(1+sqrt(I)) - 0.3 I).
-    # bracket >= 0, exactly 0 at I=0 -> gamma=1 -> K'=K0 (byte-exact
-    # NSM2; the D-A-3 mandatory carve-out, robust to A).
+    # The bracket is exactly 0 at I = 0, so gamma = 1 and K' = K0 there.
     i = np.maximum(ionic_strength, 0.0)
     s_i = np.sqrt(i)
     bracket = s_i / (1.0 + s_i) - 0.3 * i
@@ -102,8 +87,8 @@ def _residual(
     ph: ArrayLike, dic_mol: ArrayLike, alk_eq: ArrayLike,
     kw: ArrayLike, k1: ArrayLike, k2: ArrayLike,
 ) -> ArrayLike:
-    """Charge-balance residual f(pH) (Chapra Eq. 3.58 / NSM2
-    ``modAlkalinity`` ``f``)."""
+    """Charge-balance residual f(pH) (function ``f`` of Fortran
+    ``modAlkalinity``)."""
     h = 10.0 ** (-ph)
     return (
         (k1 * h + 2.0 * k1 * k2) / (h * h + k1 * h + k1 * k2) * dic_mol
@@ -130,21 +115,40 @@ def solve_ph(
     imax: int = 25,
     tol: float = 1.0e-8,
 ) -> tuple[ArrayLike, ArrayLike]:
-    """Vectorized graceful pH solve (D-A-4).
+    """Solve the charge balance for pH in every cell.
 
     Returns ``(pH, fallback_mask)`` where ``fallback_mask`` is True for
-    cells that needed the hold-previous fallback (the caller logs a
-    clip-style diagnostics event; never raises).
+    cells that needed the hold-previous fallback (no error
+    is raised).
+
+    The iterations run on numpy arrays because the carbon process calls
+    this every step. They stop as soon as no cell changes, and the
+    bisection runs only when a cell with valid input has not converged.
+    Neither shortcut changes the result.
     """
+    template = None
+    inputs = (alkalinity_mgcaco3, dic_mgc, kw, k1, k2)
+    if any(isinstance(x, xr.DataArray) for x in inputs):
+        if prev_ph is not None:
+            *inputs, prev_ph = xr.broadcast(
+                *(xr.DataArray(x) for x in inputs), xr.DataArray(prev_ph)
+            )
+            prev_ph = prev_ph.values
+        else:
+            inputs = xr.broadcast(*(xr.DataArray(x) for x in inputs))
+        template = inputs[0]
+        inputs = tuple(x.values for x in inputs)
+    alkalinity_mgcaco3, dic_mgc, kw, k1, k2 = inputs
+
     alk_eq = alkalinity_mgcaco3 / MG_CACO3_PER_EQ
     dic_mol = dic_mgc / MG_C_PER_MOL
 
-    # Newton-Raphson (the NSM2 modAlkalinity analytic step), pH0=7.
+    # Newton-Raphson (the analytic step of Fortran modAlkalinity), pH0=7.
     ph = _zeros_like(alk_eq) + 7.0
     for _ in range(imax):
         h = 10.0 ** (-ph)
         denom = h * h + k1 * h + k1 * k2
-        # NSM2 NewtonRaphson: pH - f / (ln10 * (K1 h DIC (h^2+4 K2 h+
+        # Fortran NewtonRaphson: pH - f / (ln10 * (K1 h DIC (h^2+4 K2 h+
         # K1 K2)/denom^2 + Kw/h + h)).
         slope = np.log(10.0) * (
             k1 * h * dic_mol * (h * h + 4.0 * k2 * h + k1 * k2)
@@ -152,32 +156,31 @@ def solve_ph(
             + kw / h
             + h
         )
-        ph = ph - _residual(ph, dic_mol, alk_eq, kw, k1, k2) / slope
-        ph = np.clip(ph, 0.0, 14.0)
+        ph_new = np.clip(
+            ph - _residual(ph, dic_mol, alk_eq, kw, k1, k2) / slope, 0.0, 14.0
+        )
+        unchanged = np.array_equal(ph_new, ph, equal_nan=True)
+        ph = ph_new
+        if unchanged:
+            break
 
-    converged = np.abs(
-        _residual(ph, dic_mol, alk_eq, kw, k1, k2)
-    ) < tol
+    residual = np.abs(_residual(ph, dic_mol, alk_eq, kw, k1, k2))
+    use_bis = ~(residual < tol)
 
-    # Bisection fallback over [3, 13] for non-converged cells.
-    lo = _zeros_like(alk_eq) + 3.0
-    hi = _zeros_like(alk_eq) + 13.0
-    f_lo = _residual(lo, dic_mol, alk_eq, kw, k1, k2)
-    for _ in range(60):
-        mid = 0.5 * (lo + hi)
-        f_mid = _residual(mid, dic_mol, alk_eq, kw, k1, k2)
-        same = (f_lo * f_mid) > 0.0
-        lo = xr.where(same, mid, lo) if isinstance(mid, xr.DataArray) \
-            else np.where(same, mid, lo)
-        hi = xr.where(same, hi, mid) if isinstance(mid, xr.DataArray) \
-            else np.where(same, hi, mid)
-        f_lo = xr.where(same, f_mid, f_lo) if isinstance(mid, xr.DataArray) \
-            else np.where(same, f_mid, f_lo)
-    ph_bis = 0.5 * (lo + hi)
-
-    use_bis = ~converged
-    ph = xr.where(use_bis, ph_bis, ph) if isinstance(ph, xr.DataArray) \
-        else np.where(use_bis, ph_bis, ph)
+    # Bisection fallback over [3, 13] for non-converged cells. Cells with
+    # missing input have a NaN residual and go to the hold value below.
+    if np.any(use_bis & ~np.isnan(residual)):
+        lo = _zeros_like(alk_eq) + 3.0
+        hi = _zeros_like(alk_eq) + 13.0
+        f_lo = _residual(lo, dic_mol, alk_eq, kw, k1, k2)
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            f_mid = _residual(mid, dic_mol, alk_eq, kw, k1, k2)
+            same = (f_lo * f_mid) > 0.0
+            lo = np.where(same, mid, lo)
+            hi = np.where(same, hi, mid)
+            f_lo = np.where(same, f_mid, f_lo)
+        ph = np.where(use_bis, 0.5 * (lo + hi), ph)
 
     converged2 = np.abs(
         _residual(ph, dic_mol, alk_eq, kw, k1, k2)
@@ -187,14 +190,15 @@ def solve_ph(
     hold = prev_ph if prev_ph is not None else (_zeros_like(alk_eq) + 7.0)
     hold = np.clip(hold, 3.0, 13.0)
     fallback_mask = ~converged2
-    ph = xr.where(fallback_mask, hold, ph) \
-        if isinstance(ph, xr.DataArray) \
-        else np.where(fallback_mask, hold, ph)
-    # Final physical clamp (D-A-4): natural-water pH is ~4-10; [3, 13]
+    ph = np.where(fallback_mask, hold, ph)
+    # Final limit: natural-water pH is ~4-10; [3, 13]
     # is the bisection bracket. Real inputs converge well inside this
     # range so the clamp is a no-op for them; it only tames a
     # mathematically-valid-but-non-physical NR root from garbage input.
     ph = np.clip(ph, 3.0, 13.0)
+    if template is not None:
+        ph = template.copy(data=ph)
+        fallback_mask = template.copy(data=fallback_mask)
     return ph, fallback_mask
 
 
@@ -211,19 +215,49 @@ def speciation(
     return a0 * dic_mgc, a1 * dic_mgc, a2 * dic_mgc
 
 
-def henrys_k_co2(t_water_c: ArrayLike) -> ArrayLike:
-    """CO2 Henry's-law constant (mol/L/atm). Same v1 empirical T-only
-    formula as ``carbon.henrys_k_co2`` (duplicated here to keep the
-    utils layer free of a processes import; S4-2.5b will add the
-    salinity term in one place once a Weiss source is available)."""
-    tk = t_water_c + 273.15
-    return 10.0 ** (2385.73 / tk + 0.0152642 * tk - 14.0184)
+def dic_at_co2(
+    co2star_mgc: ArrayLike,
+    alkalinity_mgcaco3: ArrayLike,
+    kw: ArrayLike,
+    k1: ArrayLike,
+    k2: ArrayLike,
+) -> ArrayLike:
+    """DIC (mg-C/L) at which dissolved CO2 has a given value.
 
+    With CO2 in equilibrium with the air, this is the DIC that gas exchange
+    alone would reach at constant alkalinity. The charge balance
 
-def pco2_uatm(co2star_mgc: ArrayLike, t_water_c: ArrayLike) -> ArrayLike:
-    """Partial pressure of CO2 (uatm) from [CO2*] (mg-C/L)."""
-    co2_mol = co2star_mgc / MG_C_PER_MOL
-    return co2_mol / henrys_k_co2(t_water_c) * 1.0e6
+    ``Alk = K1 C / H + 2 K1 K2 C / H**2 + Kw / H - H``
+
+    with ``C = [CO2*]`` is the cubic
+    ``H**3 + Alk H**2 - (K1 C + Kw) H - 2 K1 K2 C = 0``, which has one
+    positive root. Newton's method starts above the root, where the function
+    is convex for ``Alk >= 0``, and approaches it from one side.
+
+    Args:
+        co2star_mgc | mg-C/L | dissolved CO2.
+        alkalinity_mgcaco3 | mg-CaCO3/L | alkalinity. Values below 0 are taken
+            as 0.
+        kw, k1, k2 | mol/L scale | constants from ``apparent_constants``.
+
+    Returns:
+        mg-C/L | DIC.
+    """
+    c = co2star_mgc / MG_C_PER_MOL
+    alk = np.maximum(alkalinity_mgcaco3, 0.0) / MG_CACO3_PER_EQ
+    b = k1 * c + kw
+    d = 2.0 * k1 * k2 * c
+    with np.errstate(divide="ignore", invalid="ignore"):
+        h = np.minimum(
+            np.sqrt(b) + np.cbrt(d),
+            xr.where(alk > 0.0, b / alk + np.sqrt(d / alk), np.inf),
+        )
+    for _ in range(50):
+        step = (((h + alk) * h - b) * h - d) / ((3.0 * h + 2.0 * alk) * h - b)
+        h = h - step
+        if not np.any(np.asarray(np.abs(step)) > 1.0e-12 * np.asarray(h)):
+            break
+    return co2star_mgc * (1.0 + k1 / h * (1.0 + k2 / h))
 
 
 def f_nh3(ph: ArrayLike, t_water_c: ArrayLike) -> ArrayLike:

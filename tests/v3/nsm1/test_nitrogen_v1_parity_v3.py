@@ -1,7 +1,4 @@
-"""v3 Nitrogen kinetic regression against frozen v1 reference values.
-
-Migration from ``tests/test_5_nitrogen_calculations_v2.py``.
-"""
+"""v3 Nitrogen rates compared with stored v1 reference values."""
 from datetime import timedelta
 
 import numpy as np
@@ -87,7 +84,6 @@ def n_instance():
         nitrification_rate=0.1, nitrification_theta=1.083,
         sediment_denitrification_rate=0.1, sediment_denitrification_theta=1.045,
         sediment_ammonium_release_rate=0.1, sediment_ammonium_release_theta=1.074,
-        ammonium_decay_rate=0.0, ammonium_decay_theta=1.0,
         nitrification_oxygen_inhibition_factor=0.6,
     )
     inst.use_nitrate = True
@@ -98,7 +94,7 @@ def n_instance():
 
 
 # ---------------------------------------------------------------------------
-# Frozen v1 parity tests
+# Comparison with the stored v1 values
 # ---------------------------------------------------------------------------
 
 
@@ -159,7 +155,7 @@ def test_nitrate_denitrification_water_column_matches_v1(
 def test_change_ammonium_no_algae_drops_to_minus_nitrification_plus_bed(
     n_instance, nh4_5cell, no3_5cell, water_temp_5cell, depth_5cell, dox_5cell
 ):
-    """Phase 9.A.2 N2: change_ammonium without algae = -nitrification + bed."""
+    """Without algae, the NH4 change is bed release minus nitrification."""
     n_instance.use_floating_algae = False
     n_instance.use_benthic_algae = False
 
@@ -179,7 +175,7 @@ def test_change_ammonium_no_algae_drops_to_minus_nitrification_plus_bed(
 def test_default_nitrogen_uses_v3_defaults_for_nitrification(
     nh4_5cell, water_temp_5cell, dox_5cell
 ):
-    """Phase 9.A.2 N1: default Nitrogen() reads knit_20=0.1, knit_theta=1.083, KNR=0.6."""
+    """Nitrogen() uses knit_20=0.1, knit_theta=1.083, KNR=0.6."""
     inst = Nitrogen()
     inst.use_nitrate = True
     inst.use_ammonium = True
@@ -203,21 +199,21 @@ def test_default_nitrogen_uses_v3_defaults_for_nitrification(
 def test_default_nitrogen_uses_v3_defaults_for_denitrification(
     no3_5cell, water_temp_5cell, dox_5cell
 ):
-    """Phase 9.A.2 N10 / Phase 9.E: default kdnit_20=0.002, kdnit_theta=1.045."""
+    """Nitrogen() uses kdnit_20=0.05, kdnit_theta=1.045."""
     inst = Nitrogen()
     inst.use_nitrate = True
     inst.use_ammonium = True
     inst.use_floating_algae = False
     inst.use_benthic_algae = False
 
-    assert inst.kdnit_20 == 0.002
+    assert inst.kdnit_20 == 0.05
     assert inst.kdnit_theta == 1.045
 
     rate = inst.nitrate_denitrification(
         dissolved_oxygen=dox_5cell, half_saturation_oxygen=inst.KsOxdn,
         nitrate=no3_5cell, temperature=water_temp_5cell,
     )
-    kdnit_tc = 0.002 * 1.045 ** (water_temp_5cell.values - 20.0)
+    kdnit_tc = 0.05 * 1.045 ** (water_temp_5cell.values - 20.0)
     expected = (
         no3_5cell.values * kdnit_tc
         * (1.0 - dox_5cell.values / (dox_5cell.values + inst.KsOxdn))
@@ -228,7 +224,7 @@ def test_default_nitrogen_uses_v3_defaults_for_denitrification(
 def test_default_nitrogen_sediment_rates_zero_at_v3_defaults(
     depth_5cell, water_temp_5cell, no3_5cell
 ):
-    """Phase 9.A.2 N4, N11: default rnh4_20=0, vno3_20=0 (matches v1/Fortran)."""
+    """Nitrogen() uses rnh4_20=0, vno3_20=0, as v1 and Fortran do."""
     inst = Nitrogen()
     inst.use_nitrate = True
     inst.use_ammonium = True
@@ -245,11 +241,11 @@ def test_default_nitrogen_sediment_rates_zero_at_v3_defaults(
     np.testing.assert_allclose(np.asarray(no3_bed_denit), 0.0)
 
 
-def test_phantom_ammonium_decay_term_dropped_from_change_ammonium(
+def test_ammonium_is_lost_only_by_nitrification(
     nh4_5cell, no3_5cell, water_temp_5cell, depth_5cell, dox_5cell
 ):
-    """Phase 9.A.2 N2: phantom ammonium_decay_nitrate term dropped from NH4 budget."""
-    inst = Nitrogen(ammonium_decay_rate=99.0)
+    """Without algae, bed release and organic N, nitrification is the only term."""
+    inst = Nitrogen()
     inst.use_nitrate = True
     inst.use_ammonium = True
     inst.use_floating_algae = False
@@ -263,11 +259,11 @@ def test_phantom_ammonium_decay_term_dropped_from_change_ammonium(
     np.testing.assert_allclose(np.asarray(rate), np.asarray(expected), rtol=1e-6)
 
 
-def test_legacy_kwargs_still_override_defaults():
-    """Phase 9.A.2 wiring contract: legacy v2 kwargs override defaults and sync."""
+def test_v2_kwargs_override_defaults():
+    """The v2 keyword arguments override the defaults and stay in step with them."""
     inst = Nitrogen(
         nitrification_rate=0.5, nitrification_theta=1.1,
-        denitrification_rate=0.05,
+        denitrification_rate=0.08,
         sediment_ammonium_release_rate=0.2,
         sediment_denitrification_rate=0.3,
         nitrification_oxygen_inhibition_factor=0.7,
@@ -276,8 +272,8 @@ def test_legacy_kwargs_still_override_defaults():
     assert inst.knit_20 == 0.5
     assert inst.nitrification_theta == 1.1
     assert inst.knit_theta == 1.1
-    assert inst.denitrification_rate == 0.05
-    assert inst.kdnit_20 == 0.05
+    assert inst.denitrification_rate == 0.08
+    assert inst.kdnit_20 == 0.08
     assert inst.sediment_ammonium_release_rate == 0.2
     assert inst.rnh4_20 == 0.2
     assert inst.sediment_denitrification_rate == 0.3
@@ -287,7 +283,7 @@ def test_legacy_kwargs_still_override_defaults():
 
 
 def test_nitrate_uptake_floating_algae_uses_dynamic_split(no3_5cell, nh4_5cell):
-    """Phase 9.A.2 N12: NH4 + NO3 algal-uptake paths sum to rna * algal_growth_rate."""
+    """NH4 and NO3 uptake by algae add up to rna * algal_growth_rate."""
     inst = Nitrogen()
     inst.use_floating_algae = True
     inst.use_benthic_algae = False
@@ -323,7 +319,7 @@ def test_nitrate_uptake_floating_algae_uses_dynamic_split(no3_5cell, nh4_5cell):
 def test_nitrate_uptake_benthic_algae_uses_dynamic_split_and_correct_units(
     no3_5cell, nh4_5cell, depth_5cell
 ):
-    """Phase 9.A.2 N13: benthic NO3 uptake uses rnb=BWn/BWd, /depth, Fb, dynamic split."""
+    """Benthic NO3 uptake uses rnb=BWn/BWd, depth, Fb and the NH4/NO3 split."""
     inst = Nitrogen()
     inst.use_floating_algae = False
     inst.use_benthic_algae = True
@@ -355,7 +351,7 @@ def test_nitrate_uptake_benthic_algae_uses_dynamic_split_and_correct_units(
 def test_change_nitrate_no_algae_drops_to_nitrification_minus_denit_minus_beddenit(
     n_instance, nh4_5cell, no3_5cell, water_temp_5cell, depth_5cell, dox_5cell
 ):
-    """Phase 2.B Bug #9: change_nitrate uses self.KsOxdn (not hardcoded 1)."""
+    """change_nitrate uses self.KsOxdn."""
     n_instance.use_floating_algae = False
     n_instance.use_benthic_algae = False
 
@@ -375,28 +371,28 @@ def test_change_nitrate_no_algae_drops_to_nitrification_minus_denit_minus_bedden
 
 
 # ---------------------------------------------------------------------------
-# Phase 9.E theta-transposition fix pin tests
+# Default temperature coefficients
 # ---------------------------------------------------------------------------
 
 
-def test_phase9e_kon_theta_matches_fortran():
+def test_kon_theta_matches_fortran():
     assert Nitrogen().kon_theta == 1.047
 
 
-def test_phase9e_rnh4_theta_matches_fortran():
+def test_rnh4_theta_matches_fortran():
     assert Nitrogen().rnh4_theta == 1.074
 
 
-def test_phase9e_kdnit_theta_matches_fortran():
+def test_kdnit_theta_matches_fortran():
     assert Nitrogen().kdnit_theta == 1.045
 
 
-def test_phase9e_vno3_theta_matches_fortran():
+def test_vno3_theta_matches_fortran():
     assert Nitrogen().vno3_theta == 1.08
 
 
-def test_phase9e_nitrogen_theta_pairs_consistent_with_phosphorus():
-    """Phase 9.E: kon/rnh4 nitrogen pair mirrors kop/rpo4 phosphorus pair."""
+def test_nitrogen_theta_pairs_consistent_with_phosphorus():
+    """The kon and rnh4 coefficients equal the phosphorus ones, kop and rpo4."""
     from clearwater_modules_v3.parameters.phosphorus import (
         DEFAULTS as PHOSPHORUS_DEFAULTS,
     )
@@ -407,10 +403,10 @@ def test_phase9e_nitrogen_theta_pairs_consistent_with_phosphorus():
     assert NITROGEN_DEFAULTS["rnh4_theta"] == PHOSPHORUS_DEFAULTS["rpo4_theta"]
 
 
-def test_phase9e_orgn_settling_matches_v1_no_arrhenius(
+def test_orgn_settling_matches_v1_no_arrhenius(
     n_instance, water_temp_5cell, depth_5cell
 ):
-    """Phase 9.E: v3 OrgN settling is temperature-invariant (raw vson, no Arrhenius)."""
+    """OrgN settling does not depend on temperature."""
     n_instance.vson_20 = 0.05
     n_instance.use_OrgN = True
     organic_nitrogen = xr.DataArray(np.array([0.5, 1.0, 1.5, 2.0, 3.0]))
@@ -432,14 +428,14 @@ def test_phase9e_orgn_settling_matches_v1_no_arrhenius(
     # v3 == v1 OrgN_Settling reference exactly: vson_20 / depth * OrgN.
     # With vson_20=0.05, depth=[0.5..3.0], OrgN=[0.5..3.0]:
     # rate = 0.05 / depth * OrgN. With depth and OrgN scaled together, value
-    # stays at 0.05 per cell (matches the frozen reference).
+    # stays at 0.05 per cell (matches the stored reference).
     np.testing.assert_allclose(
         np.asarray(rate_at_5C), V1_ORGN_SETTLING_REFERENCE, rtol=1e-12
     )
 
 
-def test_phase9e_vson_theta_removed_from_defaults():
-    """Phase 9.E: vson_theta removed from NITROGEN_DEFAULTS."""
+def test_defaults_have_no_vson_theta():
+    """NITROGEN_DEFAULTS has no ``vson_theta``."""
     from clearwater_modules_v3.parameters.nitrogen import (
         DEFAULTS as NITROGEN_DEFAULTS,
     )

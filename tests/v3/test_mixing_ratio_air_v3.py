@@ -1,29 +1,16 @@
-"""Standalone unit tests for v3 ``Temperature.mixing_ratio_air``.
+"""Air mixing ratio of ``Temperature``, including vapor pressures at or above
+the air pressure.
 
-Purpose: pin the air mixing ratio formula's behavior, especially the
-edge-case guard introduced by the C4 fix described in
-``design/clearwater_modules_v3_review_findings.md``.
-
-Background: the dimensionless mass mixing ratio of water vapor in air is
+The mass mixing ratio of water vapor in air (kg/kg) is
 
     r = 0.622 * e_air / (P_air - e_air)
 
-where ``e_air`` is atmospheric water-vapor pressure and ``P_air`` is
-atmospheric pressure (both in millibars). The denominator vanishes when
-``e_air == P_air`` (saturation at total pressure) and goes negative when
-``e_air > P_air``, which can occur from data-entry errors, mis-scaled
-forcing fields, or sensor noise near saturation.
-
-The original v3 guard caught only ``denom == 0.0`` (an exact-equality
-on floats: a measure-zero set). The C4 fix changes the guard to
-``denom <= 0.0`` so the negative-denominator case also returns 0.0
-rather than producing a negative mixing ratio that propagates through
-``density_air``'s ``(1 + r) / (1 + 1.61 r)`` factor and yields
-sign-flipped or near-singular air densities, poisoning every flux that
-depends on ``density_air``.
-
-These tests pin both the normal and edge-case behavior so that any
-regression of the guard fails with a specific, readable error.
+with the vapor pressure ``e_air`` and the air pressure ``P_air`` in mb. The
+denominator is zero at ``e_air == P_air`` and negative for
+``e_air > P_air``, which wrong units or sensor noise in the forcing can
+produce. ``mixing_ratio_air`` returns 0.0 in both cases. A negative mixing
+ratio would give a wrong sign or a near-singular value in the
+``(1 + r) / (1 + 1.61 r)`` factor of ``density_air``.
 """
 from __future__ import annotations
 
@@ -59,9 +46,8 @@ def test_mixing_ratio_normal_case(temperature_module: Temperature):
     """Normal case: ``e_air = 20 mb``, ``P_air = 1013 mb`` returns the
     standard formula value to floating-point precision.
 
-    This is the dominant operating regime; any breakage here would mean
-    every air-density-derived flux is wrong even before the edge-case
-    guard fires.
+    This is the dominant operating regime; an error here
+    changes every flux that depends on the air density.
     """
     e_air = 20.0
     P_air = 1013.0
@@ -74,12 +60,7 @@ def test_mixing_ratio_normal_case(temperature_module: Temperature):
 
 
 def test_mixing_ratio_equality_case(temperature_module: Temperature):
-    """Equality case: ``e_air == P_air`` returns 0.0.
-
-    This case was already handled by the original guard
-    (``denom == 0.0``); pin it so a future refactor that removes the
-    equality branch (e.g. by switching to ``denom < 0.0``) is caught.
-    """
+    """Equal pressures, ``e_air == P_air``, give 0.0."""
     e_air = 1013.0
     P_air = 1013.0
     result = _r(temperature_module, e_air, P_air)
@@ -90,30 +71,22 @@ def test_mixing_ratio_equality_case(temperature_module: Temperature):
 
 
 def test_mixing_ratio_negative_denominator(temperature_module: Temperature):
-    """C4 guard: ``e_air > P_air`` returns 0.0.
+    """``e_air > P_air`` gives 0.0.
 
-    Without the C4 fix, ``denom = P - e = -87 mb`` is negative and the
-    formula returns ``0.622 * 1100 / (-87) ~= -7.86``, a negative
-    mixing ratio that poisons ``density_air``'s
-    ``(1 + r) / (1 + 1.61 r)`` factor. With the C4 fix, the guard
-    catches this and returns 0.0.
-
-    This is the primary regression guard for the C4 finding.
+    The formula itself would give ``0.622 * 1100 / (-87) ~= -7.86``.
     """
     e_air = 1100.0
     P_air = 1013.0
     result = _r(temperature_module, e_air, P_air)
     assert result == 0.0, (
         f"mixing_ratio_air({e_air}, {P_air}) = {result}; "
-        "expected 0.0 (C4 negative-denominator guard). "
-        "If the result is negative (~ -7.86), the C4 fix has regressed "
-        "and the guard is back to ``denom == 0.0``."
+        "expected 0.0. A value of about -7.86 is the formula without the "
+        "check for a negative denominator."
     )
-    # Defensive: also verify the result is not negative, which is the
-    # specific failure mode the C4 fix prevents.
+    # The result must not be negative.
     assert result >= 0.0, (
         f"mixing_ratio_air returned a negative value ({result}); "
-        "the C4 guard must prevent this."
+        "expected 0.0."
     )
 
 
@@ -144,16 +117,15 @@ def test_mixing_ratio_vectorized_mixed_case(temperature_module: Temperature):
         atol=1e-15,
         err_msg=(
             "vectorized mixing_ratio_air result does not match "
-            "expected [normal, 0.0, 0.0]; check that the C4 ``<= 0.0`` "
+            "expected [normal, 0.0, 0.0]; check that the ``<= 0.0`` "
             "guard is applied in both inner and outer ``xr.where``."
         ),
     )
 
-    # Also pin the cell-wise values explicitly so a regression has a
-    # readable failure message.
+    # Check each cell separately, for a readable failure message.
     assert out_np[0] == pytest.approx(expected_normal, rel=1e-12, abs=1e-15)
     assert out_np[1] == 0.0
     assert out_np[2] == 0.0
     assert out_np[2] >= 0.0, (
-        "C4 guard regression: the e>P cell returned a negative value."
+        "The e>P cell returned a negative value."
     )

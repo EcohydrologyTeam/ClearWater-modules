@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.abspath('../src'))
 project = 'ClearWater Modules'
 copyright = '2025, U.S. Army Engineer Research and Development Center (ERDC)'
 author = 'ERDC Environmental Laboratory'
-release = '1.0.0'
+release = '0.5.0'
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration

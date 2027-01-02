@@ -16,19 +16,23 @@ This section contains the complete API reference for all ClearWater modules.
    msm
    shared
    base
+   clearwater_modules_v3
 
 Module Overview
 ---------------
 
 The ClearWater API is organized into the following main components:
 
-**Core Modules**
+**Aquatic Processes Library**
+   - :mod:`clearwater_modules_v3` - Temperature and NSM1 processes, configuration and coupling
+
+**Version 1 Modules**
    - :mod:`clearwater_modules.tsm` - Temperature Simulation Module
    - :mod:`clearwater_modules.nsm1` - Nutrient Simulation Module I
-   - :mod:`clearwater_modules.nsm2` - Nutrient Simulation Module II
+   - :mod:`clearwater_modules.nsm2` - Nutrient Simulation Module II (prototype)
    - :mod:`clearwater_modules.gsm` - General Constituent Simulation Module
-   - :mod:`clearwater_modules.csm` - Contaminant Simulation Module
-   - :mod:`clearwater_modules.msm` - Mercury Simulation Module
+   - :mod:`clearwater_modules.csm` - Contaminant Simulation Module (prototype)
+   - :mod:`clearwater_modules.msm` - Mercury Simulation Module (prototype)
 
 **Shared Components**
    - :mod:`clearwater_modules.shared` - Shared utilities and types

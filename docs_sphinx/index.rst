@@ -22,22 +22,22 @@ Overview
 ClearWater Modules include:
 
 * **TSM**: Temperature Simulation Module
-* **NSM**: Nutrient Simulation Modules (NSM-I and NSM-II)
+* **NSM1**: Nutrient Simulation Module I
 * **GSM**: General Constituent Simulation Module
-* **CSM**: Contaminant Simulation Module
-* **MSM**: Mercury Simulation Module
+* **CSM** and **MSM**: Contaminant and Mercury Simulation Modules (prototypes)
+
+Use the package ``clearwater_modules_v3``, the Aquatic Processes Library, for new work. It has TSM and NSM1.
 
 These water quality modules form the central capabilities of the ClearWater (Corps Library for Environmental Analysis and Restoration of Watersheds) software system.
 
 Quick Start
 -----------
 
-To get started with ClearWater Modules:
+Install from GitHub:
 
-1. Install Miniconda or Anaconda
-2. Clone the repository
-3. Create a conda environment using the provided ``environment.yml``
-4. Add the module path to your Python environment
+.. code-block:: bash
+
+   pip install "clearwater_modules[pip-fallback] @ git+https://github.com/EcohydrologyTeam/ClearWater-modules.git"
 
 See the :doc:`installation` guide for detailed instructions.
 

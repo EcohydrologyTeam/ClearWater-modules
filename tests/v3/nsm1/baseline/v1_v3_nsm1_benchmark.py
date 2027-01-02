@@ -1,40 +1,25 @@
-"""v1-vs-v3 NSM1 standalone performance benchmark.
+"""Compare the speed and peak memory of v1 NSM1 and v3 NSM1.
 
-Head-to-head per-step kinetics timing (and peak memory) for v1 NSM1
-(``clearwater_modules.nsm1.model.NutrientBudget``) versus v3 NSM1
-(the 11-Process stack via ``build_nsm1_demo``). No transport, no
-orchestrator: the comparison isolates the NSM1 implementations.
+Times ``clearwater_modules.nsm1.model.NutrientBudget`` (v1) and the 11
+processes built by ``build_nsm1_demo`` (v3) per step, without transport.
+Both use constant synthetic initial conditions, and each size is timed once.
 
-This is the version-controlled, reviewed form of the harness used to
-produce ``design/clearwater_modules_v3_nsm1_v1_v3_performance_memo.md``.
-See that memo for the interpretation and the stated limitations
-(NSM1-only; synthetic constant IC; single-run timing; v1 measured in
-its production configuration with ``track_dynamic_variables=False``).
+v1 uses five active states, the other eleven set to zero,
+``updateable_static_variables``, ``track_dynamic_variables=False`` and
+``time_dim="days"``.
 
-v1 is constructed exactly as the coupled pipeline constructs it
-(``ClearWater-modules-phase2-ESM-streaming/case_studies/santiam_salem/
-scripts/08_run_coupled.py``): same parameter dicts, the five active
-states with the other eleven zeroed, ``updateable_static_variables``,
-``track_dynamic_variables=False``, ``time_dim="days"``. The synthetic
-constant initial conditions match the v3 demo defaults / Santiam-Salem
-provenance ICs.
+Modes:
 
-Two modes:
+* ``sweep``: times v1 and v3 for a range of cell counts in one process and
+  prints a table. Peak memory is not reliable in this mode because both
+  versions allocate in the same process.
+* ``isolated``: runs one version at one cell count and prints its peak memory.
+  Run it once per version to compare memory.
 
-* ``sweep`` — times v1 and v3 across a cell-count range in one
-  process and prints a comparison table. Peak RSS is NOT reliable in
-  this mode (the two engines' allocations contaminate each other);
-  use ``isolated`` for memory.
-* ``isolated`` — runs a single engine at a single cell count in this
-  process and prints clean peak RSS. Invoke once per engine (in
-  separate processes) for an apples-to-apples memory comparison.
-
-Memory note: 2,000,000 cells exceeds the memory available on the
-target workstation for v1 (its ``(time_steps+1, n_cells)``
-state-history allocation). The default sweep ceiling is therefore
-1,000,000 cells. ``--max-cells`` can raise it, with the understanding
-that v1 may be killed by the OS at larger sizes (reported as an error
-row, not a crash).
+Memory: at 2,000,000 cells v1 needs more memory than a typical workstation has,
+because it allocates a state history of shape ``(time_steps+1, n_cells)``. The
+default largest sweep size is therefore 1,000,000 cells; ``--max-cells``
+changes it.
 
 Usage:
     pixi run --environment dev python tests/v3/nsm1/baseline/v1_v3_nsm1_benchmark.py
@@ -53,7 +38,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC = _REPO_ROOT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -63,8 +48,7 @@ import xarray as xr
 
 START = datetime(2026, 1, 1)
 
-# v1 NSM1 state set (NSM_ALL_STATES / NSM_ACTIVE_STATES mirror
-# 08_run_coupled.py). Inactive states are zero-initialised.
+# v1 NSM1 states. Inactive states start at zero.
 NSM_ALL_STATES = [
     "Ap", "Ab", "NH4", "NO3", "OrgN", "N2",
     "TIP", "OrgP", "POC", "DOC", "DIC",
@@ -72,12 +56,12 @@ NSM_ALL_STATES = [
 ]
 NSM_ACTIVE_STATES = ["Ap", "NH4", "NO3", "TIP", "DOX"]
 
-# Synthetic constant ICs (v3 demo defaults / Santiam-Salem provenance).
+# Constant synthetic initial conditions.
 IC = {"Ap": 1.6, "NH4": 0.02, "NO3": 0.137, "TIP": 0.029, "DOX": 9.4}
 TWC = 17.35
 QSOLAR = 200.0
 
-# Parameter dicts mirror 08_run_coupled.py (santiam_salem copy).
+# v1 parameter dictionaries.
 GLOBAL_PARAMETERS = {
     "use_NH4": True, "use_NO3": True, "use_TIP": True, "use_DOX": True,
     "use_Algae": True, "use_Balgae": False, "use_OrgN": False,
@@ -184,7 +168,7 @@ def _run_sweep(max_cells: int) -> int:
     sweep = [row for row in DEFAULT_SWEEP if row[0] <= max_cells]
     print("v1-vs-v3 NSM1 standalone speed sweep")
     print("  timing: per-step advance only (excludes construction)")
-    print("  peak RSS NOT reliable here — use --mode isolated for memory\n")
+    print("  peak RSS not reliable here; use --mode isolated for memory\n")
     print(f"  {'cells':>9} | {'v1 ms/step':>12} | {'v3 ms/step':>12} | "
           f"{'v1/v3':>6} | faster")
     print("  " + "-" * 60)
@@ -242,7 +226,7 @@ def main() -> int:
                    help="required for --mode isolated")
     p.add_argument("--max-cells", type=int, default=1_000_000,
                    help="sweep ceiling (default 1,000,000; 2,000,000 "
-                        "exceeds target-workstation memory for v1)")
+                        "needs more memory for v1 than a typical workstation has)")
     args = p.parse_args()
 
     if args.mode == "isolated":

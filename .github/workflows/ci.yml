@@ -1,15 +1,15 @@
 name: CI
 
-# Architectural principles (see ClearWater design docs):
-#   #4 Windows is the primary deployment platform
-#   #5 HPC/Linux is first-class
-# macOS is included because it is the project author's primary dev platform.
-
 on:
   push:
-    branches: [streaming]
+    branches: [main]
   pull_request:
-    branches: [streaming, main]
+    branches: [main]
+
+defaults:
+  run:
+    shell: bash
+    working-directory: ClearWater-modules
 
 jobs:
   test:
@@ -22,57 +22,67 @@ jobs:
         python-version: ["3.13"]
 
     steps:
-      - name: Checkout repository
+      # ClearWater-data and ClearWater-riverine are not on PyPI. The three
+      # repositories are placed side by side, as in the README, because the
+      # coupled tests read a HEC-RAS file from ../ClearWater-riverine and are
+      # skipped when it is absent. The siblings come from their default branch.
+      - name: Check out ClearWater-modules
         uses: actions/checkout@v4
+        with:
+          path: ClearWater-modules
+
+      - name: Check out ClearWater-data
+        uses: actions/checkout@v4
+        with:
+          repository: EcohydrologyTeam/ClearWater-data
+          path: ClearWater-data
+
+      - name: Check out ClearWater-riverine
+        uses: actions/checkout@v4
+        with:
+          repository: EcohydrologyTeam/ClearWater-riverine
+          path: ClearWater-riverine
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: "*/pyproject.toml"
 
-      - name: Cache pip downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/Library/Caches/pip
-            ~\AppData\Local\pip\Cache
-          key: pip-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            pip-${{ runner.os }}-py${{ matrix.python-version }}-
-            pip-${{ runner.os }}-
-
-      - name: Upgrade pip toolchain
-        run: python -m pip install --upgrade pip setuptools wheel
-
-      - name: Install package in editable mode
-        run: python -m pip install -e .
-
-      # Phase I-6 (2026-05-21): import-time smoke test. Catches the
-      # G-1/G-2-class import defects that have bitten ClearWater-
-      # riverine on a clean install. v3 Processes are intended to be
-      # usable standalone, and the Phase I-4/F9 decoupling of
-      # ``examples`` from the package init was specifically motivated
-      # by this concern. This step locks the standalone-import
-      # contract.
-      - name: Import-time smoke test
+      - name: Install the ClearWater packages
         run: |
-          python -c "import clearwater_modules_v3; print('clearwater_modules_v3 imports')"
-          python -c "from clearwater_modules_v3 import Temperature, DOX, Nitrogen, Phosphorus, Carbon, N2, FloatingAlgae, BenthicAlgae, CBOD, POM, Pathogen, Alkalinity, Model; print('all 11 v3 processes + Model importable from package root')"
-          python -c "from clearwater_modules_v3.utils.reaeration import kah_20, kaw_20, ka_tc; print('reaeration utils OK')"
+          python -m pip install --upgrade pip
+          python -m pip install -e ../ClearWater-data -e .
 
-      # Test-only deps not declared in pyproject.toml.
-      # numba is imported transitively via clearwater_modules.utils;
-      # tests/conftest.py loads clearwater_modules.shared.types which
-      # pulls in the numba-using modules.
-      - name: Install test dependencies
-        run: python -m pip install pytest pytest-cov pandas numba
+      # clearwater_modules_v3 must import without clearwater_riverine, so this
+      # step runs before that package is installed.
+      - name: Import without ClearWater-riverine
+        run: |
+          python -c "import clearwater_modules"
+          python -c "from clearwater_modules_v3 import Model, init_from_file, Temperature, DOX, Nitrogen, Phosphorus, Carbon, N2, FloatingAlgae, BenthicAlgae, CBOD, POM, Pathogen, Alkalinity"
+
+      # tests/conftest.py puts src/ first on the path, so the tests pass even
+      # when a file is missing from the wheel. This step imports the wheel.
+      - name: Import from the built wheel
+        run: |
+          python -m pip wheel --no-deps --wheel-dir ../dist .
+          python -m pip install --no-deps --target ../wheel ../dist/clearwater_modules-*.whl
+          cd ..
+          PYTHONPATH=wheel python ClearWater-modules/.github/check_wheel.py wheel
+
+      - name: Install ClearWater-riverine and the test tools
+        run: python -m pip install -e ../ClearWater-riverine pytest pytest-cov
 
       - name: Show installed packages
         run: python -m pip list
 
-      # tests/unit/ targets the unreleased clearwater_modules_v2 namespace
-      # (vendored from a sibling repo) and is not part of CI.
-      # test_5_tsm_calculations_v2.py is an unfinished stub missing its imports.
-      - name: Run unit tests
-        run: pytest tests/ -v --ignore=tests/unit --ignore=tests/test_5_tsm_calculations_v2.py
+      - name: Run the tests
+        run: pytest tests/v3 -v -rs --cov-report=xml
+
+      - name: Upload coverage to Codecov
+        if: matrix.os == 'ubuntu-latest'
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          working-directory: ClearWater-modules

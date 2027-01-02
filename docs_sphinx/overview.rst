@@ -23,30 +23,25 @@ Temperature Simulation Module (TSM)
 
 The TSM (formerly TEMP) simulates water temperature dynamics in aquatic systems, accounting for various heat exchange processes including solar radiation, atmospheric heat exchange, and bed heat conduction.
 
-Nutrient Simulation Modules (NSM)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Nutrient Simulation Module I (NSM1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The NSM consists of two versions:
-
-- **NSM-I**: A simplified nutrient simulation module
-- **NSM-II**: An advanced nutrient simulation module with enhanced capabilities
-
-Both modules simulate the cycling of nutrients including nitrogen, phosphorus, and carbon in aquatic systems.
+NSM1 simulates the cycling of nitrogen, phosphorus and carbon in aquatic systems, with algae, dissolved oxygen, organic matter and pathogens.
 
 General Constituent Simulation Module (GSM)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The GSM provides capabilities for simulating general water quality constituents that don't require the complexity of the nutrient or contaminant modules.
+The GSM calculates decay (order 0, 1 or 2), release from the bed, and settling of a general constituent, for constituents that do not need the detail of the nutrient module.
 
-Contaminant Simulation Module (CSM)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Contaminant and Mercury Simulation Modules (CSM, MSM)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The CSM simulates the fate and transport of contaminants in aquatic systems, including processes such as sorption, decay, and transformation.
+CSM and MSM are prototypes in ``clearwater_modules`` (v1).
 
-Mercury Simulation Module (MSM)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Packages
+--------
 
-The MSM specifically addresses mercury cycling in aquatic environments, including methylation and bioaccumulation processes.
+``clearwater_modules_v3``, the Aquatic Processes Library (APL), has TSM and NSM1 and is the package to use for new work. ``clearwater_modules_v2`` and ``clearwater_modules`` (v1) stay available for existing applications.
 
 Architecture
 ------------

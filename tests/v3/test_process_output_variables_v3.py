@@ -1,17 +1,10 @@
-"""Every NSM1 reactive process declares its written state as output_variables.
+"""Every NSM1 process declares the states it writes as ``output_variables``.
 
-Guards the residual-2 (dry-cell kinetics inflation) fix. ``Model.__apply_wet_mask``
-masks a process's OUTPUT variables to NaN on dry cells when a wet-mask is
-configured; for a process that does NOT declare ``output_variables`` it falls
-back to masking every name in ``process.variables`` -- including scalar input
-forcings, which (a) corrupts forcings for the next substep and (b) raises a
-``set_at_time`` dimension error on 0-d parameters. The coupled HEC-RAS-2D run
-needs the wet-mask to exclude thin/dry cells from the kinetics output, so each
-reactive process must declare exactly the per-cell state(s) it writes via
-``registry.set_at_time`` in ``run()``.
-
-This test pins those declarations to the canonical state names each process
-persists, so a future edit that drops or renames a declaration is caught.
+With a wet mask, ``Model`` holds the variables a process writes at their
+value in dry cells and writes NaN for them to the output file. For a process
+without ``output_variables`` it does this for every name in ``variables``,
+including scalar forcing. Each process must therefore list exactly the
+per-cell states it writes with ``registry.set_at_time`` in ``run()``.
 """
 from __future__ import annotations
 
@@ -41,7 +34,6 @@ EXPECTED = [
     (POM, {"pom"}),
     (Alkalinity, {"alkalinity"}),
     (Pathogen, {"pathogen"}),
-    # Already declared before the residual-2 work; pinned here for completeness.
     (N2, {"n2"}),
     (FloatingAlgae, {"algae_floating"}),
     (BenthicAlgae, {"benthic_algae"}),
@@ -62,12 +54,12 @@ def test_process_declares_output_variables(cls, expected):
 
 @pytest.mark.parametrize("cls,expected", EXPECTED, ids=[c.__name__ for c, _ in EXPECTED])
 def test_output_variables_exclude_common_forcings(cls, expected):
-    """Sanity: a process must never list input forcings as outputs (masking
-    those on dry cells corrupts the next substep -- the C5 failure mode)."""
+    """A process must not list input forcing as output, because the wet mask
+    would then apply to the forcing."""
     forcings = {
         "depth", "water_temperature", "wind_speed", "solar_radiation",
         "air_temperature", "pressure_mb", "velocity", "flow", "wetted_surface_area",
     }
     declared = set(getattr(cls, "output_variables", []) or [])
     leaked = declared & forcings
-    assert not leaked, f"{cls.__name__}.output_variables leaks input forcings: {leaked}"
+    assert not leaked, f"{cls.__name__}.output_variables holds input forcings: {leaked}"

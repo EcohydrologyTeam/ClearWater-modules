@@ -1,50 +1,32 @@
-"""v1-vs-v3 TSM standalone performance benchmark.
+"""Compare the speed and peak memory of the v1 and v3 temperature modules.
 
-Head-to-head per-step energy-balance timing (and peak memory) for
-v1 TSM (``clearwater_modules.tsm.model.EnergyBudget``) versus v3 TSM
-(``clearwater_modules_v3.processes.temperature.Temperature``). No
-transport, no orchestrator: the comparison isolates the TSM
-implementations.
+Times ``clearwater_modules.tsm.model.EnergyBudget`` (v1) and
+``clearwater_modules_v3.processes.temperature.Temperature`` (v3) per step,
+without transport. Both use constant synthetic initial conditions and forcing,
+and each size is timed once.
 
-Companion to the v1-vs-v3 NSM1 benchmark
-(``v1_v3_nsm1_benchmark.py``) and to
-``design/clearwater_modules_v3_nsm1_v1_v3_performance_memo.md``. Same
-method and the same stated limitations apply (TSM-only; synthetic
-constant IC/forcing; single-run timing; v1 measured in its production
-configuration ``track_dynamic_variables=False``).
+v1 has the states water_temp_c, volume and surface_area, the six
+meteorological inputs as ``updateable_static_variables``,
+``use_sed_temp=False``, ``track_dynamic_variables=False`` and
+``time_dim="hours"``. v3 uses an in-memory registry with the same constant
+fields and ``use_sediment_temperature=False``.
 
-v1 is constructed exactly as the dedicated v1 TSM driver constructs
-it (``ClearWater-modules-phase2-ESM-streaming/case_studies/
-corvallis_santiam_albany/scripts/12_run_tsm_hourly.py``): state =
-{water_temp_c, volume, surface_area}; the six meteo forcings declared
-``updateable_static_variables``; ``use_sed_temp=False``;
-``track_dynamic_variables=False``; ``time_dim="hours"``; advanced via
-``increment_timestep(inputs)``. v3 uses a ``Temperature`` Process on
-an in-memory registry with the same synthetic constant fields,
-``use_sediment_temperature=False`` to match v1's ``use_sed_temp``,
-advanced via ``run(time, registry)``.
+v3 ``Temperature`` skips its first ``run`` call
+(``__skip_first_time_step``). The warmup contains that call, so it is not
+timed.
 
-``12_run_tsm_hourly.py`` is cited only as the authoritative recipe
-for v1 ``EnergyBudget`` *object construction* (state set, updateable
-statics, ``use_sed_temp``, ``track_dynamic_variables``, ``time_dim``);
-it is not a validation-provenance source. It is the only dedicated
-standalone v1 TSM driver in the repository — Santiam-Salem runs TSM
-only in coupled mode (``08_run_coupled*.py``), so no standalone
-Santiam-Salem TSM script exists. The construction recipe is
-reach-independent (object configuration, not run inputs).
+Modes:
 
-v3 ``Temperature`` skips its first ``run`` call by design
-(``__skip_first_time_step``); the warmup loop length accounts for
-this so the timed region excludes the skipped step.
+* ``sweep``: times v1 and v3 for a range of cell counts in one process and
+  prints a table. Peak memory is not reliable in this mode because both
+  versions allocate in the same process.
+* ``isolated``: runs one version at one cell count and prints its peak memory.
+  Run it once per version to compare memory.
 
-Modes (same as the NSM1 benchmark):
-
-* ``sweep`` — times v1 and v3 across a cell-count range in one
-  process; peak RSS NOT reliable here, use ``isolated`` for memory.
-* ``isolated`` — single engine, single N, own process, clean RSS.
-
-2,000,000 cells exceeds target-workstation memory for v1; default
-sweep ceiling is 1,000,000.
+Memory: at 2,000,000 cells v1 needs more memory than a typical workstation has,
+because it allocates a state history of shape ``(time_steps+1, n_cells)``. The
+default largest sweep size is therefore 1,000,000 cells; ``--max-cells``
+changes it.
 
 Usage:
     pixi run --environment dev python tests/v3/nsm1/baseline/v1_v3_tsm_benchmark.py
@@ -63,7 +45,7 @@ import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC = _REPO_ROOT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -73,7 +55,7 @@ import xarray as xr
 
 START = datetime(2026, 1, 1)
 
-# Synthetic constant IC / forcing (Santiam-Salem-ish, physical).
+# Synthetic constant IC / forcing with physically reasonable values.
 T_WATER = 17.35
 VOLUME = 1.5
 SURF_AREA = 1.0
@@ -87,7 +69,7 @@ SED_T = 12.0
 SED_THICK = 0.1
 DT_DAYS = 1.0 / 24.0  # hourly
 
-# v1 meteo defaults mirror 12_run_tsm_hourly.py.
+# v1 meteorological parameters.
 V1_UPDATEABLE = ["air_temp_c", "q_solar", "wind_speed",
                  "eair_mb", "pressure_mb", "cloudiness"]
 V1_METEO = {
@@ -209,7 +191,7 @@ def _run_sweep(max_cells: int) -> int:
     sweep = [row for row in DEFAULT_SWEEP if row[0] <= max_cells]
     print("v1-vs-v3 TSM standalone speed sweep")
     print("  timing: per-step advance only (excludes construction)")
-    print("  peak RSS NOT reliable here — use --mode isolated for memory\n")
+    print("  peak RSS not reliable here; use --mode isolated for memory\n")
     print(f"  {'cells':>9} | {'v1 ms/step':>12} | {'v3 ms/step':>12} | "
           f"{'v1/v3':>6} | faster")
     print("  " + "-" * 60)
@@ -265,7 +247,7 @@ def main() -> int:
     p.add_argument("--n-cells", type=int)
     p.add_argument("--max-cells", type=int, default=1_000_000,
                    help="sweep ceiling (default 1,000,000; 2,000,000 "
-                        "exceeds target-workstation memory for v1)")
+                        "needs more memory for v1 than a typical workstation has)")
     args = p.parse_args()
     if args.mode == "isolated":
         if not args.engine or not args.n_cells:

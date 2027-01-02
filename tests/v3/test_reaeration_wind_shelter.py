@@ -1,14 +1,11 @@
-"""Wind-shelter consumption in the oxygen-reaeration path.
+"""Wind shelter in the reaeration functions.
 
-Guards `design/clearwater_modules_v3_dox_wind_shelter_fix.md`: the
-wind-driven reaeration velocity ``utils.reaeration.kaw_20`` now accepts a
-``wind_shelter`` coefficient and applies it to the raw wind BEFORE the
-height rescale — the same composition order the TSM wind function uses
+``utils.reaeration.kaw_20`` multiplies the wind by ``wind_shelter`` before it
+converts the height, in the same order as the wind function of the heat budget
 (``raw * shelter * height_factor``; CE-QUAL-W2 ``w2_4_unix.f90:480``).
-``DOX.run`` reads the optional per-cell ``wind_shelter_coefficient``
-forcing (the same one Temperature consumes) and threads it through, so a
-sheltered cell gets reduced wind for gas transfer as well as heat
-exchange. Default ``1.0`` (no forcing registered) preserves prior output.
+``DOX.run`` reads the optional per-cell ``wind_shelter_coefficient``, the same
+forcing that ``Temperature`` uses, so a sheltered cell has less wind for gas
+transfer and for heat exchange. Without it the factor is 1.0.
 """
 from __future__ import annotations
 
@@ -28,13 +25,13 @@ def _da(value, n=2):
 
 
 # ---------------------------------------------------------------------------
-# kaw_20 unit tests (design spec 4.1)
+# kaw_20
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("option", [2, 3, 5, 7])
 def test_shelter_default_is_backcompat(option):
-    """wind_shelter=1.0 (default) reproduces the pre-change output."""
+    """wind_shelter=1.0 (default) changes nothing."""
     u = _da(4.0)
     base = kaw_20(_da(0.0), u, option)
     with_default = kaw_20(_da(0.0), u, option, wind_shelter=1.0)
@@ -96,7 +93,7 @@ def test_shelter_applied_before_option3_threshold():
 
 
 # ---------------------------------------------------------------------------
-# DOX integration (design spec 4.2)
+# DOX
 # ---------------------------------------------------------------------------
 
 
@@ -163,7 +160,7 @@ def test_dox_no_shelter_registered_is_backcompat():
 
 
 # ---------------------------------------------------------------------------
-# N2 and Carbon wind-reaeration paths (design spec 3.3 follow-up)
+# N2 and Carbon
 # ---------------------------------------------------------------------------
 
 from clearwater_modules_v3.processes.n2 import N2
@@ -230,13 +227,11 @@ def test_carbon_registered_shelter_equals_reduced_wind():
 
 
 def test_carbon_uses_registered_velocity_in_reaeration():
-    """Carbon's hydraulic reaeration (default option 5, velocity-dependent)
-    now uses the registered velocity, threaded through _ka_tc -> kah_20:
-    two different registered velocities give different CO2 reaeration.
-    Before the hydraulic-forcing fix Carbon ignored the registry velocity
-    and used the constructor scalar (so this would have been equal)."""
+    """Carbon's hydraulic reaeration (default option 10, which depends on
+    velocity) uses the registered velocity: two different velocities give
+    different CO2 reaeration."""
     def rate(velocity):
-        p = Carbon()  # default: hydraulic option 5 (velocity+depth); wind path inert
+        p = Carbon()  # default: hydraulic option 10 (velocity+depth); wind path inert
         reg = _carbon_registry(wind_speed=2.0)  # wind path inert at default options
         reg.register("velocity", _da(velocity))
         p.run(datetime(2026, 1, 1), reg)

@@ -3,10 +3,9 @@
 Consumed by: most NSM1 Process classes (each consults the relevant ``use_*``
 flag to gate constituent-specific kinetics).
 Source: v1 ``clearwater_modules/nsm1/constants.py`` ``GlobalParameters`` /
-``DEFAULT_GLOBALPARAMETERS``, plus ``pressure_mb`` migrated from v1
-``GlobalVars`` since it is a model-level environmental scalar consumed by
-DOX (O2sat) and N2 (N2sat) processes.
-Corrections applied: ``pressure_mb=1013.25`` (was 2026.5).
+``DEFAULT_GLOBALPARAMETERS``, plus ``pressure_mb``, which v1 holds in
+``GlobalVars``. DOX (O2sat) and N2 (N2sat) use it.
+Difference from v1: ``pressure_mb=1013.25`` (v1 has 2026.5).
 See ``parameter_defaults_corrections.md`` Section 1.
 """
 

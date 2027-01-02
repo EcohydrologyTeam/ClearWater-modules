@@ -1,9 +1,7 @@
-# v3 NSM1 default configuration (Phase 8.A, v3 NSM1 implementation plan).
+# v3 NSM1 default configuration.
 #
 # This YAML declares all 11 v3 NSM1 Process classes with sensible default
-# parameters. It is the canonical "ships-with-v3" NSM1 entry point referenced
-# by the v3 NSM1 design specification (Section 14: resolved Q "default YAML").
-# It mirrors the headless Python builder ``build_nsm1_demo``
+# parameters. It mirrors the headless Python builder ``build_nsm1_demo``
 # (``src/clearwater_modules_v3/examples/nsm1_demo_setup.py``) and the demo
 # notebook ``examples/V3/04_Example_NSM1.ipynb``.
 #
@@ -53,13 +51,8 @@ processes:
   # Nitrogen - ammonium / nitrate / organic_nitrogen (mg-N/L).
   - nitrogen: {}
 
-  # Phosphorus - tip / organic_phosphorus (mg-P/L). Note: the canonical
-  # v3 inorganic-P state name is "tip"; the v2 algae overlays now
-  # consume "tip" directly (Phase 8.A Fix 2).
+  # Phosphorus - tip / organic_phosphorus (mg-P/L).
   - phosphorus: {}
-
-  # Carbon - poc / doc / dic (mg-C/L).
-  - carbon: {}
 
   # POM - particulate organic matter (mg/L).
   - pom: {}
@@ -67,16 +60,19 @@ processes:
   # CBOD - carbonaceous biochemical oxygen demand (mg-O2/L).
   - cbod: {}
 
+  # Carbon - poc / doc / dic (mg-C/L). Listed after pom and cbod because it
+  # reads the rates they compute in the same step.
+  - carbon: {}
+
   # DOX - dissolved oxygen (oxygen_dissolved, mg-O2/L).
-  # Hydraulic reaeration enabled with kah_20_user=20 1/d so air-water
-  # exchange can balance algal photosynthesis at typical solar forcing.
-  # The v3 default kah_20_user=0.0 disables reaeration and would let
-  # DOX accumulate non-physically in a closed-box demo.
+  # Reaeration for dox, n2 and carbon is computed from velocity and depth
+  # (hydraulic_reaeration_option 10, the default: the QUAL2K "Internal" rule
+  # of Covar 1976). Option 5 is the legacy NSM method, which selects the formula
+  # by depth only. The three share these settings, so set another option on
+  # one of them only. reaeration_override: True on a process lets it differ.
   - dox:
       parameters:
         pressure_mb: 1013.25
-        kah_20_user: 20.0
-        hydraulic_reaeration_option: 1
 
   # N2 - dissolved dinitrogen / total dissolved gas (mg-N/L).
   - n2:

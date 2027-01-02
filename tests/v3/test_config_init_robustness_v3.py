@@ -1,24 +1,14 @@
-"""v3 config-loader robustness tests.
+"""Error messages of the configuration loader.
 
-Covers three error-reporting improvements to
-``clearwater_modules_v3.config.init`` documented as findings M12, M13,
-and M15 in ``design/clearwater_modules_v3_review_findings.md``:
+* ``_resolve_hotstart`` rejects unsupported file suffixes and names the YAML
+  key when a file cannot be opened.
+* ``_resolve_hotstart`` checks with ``pandas.to_datetime`` that a
+  non-integer ``timestep`` can be parsed.
+* ``init_from_config`` reports a missing required key with its full YAML
+  path (top-level block, list index or source name).
 
-* M12: ``_resolve_hotstart`` rejects unsupported file suffixes upfront
-  and wraps xarray open failures with a message naming the YAML key.
-* M13: ``_resolve_hotstart`` validates a non-integer ``timestep`` via
-  ``pandas.to_datetime`` so YAML typos surface before the value reaches
-  ``Dataset.sel``.
-* M15: ``init_from_config`` reports missing required keys with the full
-  YAML path (top-level block, list index, or source name) rather than
-  bubbling up a bare ``KeyError``.
-
-The M12/M13 tests exercise ``_resolve_hotstart`` directly. The full
-``init_from_config`` reaches ``_resolve_hotstart`` only after process
-construction and model-data wiring, both of which require process
-plug-ins and a populated ``data_sources`` block. Testing the helper
-directly satisfies the spec's "use a minimal config" guidance without
-pulling in those concerns.
+The hotstart tests call ``_resolve_hotstart`` directly, so they need no
+processes or ``data_sources`` block.
 """
 
 from __future__ import annotations
@@ -70,7 +60,7 @@ def _minimal_model_block(tmp_path: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# M12: unsupported suffix and open-failure error wrapping
+# Unsupported suffix and files that cannot be opened
 # ---------------------------------------------------------------------------
 
 
@@ -118,7 +108,7 @@ def test_resolve_hotstart_happy_path_valid_nc(valid_nc_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# M13: timestep parseability
+# Timestep that cannot be parsed
 # ---------------------------------------------------------------------------
 
 
@@ -147,7 +137,7 @@ def test_resolve_hotstart_integer_timestep_passes_through(
 
 
 # ---------------------------------------------------------------------------
-# M15: per-section error messages with full YAML path
+# Messages with the full YAML path
 # ---------------------------------------------------------------------------
 
 
@@ -182,8 +172,7 @@ def test_init_from_config_missing_process_spec_mentions_index(
     list index."""
     config = {
         "model": _minimal_model_block(tmp_path),
-        # Index 0 is a malformed entry. v3 used to surface this as a
-        # bare KeyError or a confusing AttributeError downstream.
+        # Index 0 is a malformed entry.
         "processes": [
             {"some_process": "not-a-mapping"},
         ],
@@ -203,12 +192,9 @@ def test_init_from_config_missing_process_spec_mentions_index(
 def test_init_from_config_missing_data_sources_data_block_names_source(
     tmp_path: Path,
 ):
-    """A data_sources entry missing the required ``data`` block must
-    produce an error message mentioning ``data_sources`` and the
-    offending source name. (The spec's M15 example targets ``provider``;
-    in the v3 implementation, the earliest required key inside a source
-    spec is ``data``, and that is what the per-section validator
-    reports.)"""
+    """A data_sources entry without the required ``data`` block must
+    produce an error message that has ``data_sources`` and the name of the
+    source."""
     source_name = "my_source"
     config = {
         "model": _minimal_model_block(tmp_path),

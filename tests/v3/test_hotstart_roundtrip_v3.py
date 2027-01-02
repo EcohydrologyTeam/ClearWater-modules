@@ -1,29 +1,14 @@
-"""v3 hotstart roundtrip tests.
+"""Hotstart hooks of ``Temperature`` and ``Model``.
 
-The v3 hotstart contract differs from v1's by design (TSM design spec
-section 3.2 resolution 2026-05-04):
+- ``Model`` writes the saved state into the ``VariableRegistry`` before
+  ``init_process`` runs.
+- A process can keep internal state by defining ``to_hotstart()`` and
+  ``from_hotstart(state)``. Both are optional.
+- ``Temperature`` saves ``__skip_first_time_step``. After a hotstart it is
+  ``False`` unless the saved attrs give a value.
 
-- Hotstart preserves *registry* state at the saved time. The Model
-  reads the saved ``xr.Dataset`` and replaces matching variables in the
-  ``VariableRegistry`` before per-process initialization runs.
-- Per-process *substep-internal* state defaults to "fresh start" after
-  hotstart. Each Process may opt in by implementing ``to_hotstart()``
-  and ``from_hotstart(state)``; default is no-op.
-- v3 ``Temperature`` opts in: ``__skip_first_time_step`` is preserved
-  if explicitly carried in the saved-dataset attrs; otherwise it
-  defaults to ``False`` after a hotstart (don't skip the next substep —
-  you're not starting from scratch).
-
-This test file covers, in order:
-
-1. Temperature ``to_hotstart`` / ``from_hotstart`` round-trip.
-2. Model ``to_hotstart`` collection across processes.
-3. Model ``__seed_from_hotstart`` overwrites registry contents.
-4. Model ``__restore_process_hotstart`` invokes ``from_hotstart`` on
-   processes that define it; processes without it are silently skipped.
-5. End-to-end smoke: construct two Models from the same data sources;
-   the second carries ``hotstart_dataset``; init_model runs without
-   error.
+The tests call the private ``Model`` methods directly. Full restarts are in
+``test_model_end_to_end_v3.py``.
 """
 
 from __future__ import annotations
@@ -33,6 +18,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 import xarray as xr
+
+from clearwater_data.variables import DataArrayVariable, VariableRegistry
 
 from clearwater_modules_v3 import Temperature
 from clearwater_modules_v3.model import Model
@@ -74,7 +61,7 @@ def test_temperature_from_hotstart_honors_explicit_false():
 
 
 def test_temperature_to_from_hotstart_roundtrip():
-    """Snapshot a Temperature, mutate the source, restore from snapshot —
+    """Snapshot a Temperature, mutate the source, restore from snapshot -
     final state should match the snapshotted one."""
     t = Temperature(wind_a=0.3, wind_b=1.5, wind_c=3.0)
     saved = t.to_hotstart()  # {skip: True}
@@ -91,32 +78,17 @@ def test_temperature_to_from_hotstart_roundtrip():
 # ---------------------------------------------------------------------------
 
 
-class _StubRegistry:
-    """Minimal VariableRegistry stand-in for unit tests that doesn't need
-    clearwater_data's full VariableRegistry behavior. Just stores
-    name -> value pairs and supports register/get/get_at_time/set_at_time.
-    """
+def _values(registry: VariableRegistry, name: str) -> np.ndarray:
+    return np.asarray(registry.get_variable(name).get_data())
 
-    def __init__(self) -> None:
-        self._data: dict[str, object] = {}
 
-    def register(self, name: str, value) -> None:
-        self._data[name] = value
-
-    def get(self, name: str):
-        return self._data[name]
-
-    def get_at_time(self, name: str, time):
-        return self._data[name]
-
-    def set_at_time(self, name: str, time, value) -> None:
-        self._data[name] = value
-
-    def get_variable(self, name: str):
-        raise KeyError(name)
-
-    def __contains__(self, name: str) -> bool:
-        return name in self._data
+def _static(values, dim: str = "nface") -> DataArrayVariable:
+    """A per-cell variable without a time axis."""
+    return DataArrayVariable(
+        xr.DataArray(np.asarray(values, dtype=float), dims=[dim]),
+        time_dimension=None,
+        space_dimension=dim,
+    )
 
 
 class _StubProcessNoHotstart(Process):
@@ -171,7 +143,7 @@ def _build_minimal_model(
     not called (we exercise its private helpers directly)."""
     return Model(
         processes=tuple(processes),
-        variable_registry=_StubRegistry(),
+        variable_registry=VariableRegistry(),
         variable_data_sources={},
         start_time=datetime(2026, 1, 1, 0, 0, 0),
         end_time=datetime(2026, 1, 1, 0, 5, 0),
@@ -228,25 +200,25 @@ def test_model_seed_from_hotstart_overwrites_registry():
         hotstart_dataset=saved,
         hotstart_timestep=None,  # default to last slice
     )
-    # Pre-seed the stub registry with a value that should be overwritten.
+    # Register a value that should be overwritten.
     registry = model._Model__registry
-    registry.register("water_temperature", xr.DataArray([99.0]))
-    registry.register("alkalinity", xr.DataArray([50.0]))  # only in registry
+    registry.register("water_temperature", _static([99.0]))
+    registry.register("alkalinity", _static([50.0]))  # only in registry
 
     # Invoke the private seeder directly.
     model._Model__seed_from_hotstart()
 
     # ``water_temperature`` was overwritten with the last slice (= 20.0).
     np.testing.assert_array_equal(
-        registry.get("water_temperature").values, np.array(20.0)
+        _values(registry, "water_temperature"), np.array(20.0)
     )
-    # ``salinity`` was added (last slice = 0.3).
+    # ``salinity`` comes from the saved dataset (last slice = 0.3).
     np.testing.assert_array_equal(
-        registry.get("salinity").values, np.array(0.3)
+        _values(registry, "salinity"), np.array(0.3)
     )
     # ``alkalinity`` was left untouched.
     np.testing.assert_array_equal(
-        registry.get("alkalinity").values, np.array([50.0])
+        _values(registry, "alkalinity"), np.array([50.0])
     )
 
 
@@ -265,7 +237,7 @@ def test_model_seed_from_hotstart_with_explicit_integer_index():
     model._Model__seed_from_hotstart()
     registry = model._Model__registry
     np.testing.assert_array_equal(
-        registry.get("water_temperature").values, np.array(19.0)
+        _values(registry, "water_temperature"), np.array(19.0)
     )
 
 
@@ -290,13 +262,13 @@ def test_model_restore_process_hotstart_invokes_opt_in_processes():
         processes=[p_with, p_no],
         hotstart_dataset=saved,
     )
-    # Pre-state: counter is 0.
+    # The counter starts at 0.
     assert p_with._counter == 0
     # Invoke restoration.
     model._Model__restore_process_hotstart()
     # p_with restored from attrs.
     assert p_with._counter == 42
-    # p_no had no from_hotstart — no error, no state change.
+    # p_no has no from_hotstart: no error, no state change.
 
 
 def test_model_restore_process_hotstart_with_empty_attrs():
@@ -320,8 +292,8 @@ def test_model_restore_process_hotstart_with_empty_attrs():
 
 
 def test_model_restore_temperature_hotstart_resets_skip_flag():
-    """The v3 Temperature semantic: post-hotstart, skip_first_time_step
-    is False unless explicitly set in attrs."""
+    """After a hotstart, ``skip_first_time_step`` is False unless it is set
+    in the attrs."""
     t = Temperature(wind_a=0.3, wind_b=1.5, wind_c=3.0)
     # Confirm the initial state is "skip=True".
     assert t.to_hotstart()["temperature.skip_first_time_step"] is True

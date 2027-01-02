@@ -5,9 +5,7 @@ Stateless partitioning primitive ported from v1 NSM1's shared library
 fraction of total inorganic phosphorus (TIP) given a partition coefficient
 and particulate solids concentration.
 
-Phase 9.B audit correction (``design/clearwater_modules_v3_nsm1_audit_c_dox.md``):
-the v1 ``shared.processes.fdp`` (and the inline copy in
-``nsm1.processes``) writes ``1 / (1 + kdpo4 * Solid / 0.000001)``. The
+Unit factor: the v1 ``shared.processes.fdp`` writes ``1 / (1 + kdpo4 * Solid / 0.000001)``. The
 unit factor is inverted: ``kdpo4 [L/kg] * Solid [mg/L]`` carries units
 ``mg/kg``; the conversion to dimensionless requires multiplying by
 ``1e-6 kg/mg`` (equivalently dividing by ``1e6 mg/kg``). Fortran
@@ -15,7 +13,8 @@ unit factor is inverted: ``kdpo4 [L/kg] * Solid [mg/L]`` carries units
 is the correct direction. v3 re-derives the unit factor (``* 1e-6`` ==
 ``/ 1e6``) so the dissolved fraction reduces toward 0 only at
 *physically realistic* particulate-load magnitudes; under the v1 form
-even tiny ``kdpo4 * Solid`` products drive ``fdp`` to ~0.
+even tiny ``kdpo4 * Solid`` products drive ``fdp`` to ~0. The v1 NSM1 model
+uses its own ``fdp`` in ``nsm1.processes``, which returns 1 for any ``kdpo4``.
 """
 
 import xarray as xr

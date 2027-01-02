@@ -1,20 +1,13 @@
-"""Capture the Phase 0 gold-reference coupled-run trajectory.
+"""Save the trajectory of the coupled NSM1 demo as a baseline.
 
-Runs the v3 NSM1 5-cell synthetic-mesh demo for N substeps with a fixed
-RNG seed and saves the full state-variable trajectory (every substep,
-every cell, every state) to a NetCDF file under
-``tests/v3/nsm1/baseline/baseline_coupled_trajectory_<commit>.nc``.
-
-This is the load-bearing artifact of the pattern-alignment
-specification's §11 zero-regression contract: every subsequent phase
-commit must reproduce this NetCDF bit-identically when no
-``REGISTRY_DIAGNOSTICS`` names are pre-registered.
+Runs the 5-cell v3 NSM1 demo for 4,320 substeps and writes every state
+variable at every substep and cell to
+``baseline_coupled_trajectory_<label>.nc`` next to this script. An existing
+file with the same label is overwritten. ``test_coupled_demo_parity.py`` and
+``check_baseline_parity.py`` compare the demo with the baseline.
 
 Usage:
-    pixi run python tests/v3/nsm1/baseline/capture_baseline_trajectory.py <commit-short-hash>
-
-The script writes ``baseline_coupled_trajectory_<commit>.nc`` next to
-itself.
+    pixi run --environment dev python tests/v3/nsm1/baseline/capture_baseline_trajectory.py <label>
 """
 
 from __future__ import annotations
@@ -23,11 +16,9 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# Match tests/v3/conftest.py: the streaming-repo ``src/`` must be on
-# sys.path so we import the in-tree clearwater_modules_v3 and not the
-# vendored editable install. Repo root is two parents above the
-# baseline directory.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+# Import clearwater_modules_v3 from this repository and not from another
+# installed copy. This file is in tests/v3/nsm1/baseline.
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC = _REPO_ROOT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -35,17 +26,15 @@ if _SRC.is_dir() and str(_SRC) not in sys.path:
 import numpy as np
 import xarray as xr
 
-# Spec target: 4,320 substeps. With time_step = 5 min, this is 15 days
-# of model time.
+# 4,320 substeps of 5 min are 15 days of model time.
 N_SUBSTEPS = 4320
 
-# Fixed RNG seed (the demo currently uses deterministic ICs; the seed
-# is captured here for future scenarios that might introduce
-# stochastic forcing).
+# The demo is deterministic. The seed is stored in the file so that the
+# parity check starts from the same random state.
 RNG_SEED = 20260513
 
 
-def main(commit: str) -> Path:
+def main(label: str) -> Path:
     from clearwater_modules_v3.examples import build_nsm1_demo
 
     np.random.seed(RNG_SEED)
@@ -81,19 +70,19 @@ def main(commit: str) -> Path:
             "cell": np.arange(n_cells, dtype=np.int64),
         },
         attrs={
-            "commit": commit,
+            "label": label,
             "rng_seed": RNG_SEED,
             "n_substeps": N_SUBSTEPS,
             "n_cells": n_cells,
             "time_step_seconds": int(demo.time_step.total_seconds()),
             "start_time_iso": start.isoformat(),
-            "scope": "v3 NSM1 1.0.0 + pattern-alignment baseline",
-            "purpose": "Phase 0 gold reference for §11 zero-regression contract",
+            "scope": "v3 NSM1 coupled demo",
+            "purpose": "Reference for the bit-identical parity check",
         },
     )
 
-    out_path = Path(__file__).parent / f"baseline_coupled_trajectory_{commit}.nc"
-    # Use NETCDF4 with no compression so bit-identicality is preserved
+    out_path = Path(__file__).parent / f"baseline_coupled_trajectory_{label}.nc"
+    # Use NETCDF4 with no compression so the values are preserved exactly
     # across reads. Compression with shuffle/zlib is not byte-stable
     # across libnetcdf versions.
     ds.to_netcdf(out_path, format="NETCDF4", engine="netcdf4")
@@ -101,6 +90,6 @@ def main(commit: str) -> Path:
 
 
 if __name__ == "__main__":
-    commit = sys.argv[1] if len(sys.argv) > 1 else "unknown"
-    out = main(commit)
+    label = sys.argv[1] if len(sys.argv) > 1 else "unknown"
+    out = main(label)
     print(f"Wrote {out}")

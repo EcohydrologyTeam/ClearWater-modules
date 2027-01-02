@@ -17,20 +17,14 @@ Development Setup
       git clone https://github.com/YOUR_USERNAME/ClearWater-modules.git
       cd ClearWater-modules
 
-3. Create a development environment:
+3. Clone ClearWater-data and ClearWater-riverine into the same folder, and create the development environment:
 
    .. code-block:: bash
 
-      conda env create -f environment.yml
-      conda activate clearwater-modules
+      pixi install -e dev
+      pixi shell -e dev
 
-4. Install in development mode:
-
-   .. code-block:: bash
-
-      conda develop .
-
-5. Create a feature branch:
+4. Create a feature branch:
 
    .. code-block:: bash
 
@@ -46,7 +40,7 @@ We follow PEP 8 style guidelines with the following specifications:
 
 - Line length: 88 characters (Black formatter default)
 - Use type hints where appropriate
-- Docstrings: NumPy style
+- Docstrings: the style of the file that you edit
 
 Example:
 
@@ -85,13 +79,15 @@ Example:
 Code Organization
 ~~~~~~~~~~~~~~~~~
 
-- Each module should have its own directory
-- Separate concerns into different files:
-  - ``constants.py``: Physical constants
-  - ``state_variables.py``: Time-varying state
-  - ``static_variables.py``: Parameters
-  - ``processes.py``: Scientific calculations
-  - ``model.py``: Main interface
+In ``clearwater_modules_v3``, each process is one file in ``processes``, with its default parameters in ``parameters``.
+
+In ``clearwater_modules`` (v1), each module has its own directory, with these files:
+
+- ``constants.py``: Physical constants
+- ``state_variables.py``: Time-varying state
+- ``static_variables.py``: Parameters
+- ``processes.py``: Scientific calculations
+- ``model.py``: Main interface
 
 Testing
 -------
@@ -134,14 +130,14 @@ Run the test suite:
 
 .. code-block:: bash
 
-   # Run all tests
+   # Run the tests of clearwater_modules_v3
    pytest
    
    # Run specific test file
-   pytest tests/test_my_feature.py
+   pytest tests/v3/test_my_feature.py
    
-   # Run with coverage
-   pytest --cov=clearwater_modules
+   # Run the tests of the older packages
+   pytest tests --ignore=tests/v3
 
 Documentation
 -------------
@@ -285,25 +281,36 @@ Development Guidelines
 Module Architecture
 ~~~~~~~~~~~~~~~~~~~
 
-New modules should follow the established pattern:
+A process in ``clearwater_modules_v3`` is a subclass of ``Process``. It lists the variables that it reads and writes, and ``run`` advances its state by one time step:
 
 .. code-block:: python
 
-   # my_module/model.py
-   from clearwater_modules.base import WaterQualityModule
-   
-   class MyModule(WaterQualityModule):
-       def __init__(self):
-           super().__init__()
-           self.name = "MyModule"
-       
-       def initialize(self, state_vars, static_vars):
-           """Initialize the module."""
-           pass
-       
-       def step(self, timestep):
-           """Advance one timestep."""
-           pass
+   from datetime import timedelta
+
+   from clearwater_modules_v3.processes.base import Process, ProcessFactory
+
+   class Decay(Process):
+       """First-order decay of a tracer."""
+
+       variables = ["tracer"]
+       output_variables = ["tracer"]
+
+       def __init__(self, rate=0.1, time_step=timedelta(minutes=5)):
+           super().__init__(time_step)
+           self.rate = rate  # 1/day
+
+       def run(self, time, registry):
+           tracer = registry.get_at_time("tracer", time)
+           days = self.time_step_seconds / 86400.0
+           registry.set_at_time("tracer", time, tracer * (1.0 - self.rate * days))
+
+   @ProcessFactory.register("decay")
+   def decay_from_config(config, registry):
+       return Decay(**config)
+
+The name given to ``ProcessFactory.register`` is the name of the process in the configuration file.
+
+A model in ``clearwater_modules`` (v1) is a subclass of ``clearwater_modules.base.Model``. Its variables are registered with the decorator ``clearwater_modules.base.register_variable``.
 
 Performance Considerations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

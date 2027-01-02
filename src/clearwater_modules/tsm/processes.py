@@ -161,10 +161,18 @@ def ri_number(
         density_air_sat: Saturation density of air (kg/m3)
         wind_speed: Wind speed (m/s)
     """
+    #print(f'    Richardson Number: {float(gravity *
+    #    (density_air - density_air_sat) *
+    #    2.0 / (density_air * (wind_speed**2.0)))}')
+    #print(f'      gravity: {float(gravity)}')
+    #print(f'      density_air: {float(density_air)}')
+    #print(f'      density_air_sat: {float(density_air_sat)}')
+    #print(f'      wind_speed: {float(wind_speed)}')
+
     return (
         gravity *
         (density_air - density_air_sat) *
-        2.0 / (density_air * (wind_speed**2.0))
+        2.0 / (density_air * (wind_speed**2.0))        
     )
 
 
@@ -214,18 +222,10 @@ def mf_latent_heat_vaporization(
     water_temp_k: xr.DataArray
 ) -> xr.DataArray:
     """
-    Compute the latent heat of vaporization (J/kg) as a function of water temperature (Kelvin).
-
-    The polynomial coefficients (2.5e6 J/kg intercept; -2385.74 J/kg/K slope) are
-    calibrated for water temperature in degrees CELSIUS (Lv ≈ 2.50 MJ/kg at 0 °C,
-    2.45 MJ/kg at 20 °C). The input is in Kelvin per the kernel's dynamic-variable
-    registration, so we convert before applying the formula. The previous version
-    omitted this conversion, producing Lv ~26-27% too low across the typical
-    surface-water range, which underestimated evaporative cooling and biased
-    simulated water temperatures warm.
+    Compute the latent heat of vaporization (J/kg) as a function of water temperature (Kelvin)
     """
-    water_temp_c = water_temp_k - 273.15
-    return 2499999 - 2385.74 * water_temp_c
+
+    return 2499999 - 2385.74 * water_temp_k
 
 
 def mf_cp_water(
@@ -292,6 +292,13 @@ def wind_function(
         wind_c: Wind function coefficient (unitless)
         wind_speed: Wind speed (m/s)
     """
+    #print(f'    Wind Function terms:')
+    #print(f'      richardson_function: {float(ri_function)}')
+    #print(f'      wind_a: {float(wind_a)}')
+    #print(f'      wind_b: {float(wind_b)}')
+    #print(f'      wind_c: {float(wind_c)}')
+    #print(f'      wind_speed: {float(wind_speed)}')
+
     return (
         ri_function * (
             (wind_a / 1000000.0) +
@@ -318,6 +325,14 @@ def mf_q_longwave_down(
     Returns:
         Downwelling longwave radiation (W/m2, float)
     """
+    #print(f'    Longwave down terms:')
+    #print(f'      cloudiness_term: {float(1.0 + 0.17 * cloudiness**2)}')
+    #print(f'        cloudiness_frac: {float(cloudiness)}')
+    #print(f'      emissivity_air: {float(emissivity_air)}')
+    #print(f'      stefan_boltzmann: {float(stefan_boltzmann)}')
+    #print(f'      air_temp_term: {float(air_temp_k**4.0)}')
+    #print(f'        air_temp_k: {float(air_temp_k)}')
+
     return (1.0 + 0.17 * cloudiness**2) * emissivity_air * stefan_boltzmann * air_temp_k**4.0
 
 
@@ -353,6 +368,16 @@ def q_latent(
         esat_mb: Saturation vapour pressure (mb)
         eair_mb: Vapour pressure of air (mb)
     """
+    #print(f'    Latent heat terms:')
+    #print(f'      atmospheric pressure: {float(pressure_mb)}')
+    #print(f'      latent_heat_vaporization: {float(lv)}')
+    #print(f'        water_temperature: Not Readily Available')
+    #print(f'      water_density: {float(density_water)}')
+    #print(f'      wind_function: {float(wind_function)}')
+    #print(f'        wind_speed: Not Readily Available')
+    #print(f'      saturation_vapor_pressure: {float(esat_mb)}')
+    #print(f'      atmospheric_vapor_pressure: {float(eair_mb)}')
+
     return (
         (0.622 / pressure_mb) *
         lv *
@@ -443,6 +468,14 @@ def q_net(
         dt: Change in time (days)
     """
 
+    #print(f'    sensible: {float(q_sensible)}')
+    #print(f'    solar: {float(q_solar)}')
+    #print(f'    sediment: {float(q_sediment)}')
+    #print(f'    longwave: {float(q_longwave_down)}')
+    #print(f'    upwelling: {float(q_longwave_up * -1)}')
+    #print(f'    latent: {float(q_latent * -1)}')
+    #print(f'    net flux: {float((q_sensible + q_solar + q_sediment + q_longwave_down - q_longwave_up - q_latent) * 86400 * dt)}')
+
     return (
         q_sensible +
         q_solar +
@@ -459,68 +492,21 @@ def dTdt_water_c(
     volume: xr.DataArray,
     density_water: xr.DataArray,
     cp_water: xr.DataArray,
-    q_net_depth_ramp_ref: xr.DataArray,
-    dTdt_max_per_hour: xr.DataArray,
-    dt: xr.DataArray,
 ) -> xr.DataArray:
-    """Water temperature change (C), with thin-water flux ramp + rate cap.
-
-    The base form is q_net * surface_area / (volume * rho * cp), which is
-    equivalent to q_net / (depth * rho * cp). At small depth this expression
-    is numerically stiff: an explicit-Euler substep delivers the full surface
-    flux through a column with vanishing thermal mass, producing per-substep
-    delta T that exceeds physical bounds. Two regularisations:
-
-    1. Depth ramp: multiply q_net by min(1.0, depth / q_net_depth_ramp_ref),
-       where depth = volume / surface_area. Set q_net_depth_ramp_ref = 0.0
-       to disable (legacy behavior).
-    2. Rate cap: clip dTdt to +/- (dTdt_max_per_hour * dt_hours). Set
-       dTdt_max_per_hour = +inf to disable.
+    """Water temperature change (C).
 
     Args:
-        q_net: Net heat flux (W/m^2 * s, i.e. energy-per-substep per the
-            existing q_net process which already multiplies by 86400 * dt)
+        q_net: Net heat flux (W/m^2)
         surface_area: Surface area (m^2)
         volume: Volume (m^3)
         density_water: Water density (kg/m^3)
         cp_water: Water specific heat (J/kg/K)
-        q_net_depth_ramp_ref: Depth-ramp reference (m); 0.0 disables ramp
-        dTdt_max_per_hour: Max |dTdt| rate (K/hr); +inf disables cap
-        dt: Substep size (days); used to derive dt_hours for the cap
     """
-    # Derive depth defensively. The orchestrator guarantees surface_area > 0
-    # for active TSM cells, but guard against zero/negative anyway so the
-    # kernel is safe under any caller.
-    depth = xr.where(
-        surface_area > 0.0,
-        volume / surface_area,
-        0.0,
+    return (
+        q_net *
+        surface_area /
+        (volume * density_water * cp_water)
     )
-    # Numerical noise can produce slightly negative depths; clamp.
-    depth = xr.where(depth > 0.0, depth, 0.0)
-
-    # Depth ramp. q_net_depth_ramp_ref == 0.0 disables (ramp = 1.0 everywhere).
-    ramp = xr.where(
-        q_net_depth_ramp_ref > 0.0,
-        xr.ufuncs.minimum(
-            1.0,
-            depth / xr.ufuncs.maximum(q_net_depth_ramp_ref, 1e-30),
-        ),
-        1.0,
-    )
-
-    # Base energy balance with ramped flux.
-    dTdt = (q_net * ramp * surface_area) / (volume * density_water * cp_water)
-
-    # Rate cap. dTdt is the per-substep delta T (K). The cap is a rate
-    # (K/hr) multiplied by the substep length in hours. dt is in days.
-    dt_hours = dt * 24.0
-    cap = dTdt_max_per_hour * dt_hours
-    # +inf cap is a no-op for finite dTdt: minimum(+inf, x) == x and
-    # maximum(-inf, x) == x.
-    dTdt = xr.ufuncs.maximum(-cap, xr.ufuncs.minimum(cap, dTdt))
-
-    return dTdt
 
 
 def t_water_c(

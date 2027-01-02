@@ -1,47 +1,31 @@
 """v3 NSM1 ``Alkalinity`` Process.
 
-Phase 6 (v3 NSM1 design spec, Section 11 Phase 6, Section 5 Alkalinity
-design notes, Section 14 resolved Q). v3-native (NOT a v2 overlay; v2
-has no Alkalinity Process).
-
 Alkalinity has source/sink coupling to Nitrogen (nitrification consumes
 alk, denitrification produces alk) and the algae Processes (algal
 growth/respiration coupling, fractionated by NH4 vs NO3 uptake).
 
 Carbonate-equilibrium pH is computed as a **derived diagnostic** from
 (Alkalinity, DIC, water temperature) via the NSM1-I Newton/bisection
-solver (``utils.carbonate.carbonate_ph``, ported from
-``fortran/NSM1/05_additional_variables/nsmi_alkalinity.f90``). pH is
-diagnostic only — in NSM1-I the DIC reaeration term uses a constant
-free-CO2 fraction (``Fco2 = 0.2``), so pH does not feed back into the DIC,
-alkalinity, or any other kinetics. It is written to the registry only when
-``"pH"`` is pre-registered (the opportunistic-diagnostic contract), so the
-state trajectory is unchanged whether or not pH is requested.
+solver (``utils.carbonate.solve_ph``, from Fortran
+``nsmi_alkalinity.f90``). The pH
+written here is diagnostic. ``Carbon`` solves the same equilibrium from the
+start-of-step alkalinity and DIC to get the free CO2 fraction for its gas
+exchange term, and does not read this value. pH is written to the registry
+only when ``"pH"`` is pre-registered, so the state trajectory is unchanged
+whether or not pH is requested.
 
-Known limitation — NSM1-SCI-A1 (gold-standard spec C5; E2 author
-decision: stage with NSM2). The algal/benthic-algae alkalinity coupling
-is computed on a **carbon-routed** basis: the alkalinity flux is scaled
-by the algal growth/respiration *carbon* flux (``rca``/``rcb``) and the
-NH4-vs-NO3 uptake split. The process it approximates is intrinsically
-**nitrogen-driven** — CE-QUAL-W2 (``water-quality.f90``) and Stumm &
-Morgan compute the algal alkalinity change from the algal *nitrogen*
-flux directly. The carbon-routed form is self-consistent with the
-N-flux form only at *exact* Redfield N:C; NSM1's stoichiometric
-``AWn/AWc`` is ~2% off Redfield, so the two differ by ~2% wherever
-algal uptake drives alkalinity. This is a **formulation limitation
-beyond NSM1-CA-1** (CA-1 fixed the carbon-ratio *magnitude*; SCI-A1 is
-about the carbon-vs-nitrogen *basis*). It is **not** a v3 1.0 gate
-blocker because it is explicitly documented here and in
-``parameter_defaults_corrections.md``; the proper fix — reimplementing
-the algal alkalinity term on the N-flux basis as CE-QUAL-W2 does — is
-**scheduled for NSM2** (v3 1.1+). (The carbonate/pH solver, formerly
-deferred alongside it, is now implemented as the diagnostic described
-above; it is part of NSM1-I.)
+Basis of the algal terms: the alkalinity flux is scaled by the algal
+growth/respiration carbon flux (``rca``/``rcb``) and the NH4-vs-NO3 uptake
+split. CE-QUAL-W2 (``water-quality.f90``) and Stumm & Morgan compute it from
+the algal nitrogen flux. The two forms agree at the Redfield N:C ratio; the
+NSM1 ratio ``AWn/AWc`` is ~2% off Redfield, so they differ by ~2% where
+algal uptake drives alkalinity.
 
 Kinetics (mirrors v1 ``processes.py:3246-3447``):
 
     dAlk/dt = + r_alkden * (1 - DOX/(DOX+KsOxdn)) * kdnit_tc * NO3 * 50000   (denit source)
               - r_alkn  * (1 - exp(-KNR*DOX)) * knit_tc * NH4 * 50000        (nitrif sink)
+              + r_alkorgn * kon_tc * OrgN * 50000                             (OrgN hydrolysis source)
               - (r_alkaa * fNH4 - r_alkan * (1 - fNH4)) * ApGrowth * rca * 50000
                                                                               (algal growth coupling
                                                                                -- net sink under NH4
@@ -52,17 +36,15 @@ Kinetics (mirrors v1 ``processes.py:3246-3447``):
                                                                               (benthic algae growth)
               + r_alkba * AbRespiration * rcb * Fb / depth * 50000            (benthic algae respiration)
 
-In v3 the production-side terms are read from the upstream Processes' cached
-*step-scoped flux rates* rather than recomputed locally:
+The production-side terms are read from the rates stored by the other
+processes:
 
 * Nitrogen: ``nitrification_flux_rate`` (mg-N/L/d), ``denitrification_flux_rate``
-  (mg-N/L/d). These are absolute-value magnitudes — see Phase 2.B Item 1.
-  Multiplying by ``r_alkn * 50000`` and ``r_alkden * 50000`` yields the
-  alkalinity change rate in mg-CaCO3/L/d. The DOX-Monod attenuation that
-  v1 applied locally inside ``Alk_nitrification`` / ``Alk_denitrification``
-  is already baked into the upstream flux (Nitrogen.run computes
-  ``ammonium_nitrification`` / ``nitrate_denitrification`` with the same
-  Monod term), so we do not re-apply it here.
+  (mg-N/L/d) and ``orgn_hydrolysis_rate`` (mg-N/L/d), all positive magnitudes.
+  Multiplying by ``r_alkn * 50000``, ``r_alkden * 50000`` and
+  ``r_alkorgn * 50000`` yields the alkalinity change rate in mg-CaCO3/L/d. Nitrogen has already applied the
+  oxygen dependence that v1 applies inside ``Alk_nitrification`` /
+  ``Alk_denitrification``.
 * FloatingAlgae: ``algal_growth_rate`` (ug-Chla/L/d),
   ``algal_respiration_rate`` (ug-Chla/L/d), ``algal_nh4_uptake_fraction``.
 * BenthicAlgae: ``balgae_growth_rate`` (g-D/m^2/d),
@@ -74,34 +56,39 @@ Stoichiometric ratios (from ``ALKALINITY_DEFAULTS``):
 * ``r_alkan`` = 18/106/12/1000 eq/mg-C — algal photosynthesis, NO3 path.
 * ``r_alkn``  = 2/14/1000      eq/mg-N — nitrification (Alk sink).
 * ``r_alkden`` = 1/14/1000     eq/mg-N — denitrification (Alk source);
-  1 eq/mol-N, CE-QUAL-W2 + Stumm & Morgan. NSM1-SCI-N1 fix: a
-  deliberate divergence from upstream Fortran (=4/14/1000, 4x high).
+  1 eq/mol-N (CE-QUAL-W2; Stumm & Morgan). Fortran has 4/14/1000.
+* ``r_alkorgn`` = 1/14/1000    eq/mg-N - hydrolysis of organic N to NH4 (Alk source).
 * ``r_alkba`` = 14/106/12/1000 eq/mg-C — benthic algae photosynthesis, NH4 path.
 * ``r_alkbn`` = 18/106/12/1000 eq/mg-C — benthic algae photosynthesis, NO3 path.
+
+Hydrolysis of organic N: each mole of NH4 produced adds 1 eq of alkalinity.
+v1 and Fortran (``modAlkalinity.f90``) omit this term; set
+``use_OrgN_alkalinity`` to False to omit it here. ``orgn_hydrolysis_rate`` is
+the only path from organic N to NH4 in the water column. NH4 from algal
+respiration is in the algal respiration term, and N from algal death goes to
+organic N first. Release of NH4 from the bed (``rnh4_20``) is a prescribed flux
+and adds no alkalinity.
 
 The literal factor of ``50000`` converts eq/L to mg-CaCO3/L (CaCO3
 equivalent weight = 50 g/eq = 50000 mg/eq).
 
 DEFAULTS sources (composed from four parameter groups):
 
-* ``parameters.alkalinity``: 6 stoichiometric ratios (above).
+* ``parameters.alkalinity``: 7 stoichiometric ratios (above) and
+  ``use_OrgN_alkalinity``.
 * ``parameters.global_parameters``: feature flags (``use_NH4``, ``use_NO3``,
-  ``use_DOX``, ``use_Algae``, ``use_Balgae``).
+  ``use_Algae``, ``use_Balgae``).
 * ``parameters.algae``: ``AWc``, ``AWa`` -- raw stoichiometric weights.
   The algal-coupling terms use the *intensive* carbon:chlorophyll ratio
-  ``rca = AWc / AWa`` (mg-C/ug-Chla), formed at point of use (mirrors
-  ``carbon.py:495-496``, Fortran ``modAlgae``, and NSM1 v1
-  ``processes.py:337-347``). It is **not** ``AWc`` alone.
+  ``rca = AWc / AWa`` (mg-C/ug-Chla), formed at point of use (as in
+  Fortran ``modAlgae`` and v1 ``processes.py:337-347``).
 * ``parameters.balgae``: ``BWc``, ``BWd`` -- raw stoichiometric weights.
   Benthic terms use the intensive carbon:dry-weight ratio
   ``rcb = BWc / BWd`` (mg-C/mg-D), formed at point of use. ``Fb``
   (bottom-area fraction).
 
-Coupling pattern: every cross-Process value is read via
-``getattr(..., default=0)`` so missing siblings degrade gracefully.
-
-Per design spec Section 11, this Process **is** wired into the package
-``__init__`` here (registration under Phase 6 acceptance criteria).
+Rates of other processes are read with ``getattr(..., default=0)``, so an
+absent process contributes nothing.
 """
 
 from __future__ import annotations
@@ -116,6 +103,7 @@ import xarray as xr
 from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
+from clearwater_modules_v3.parameters.shared import share_parameters
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
 from clearwater_modules_v3.utils.numerics import (
     Diagnostics,
@@ -149,6 +137,7 @@ class Alkalinity(Process):
 
     * Denitrification (NO3 -> N2):           Alk source.
     * Nitrification (NH4 -> NO3):            Alk sink.
+    * Organic N hydrolysis (OrgN -> NH4):    Alk source.
     * Algal photosynthesis:                  Alk sink under NH4 uptake,
       Alk source under NO3 uptake; net depends on
       ``algal_nh4_uptake_fraction``.
@@ -172,31 +161,31 @@ class Alkalinity(Process):
         "water_temperature",
         "depth",
     ]
+    optional_variables = (
+        "dic",
+    )
 
     # Class-level v3 defaults. Lazy-loaded on first instantiation;
     # composed from the relevant v3 parameter groups (see module
     # docstring).
-    # Wet/dry masking (C5): the per-cell state this process WRITES, so
-    # Model.__apply_wet_mask masks only the output on dry cells, never the
-    # input forcings. Mirrors n2/floating_algae/temperature. Persisted in
-    # run() via set_at_time("alkalinity") (pH is a diagnostic, left unmasked).
+    # State that ``run`` writes. Cells without water, and cells outside the wet
+    # mask, keep these values; see ``processes/base.py``.
+    # pH is a diagnostic and is not in the list.
     output_variables = ["alkalinity"]
+
+    # Processes whose rates Alkalinity reads in ``run``. Those in the model must
+    # be listed before Alkalinity.
+    upstream_processes = ("FloatingAlgae", "BenthicAlgae", "Nitrogen")
 
     DEFAULTS: dict[str, float | int | bool] = {}
 
-    # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
-    # surface Alkalinity exposes via the opportunistic-write loop in
-    # ``run``. Each name maps to a ``self.<name>`` cache attribute set
-    # inside ``_change_with_components`` and matches the inventory in
-    # ``design/clearwater_modules_v3_nsm1_appendix_a_diff.md`` §3.
+    # Diagnostics that ``run`` writes when the same name is in the registry.
+    # Each one is a ``self.<name>`` attribute set in
+    # ``_change_with_components``.
     #
-    # Note: 4 of 6 Appendix A names differ from the pre-Phase-9 cache
-    # attribute names (``alk_nitrification_rate`` ->
-    # ``alk_nitrification_sink_rate``, etc.). The legacy attribute names
-    # are preserved as aliases (set as side effects in
-    # ``_change_with_components``) for back-compat with
-    # ``test_alkalinity_v1_parity_v3.py`` and ``test_alkalinity_tier1.py``,
-    # which read them via getattr.
+    # Four of these have a second attribute name that other code reads
+    # (``alk_nitrification_rate`` for ``alk_nitrification_sink_rate``, etc.);
+    # ``_change_with_components`` sets both.
     REGISTRY_DIAGNOSTICS: tuple[str, ...] = (
         "alk_nitrification_sink_rate",
         "alk_denitrification_source_rate",
@@ -204,6 +193,7 @@ class Alkalinity(Process):
         "alk_algal_respiration_rate",
         "alk_balgae_growth_rate",
         "alk_balgae_respiration_rate",
+        "alk_orgn_hydrolysis_rate",
     )
 
     def __init__(
@@ -213,8 +203,8 @@ class Alkalinity(Process):
     ) -> None:
         Process.__init__(self, time_step)
 
-        # Lazy-load DEFAULTS by composing from the relevant v3 parameter
-        # groups. Mirrors the Phase 5.B DOX multi-group composition.
+        # DEFAULTS are composed from the relevant v3 parameter groups on
+        # first instantiation.
         if not type(self).DEFAULTS:
             from clearwater_modules_v3.parameters.alkalinity import (
                 DEFAULTS as ALKALINITY_DEFAULTS,
@@ -236,25 +226,17 @@ class Alkalinity(Process):
             for k in (
                 "use_NH4",
                 "use_NO3",
-                "use_DOX",
                 "use_Algae",
                 "use_Balgae",
             ):
                 composed[k] = GLOBAL_PARAM_DEFAULTS.get(k, True)
-            # Algal stoichiometry: carry the raw weights AWc/AWa; the
-            # intensive ratio rca = AWc/AWa (mg-C/ug-Chla) is formed at
-            # point of use (mirrors carbon.py:495-496, v1
-            # processes.py:337-347, Fortran modAlgae). NSM1-CA-1 fix
-            # (gold-standard spec A1, 2026-05-16): pre-fix v3 bound
-            # rca = AWc (raw, =40), inflating the floating-algae
-            # alkalinity flux by AWa = 1000x.
+            # Raw weights AWc/AWa; the ratio rca = AWc/AWa (mg-C/ug-Chla) is
+            # formed at point of use (v1 processes.py:337-347, Fortran
+            # modAlgae).
             composed["AWc"] = ALGAE_DEFAULTS["AWc"]
             composed["AWa"] = ALGAE_DEFAULTS["AWa"]
-            # Benthic algae stoichiometry: carry raw BWc/BWd; the
-            # intensive ratio rcb = BWc/BWd (mg-C/mg-D) is formed at
-            # point of use. Pre-CA-1-fix v3 bound rcb = BWc (raw, =40),
-            # inflating the benthic flux by BWd = 100x. Fb is the
-            # bottom-area fraction.
+            # Raw weights BWc/BWd; the ratio rcb = BWc/BWd (mg-C/mg-D) is
+            # formed at point of use. Fb is the bottom-area fraction.
             composed["BWc"] = BALGAE_DEFAULTS["BWc"]
             composed["BWd"] = BALGAE_DEFAULTS["BWd"]
             composed["Fb"] = BALGAE_DEFAULTS.get("Fb", 0.9)
@@ -263,6 +245,7 @@ class Alkalinity(Process):
 
         # Merge user overrides over the composed defaults.
         user_params = parameters or {}
+        self.user_parameters = dict(user_params)
         unknown_keys = set(user_params) - set(self.DEFAULTS)
         for key in sorted(unknown_keys):
             logger.warning(
@@ -279,6 +262,7 @@ class Alkalinity(Process):
         self.alk_nitrification_rate: ArrayLike = 0.0
         self.alk_denitrification_rate: ArrayLike = 0.0
         self.alk_algal_growth_rate: ArrayLike = 0.0
+        self.alk_orgn_hydrolysis_rate: ArrayLike = 0.0
         self.alk_algal_respiration_rate: ArrayLike = 0.0
         self.alk_benthic_algae_growth_rate: ArrayLike = 0.0
         self.alk_benthic_algae_respiration_rate: ArrayLike = 0.0
@@ -289,7 +273,7 @@ class Alkalinity(Process):
         self.diagnostics = Diagnostics()
 
         # Coupling flags. Defaulted here so ``run`` works without an
-        # explicit ``init_process`` call (e.g. Tier 1 unit tests).
+        # explicit ``init_process`` call.
         self.use_floating_algae: bool = False
         self.use_benthic_algae: bool = False
         self.use_nitrogen: bool = False
@@ -312,6 +296,7 @@ class Alkalinity(Process):
         has_proc = getattr(model, "has_process", None)
         if has_proc is None:
             return
+        share_parameters(model)
 
         if model.has_process("FloatingAlgae"):
             self.use_floating_algae = True
@@ -377,6 +362,20 @@ class Alkalinity(Process):
             denit_flux = 0
         return self.r_alkden * denit_flux * EQ_TO_MG_CACO3
 
+    def _orgn_hydrolysis_alk_source(self) -> ArrayLike:
+        """Alk source from hydrolysis of organic N to NH4 (mg-CaCO3/L/d).
+
+        ``r_alkorgn * orgn_hydrolysis_rate * 50000``. Returns 0 when
+        ``use_OrgN_alkalinity`` or ``use_NH4`` is False, or when there is no
+        Nitrogen process.
+        """
+        if not (self.use_OrgN_alkalinity and self.use_NH4):
+            return 0
+        if not (self.use_nitrogen and self.nitrogen_process is not None):
+            return 0
+        hydrolysis = getattr(self.nitrogen_process, "orgn_hydrolysis_rate", 0)
+        return self.r_alkorgn * hydrolysis * EQ_TO_MG_CACO3
+
     def _floating_algae_growth_alk_flux(self) -> ArrayLike:
         """Floating-algae growth coupling (mg-CaCO3/L/d). v1 ``Alk_algal_growth``.
 
@@ -412,9 +411,7 @@ class Alkalinity(Process):
         # rca: intensive algal C:Chla ratio = AWc/AWa (mg-C/ug-Chla).
         # ApGrowth (ug-Chla/L/d) * rca (mg-C/ug-Chla) = mg-C/L/d;
         # * stoich (eq/mg-C) * 50000 (mg-CaCO3/eq) -> mg-CaCO3/L/d.
-        # NSM1-CA-1 fix (gold-standard spec A1): was ``rca = self.AWc``
-        # (raw weight, =40), a 1000x (=AWa) overstatement. Mirrors
-        # carbon.py:495 and v1 processes.py:347.
+        # Same ratio as v1 processes.py:347.
         rca = self.AWc / self.AWa
         return (
             (self.r_alkaa * ap_uptake_fr_nh4
@@ -439,8 +436,7 @@ class Alkalinity(Process):
         ap_resp = getattr(
             self.floating_algae_process, "algal_respiration_rate", 0
         )
-        # NSM1-CA-1 fix (spec A1): intensive rca = AWc/AWa (mg-C/ug-Chla);
-        # was raw ``self.AWc`` (=40), a 1000x overstatement.
+        # rca = AWc/AWa (mg-C/ug-Chla).
         rca = self.AWc / self.AWa
         return ap_resp * self.r_alkaa * rca * EQ_TO_MG_CACO3
 
@@ -467,9 +463,7 @@ class Alkalinity(Process):
         ab_uptake_fr_nh4 = getattr(
             self.benthic_algae_process, "balgae_nh4_uptake_fraction", 0.5
         )
-        # NSM1-CA-1 fix (spec A1): intensive rcb = BWc/BWd (mg-C/mg-D);
-        # was raw ``self.BWc`` (=40), a 100x (=BWd) overstatement.
-        # Mirrors carbon.py:496 and v1 processes.py.
+        # rcb = BWc/BWd (mg-C/mg-D), as in v1 processes.py.
         rcb = self.BWc / self.BWd
         return (
             (1.0 / depth)
@@ -496,8 +490,7 @@ class Alkalinity(Process):
         ab_resp = getattr(
             self.benthic_algae_process, "balgae_respiration_rate", 0
         )
-        # NSM1-CA-1 fix (spec A1): intensive rcb = BWc/BWd (mg-C/mg-D);
-        # was raw ``self.BWc`` (=40), a 100x overstatement.
+        # rcb = BWc/BWd (mg-C/mg-D).
         rcb = self.BWc / self.BWd
         return (
             (1.0 / depth)
@@ -515,73 +508,66 @@ class Alkalinity(Process):
     def run(self, time: datetime, registry: VariableRegistry) -> None:
         """Integrate the alkalinity state by one Forward Euler substep.
 
-        Pattern-alignment spec §3 patterns A–J: reads forcings at top
-        (A); delegates rate composition to ``_change_with_components``
-        (B); applies Forward Euler with unconditional clip-with-log
-        (C, D); persists primary output (E); caches step-scoped rates
-        on ``self.<name>`` (F); opportunistically writes diagnostics
-        (G).
+        Reads the states and forcings, computes the rates, and takes one
+        Forward Euler step. Negative results are set to zero and logged. Rates
+        that other processes read are stored on ``self``, and any diagnostic
+        name present in the registry is updated.
 
 
         Reads (at ``t = time``):
         * ``alkalinity`` (mg-CaCO3/L)
         * ``water_temperature`` (deg C) -- read for symmetry with other
-          Processes (no direct temperature dependence in v3 1.0.0;
+          Processes (no direct temperature dependence;
           temperature correction lives upstream in Nitrogen / algae).
         * ``depth`` (m) -- used to depth-integrate benthic algae
           contributions.
 
         Writes (at ``t = time``):
         * ``alkalinity`` (mg-CaCO3/L) -- in-place state update.
-        * Each Appendix A diagnostic in ``REGISTRY_DIAGNOSTICS`` -- only
-          if the user has pre-registered it (pattern G).
+        * Each diagnostic in ``REGISTRY_DIAGNOSTICS`` -- only
+          if the user has pre-registered it.
         """
-        # --- State and forcing reads (pattern A) ---
+        # --- State and forcing reads ---
         alk = registry.get_at_time("alkalinity", time)
         # water_temperature: no direct alkalinity-rate dependence, but it
         # drives the carbonate equilibrium constants for the pH diagnostic.
         water_temperature = registry.get_at_time("water_temperature", time)
         depth = registry.get_at_time("depth", time)
 
-        # --- Fused rate composition (pattern B) ---
+        # --- Fused rate composition ---
         rate, components = self._change_with_components(depth=depth)
 
-        # --- Cache step-scoped rates on ``self.<name>`` (pattern F) ---
-        # Sets the six Appendix A name attributes. The four legacy
-        # aliases (``alk_nitrification_rate``,
+        # --- Cache step-scoped rates on ``self.<name>`` ---
+        # Names match REGISTRY_DIAGNOSTICS. ``_change_with_components`` also
+        # sets the second names (``alk_nitrification_rate``,
         # ``alk_denitrification_rate``, ``alk_benthic_algae_growth_rate``,
-        # ``alk_benthic_algae_respiration_rate``) are set as side effects
-        # inside ``_change_with_components`` for back-compat with
-        # ``test_alkalinity_v1_parity_v3.py`` and
-        # ``test_alkalinity_tier1.py``.
+        # ``alk_benthic_algae_respiration_rate``).
         for name in self.REGISTRY_DIAGNOSTICS:
             setattr(self, name, components[name])
-        # Preserve the legacy ``self.alk_rate`` cache attribute.
+        # Net rate (mg-CaCO3/L/d).
         self.alk_rate = rate
 
-        # --- Forward Euler integration (pattern C) ---
+        # --- Forward Euler integration ---
         dt_days = self.time_step.total_seconds() / 86400.0
         alk_new = alk + rate * dt_days
 
-        # --- Clip-with-log per Q7 (pattern D) ---
+        # --- Set negative values to zero and log them ---
         alk_new = clip_negative_state(alk_new, "alkalinity", self.diagnostics)
 
-        # --- Persist primary output (pattern E) ---
+        # --- Persist primary output ---
         registry.set_at_time("alkalinity", time, alk_new)
 
-        # --- Opportunistic diagnostic registry writes (pattern G) ---
+        # --- Opportunistic diagnostic registry writes ---
         for name in self.REGISTRY_DIAGNOSTICS:
             if name in registry:
                 registry.set_at_time(name, time, components[name])
 
-        # --- Carbonate-system pH (derived diagnostic; opportunistic) ---
-        # NSM1-I computes pH from (Alk, DIC, T) via the carbonate-equilibrium
-        # Newton solver (nsmi_alkalinity.f90:ComputeAlkalinityDerivedVariables).
-        # pH is diagnostic only: the DIC reaeration term uses a constant Fco2
-        # (=0.2 in NSM1-I), so pH feeds no kinetics and the state trajectory is
-        # unchanged. Computed only when the user pre-registered "pH" (and "dic"
-        # is available), matching the pattern-G opportunistic-write contract.
-        # DIC is converted mg-C/L -> mol/L for the solver.
+        # --- Carbonate-system pH (diagnostic) ---
+        # pH from (Alk, DIC, T) with the carbonate-equilibrium Newton solver
+        # (Fortran nsmi_alkalinity.f90:ComputeAlkalinityDerivedVariables). No
+        # kinetics read it; Carbon solves its own from the start-of-step
+        # state. It is computed only when "pH" is in the registry and "dic"
+        # is available. DIC is converted mg-C/L -> mol/L for the solver.
         if "pH" in registry:
             if "dic" in registry:
                 dic_mgc = registry.get_at_time("dic", time)
@@ -629,35 +615,24 @@ class Alkalinity(Process):
         ``components`` is the dict[str, ArrayLike] indexed by
         ``REGISTRY_DIAGNOSTICS``.
 
-        Code-motion-only refactor of ``run``'s former inline
-        composition (§11.6): operand order, sub-flux helper calls, and
-        the v1 ``dAlkdt`` sign convention preserved verbatim.
-
-        Side effect: sets four legacy attribute aliases
+        Also sets a second name for four of the rates
         (``alk_nitrification_rate``, ``alk_denitrification_rate``,
         ``alk_benthic_algae_growth_rate``,
-        ``alk_benthic_algae_respiration_rate``) for back-compat. The
-        ``test_alkalinity_v1_parity_v3.py`` and
-        ``test_alkalinity_tier1.py`` tests read these names via
-        getattr; the pattern F setattr loop in ``run`` then writes the
-        Appendix A names (``alk_nitrification_sink_rate``, etc.) over
-        the canonical attribute names.
-
-        The companion shadow ``_change_legacy_inline`` returns just
-        ``rate`` and is used by
-        ``tests/v3/nsm1/test_alkalinity_helper_vs_inline.py``.
+        ``alk_benthic_algae_respiration_rate``).
         """
         # --- Compute per-source / per-sink fluxes (mg-CaCO3/L/d) ---
         nitr_sink = self._nitrification_alk_sink()
         denit_source = self._denitrification_alk_source()
         algal_growth_sink = self._floating_algae_growth_alk_flux()
         algal_resp_source = self._floating_algae_respiration_alk_source()
+        orgn_source = self._orgn_hydrolysis_alk_source()
         balgae_growth_sink = self._benthic_algae_growth_alk_flux(depth)
         balgae_resp_source = self._benthic_algae_respiration_alk_source(depth)
 
         # --- Net rate (mg-CaCO3/L/d). Mirrors v1 ``dAlkdt`` (line 3431):
         #   denit - nitrif - algal_growth + algal_resp
         #          - benthic_growth + benthic_resp
+        # plus hydrolysis of organic N.
         # ``algal_growth`` and ``benthic_growth`` here carry the v1 sign
         # convention (sink-positive); subtracting them lets the NH4-vs-NO3
         # split flip the sign correctly.
@@ -668,23 +643,19 @@ class Alkalinity(Process):
             + algal_resp_source
             - balgae_growth_sink
             + balgae_resp_source
+            + orgn_source
         )
 
         # NaN/inf guard.
         rate = sanitize_rate(rate)
 
-        # --- Legacy attribute aliases (back-compat with existing
-        # tests that read the pre-Phase-9 cache attribute names). ---
+        # --- Second names of four of the rates ---
         self.alk_nitrification_rate = nitr_sink
         self.alk_denitrification_rate = denit_source
         self.alk_benthic_algae_growth_rate = balgae_growth_sink
         self.alk_benthic_algae_respiration_rate = balgae_resp_source
 
-        # --- Components dict (Appendix A canonical names) ---
-        # The pattern F setattr loop in ``run`` writes these names; for
-        # the two algae-respiration / algae-growth names that match the
-        # Appendix A convention exactly (``alk_algal_growth_rate`` and
-        # ``alk_algal_respiration_rate``) the loop is the only writer.
+        # --- Components dict (names in REGISTRY_DIAGNOSTICS) ---
         components = {
             "alk_nitrification_sink_rate": nitr_sink,
             "alk_denitrification_source_rate": denit_source,
@@ -692,6 +663,7 @@ class Alkalinity(Process):
             "alk_algal_respiration_rate": algal_resp_source,
             "alk_balgae_growth_rate": balgae_growth_sink,
             "alk_balgae_respiration_rate": balgae_resp_source,
+            "alk_orgn_hydrolysis_rate": orgn_source,
         }
 
         return rate, components

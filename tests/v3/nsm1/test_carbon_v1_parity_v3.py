@@ -1,17 +1,10 @@
-"""v3 Carbon kinetic regression against frozen v1 reference values.
+"""v3 Carbon rates compared with stored v1 reference values.
 
-Migration from ``tests/test_5_carbon_calculations_v2.py``.
-
-Notes on Phase 9.B / 9.E v3-vs-v1 deviations:
-- POC hydrolysis: v3 no longer applies the DOX-Monod factor (Phase
-  9.B audit C4); v1 (no factor) and v3 (no factor) now agree.
-- DIC CO2 reaeration: v3 multiplies the Henry's-law-equilibrium term
-  by 12000 to convert mol-C/L -> mg-C/L (Phase 9.E unit
-  reconciliation); v1 leaves the unit mismatch. v3 rate = v1 rate +
-  delta where delta is the 12000-1 correction on the equilibrium
-  contribution.
-- DIC algal respiration: v3 omits the legacy ``/12000``; v3 rate =
-  v1_legacy * 12000 (mg-C/L/d vs mol-C/L/d).
+DIC terms are in mg-C/L/d in v3 and in mol-C/L/d in v1:
+- Algal respiration: the v3 rate is the v1 rate * 12000.
+- CO2 reaeration: v3 converts the Henry's law equilibrium term from mol-C/L to
+  mg-C/L with the factor 12000, and v1 does not.
+See ``parameter_defaults_corrections.md`` Section 1.11.
 """
 from __future__ import annotations
 
@@ -60,7 +53,7 @@ V3_CO2_REAERATION_EXPECTED_REFERENCE = np.array([
     -1.2914019368515635,
 ])
 
-V1_CO2_REAERATION_LEGACY_REFERENCE = np.array([
+V1_CO2_REAERATION_REFERENCE = np.array([
     -0.819774347877671,
     -0.9682514815981748,
     -1.1075861018315845,
@@ -68,7 +61,7 @@ V1_CO2_REAERATION_LEGACY_REFERENCE = np.array([
     -1.4548742357951416,
 ])
 
-V1_DIC_ALGAL_RESP_LEGACY_REFERENCE = np.array([
+V1_DIC_ALGAL_RESP_REFERENCE = np.array([
     1.6666666666666667e-06,
     2e-06,
     2.333333333333333e-06,
@@ -147,7 +140,7 @@ def test_poc_hydrolysis_matches_v1(
         parameters={
             "kpoc_20": 0.005, "kpoc_theta": 1.047,
             "KsOxmc": 1.0,
-            "vsoc": 0.0, "kdoc_20": 0.0, "JDIC": 0.0,
+            "vsoc": 0.0, "kdoc_20": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
             "kah_20_user": 0.0, "kaw_20_user": 0.0,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
         },
@@ -169,7 +162,7 @@ def test_poc_settling_matches_v1(
 ):
     carbon = Carbon(
         parameters={
-            "vsoc": 0.5, "kpoc_20": 0.0, "kdoc_20": 0.0, "JDIC": 0.0,
+            "vsoc": 0.5, "kpoc_20": 0.0, "kdoc_20": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
             "kah_20_user": 0.0, "kaw_20_user": 0.0,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
         },
@@ -198,7 +191,7 @@ def test_doc_oxidation_matches_v1(
     carbon = Carbon(
         parameters={
             "kdoc_20": 0.01, "kdoc_theta": 1.047, "KsOxmc": 1.0,
-            "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0,
+            "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
             "kah_20_user": 0.0, "kaw_20_user": 0.0,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
         },
@@ -219,9 +212,13 @@ def test_doc_oxidation_matches_v1(
 def test_dic_co2_reaeration_matches_v1(
     water_temp_5cell, depth_5cell, poc_5cell, doc_5cell, dic_5cell, dox_5cell
 ):
-    """v3 DIC CO2 reaeration rate (mg-C/L/d, Phase 9.E unit-corrected)
-    matches frozen v3-expected reference. Also asserts the v3 vs v1
-    legacy delta is the (12000-1) correction on the equilibrium term."""
+    """v3 DIC CO2 reaeration rate (mg-C/L/d) matches the stored reference.
+
+    The references are rates at the start of the step. v3 gives the mean over
+    the step, which is ``(1 - exp(-x)) / x`` times that, with
+    ``x = 0.923 * ka * FCO2 * dt``. The difference from v1 is (12000-1) times
+    the equilibrium term.
+    """
     kah_20_user = 1.0
     carbon = Carbon(
         parameters={
@@ -229,7 +226,7 @@ def test_dic_co2_reaeration_matches_v1(
             "kah_20_user": kah_20_user, "kah_theta": 1.024,
             "kaw_20_user": 0.0, "kaw_theta": 1.024,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
-            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0,
+            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
         },
         time_step=timedelta(minutes=5),
     )
@@ -241,7 +238,9 @@ def test_dic_co2_reaeration_matches_v1(
     dic_final = registry.get_at_time("dic", datetime(2026, 1, 1))
 
     dt_days = timedelta(minutes=5).total_seconds() / 86400.0
-    v3_dic_rate = (dic_final - dic_initial) / dt_days
+    ka_tc = arrhenius_correction(water_temp_5cell, kah_20_user, 1.024)
+    x = 0.923 * ka_tc * 0.2 * dt_days
+    v3_dic_rate = (dic_final - dic_initial) / dt_days * x / (1.0 - np.exp(-x))
 
     np.testing.assert_allclose(
         np.asarray(v3_dic_rate),
@@ -249,12 +248,11 @@ def test_dic_co2_reaeration_matches_v1(
         rtol=1e-6,
     )
 
-    # Cross-check the v3 vs v1-legacy delta relationship.
-    ka_tc = arrhenius_correction(water_temp_5cell, kah_20_user, 1.024)
+    # Cross-check the v3 and v1 difference relationship.
     kh = henrys_k_co2(water_temp_5cell)
     delta = 0.923 * ka_tc * kh * 383.0 / 1.0e6 * (12000.0 - 1.0)
     np.testing.assert_allclose(
-        np.asarray(v3_dic_rate - V1_CO2_REAERATION_LEGACY_REFERENCE),
+        np.asarray(v3_dic_rate - V1_CO2_REAERATION_REFERENCE),
         np.asarray(delta),
         rtol=1e-6,
     )
@@ -263,8 +261,8 @@ def test_dic_co2_reaeration_matches_v1(
 def test_dic_algal_respiration_source_matches_fortran_anchored(
     water_temp_5cell, depth_5cell, poc_5cell, doc_5cell, dic_5cell, dox_5cell
 ):
-    """v3 DIC algal-respiration coupling = rca * ApRespiration (mg-C/L/d).
-    Phase 9.E removed the legacy ``/ 12000`` so v3 = v1_legacy * 12000."""
+    """v3 DIC from algal respiration = rca * ApRespiration (mg-C/L/d),
+    which is the v1 rate * 12000."""
     AWc = 40.0
     AWa = 1000.0
     rca = AWc / AWa
@@ -278,7 +276,7 @@ def test_dic_algal_respiration_source_matches_fortran_anchored(
     carbon = Carbon(
         parameters={
             "AWc": AWc, "AWa": AWa,
-            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0,
+            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
             "kah_20_user": 0.0, "kaw_20_user": 0.0,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
         },
@@ -303,10 +301,10 @@ def test_dic_algal_respiration_source_matches_fortran_anchored(
         np.asarray(v3_dic_rate), np.asarray(expected_rate), rtol=1e-6
     )
 
-    # v3 = v1_legacy * 12000 (Phase 9.E unit promotion).
+    # The v3 rate is the v1 rate * 12000.
     np.testing.assert_allclose(
         np.asarray(v3_dic_rate),
-        V1_DIC_ALGAL_RESP_LEGACY_REFERENCE * 12000.0,
+        V1_DIC_ALGAL_RESP_REFERENCE * 12000.0,
         rtol=1e-6,
     )
 
@@ -314,8 +312,8 @@ def test_dic_algal_respiration_source_matches_fortran_anchored(
 def test_dic_algal_growth_uses_correct_rca(
     water_temp_5cell, depth_5cell, poc_5cell, doc_5cell, dic_5cell, dox_5cell
 ):
-    """Audit C1 (Phase 9.B): v3 dDIC/dt from algal growth uses
-    ``rca = 0.04`` mg-C/ug-Chla, not the raw ``AWc = 40``."""
+    """The DIC change from algal growth uses ``rca = 0.04`` mg-C/ug-Chla,
+    not ``AWc = 40``."""
     AWc = 40.0
     AWa = 1000.0
     rca = AWc / AWa
@@ -329,7 +327,7 @@ def test_dic_algal_growth_uses_correct_rca(
     carbon = Carbon(
         parameters={
             "AWc": AWc, "AWa": AWa,
-            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0,
+            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
             "kah_20_user": 0.0, "kaw_20_user": 0.0,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
         },
@@ -354,7 +352,7 @@ def test_dic_algal_growth_uses_correct_rca(
         np.asarray(v3_dic_rate), np.asarray(expected_rate), rtol=1e-6
     )
 
-    # Negative regression: confirm NOT using raw AWc.
+    # It must differ from the value with AWc alone.
     raw_rate = -AWc * algal_growth
     assert not np.allclose(
         np.asarray(v3_dic_rate), np.asarray(raw_rate), rtol=1e-3
@@ -364,8 +362,8 @@ def test_dic_algal_growth_uses_correct_rca(
 def test_dic_includes_cbod_oxidation(
     water_temp_5cell, depth_5cell, poc_5cell, doc_5cell, dic_5cell, dox_5cell
 ):
-    """Audit C3 (Phase 9.B): v3 dDIC/dt includes the source
-    ``cbod_oxidation_rate / roc`` (Phase 9.E mg-C/L/d convention)."""
+    """The DIC change includes the source ``cbod_oxidation_rate / roc``
+    (mg-C/L/d)."""
     roc = 32.0 / 12.0
     cbod_ox_rate = xr.DataArray(
         np.array([0.10, 0.20, 0.30, 0.40, 0.50]), dims="cell"
@@ -375,7 +373,7 @@ def test_dic_includes_cbod_oxidation(
     carbon = Carbon(
         parameters={
             "roc": roc,
-            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0,
+            "kdoc_20": 0.0, "kpoc_20": 0.0, "vsoc": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
             "kah_20_user": 0.0, "kaw_20_user": 0.0,
             "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
         },
@@ -402,10 +400,10 @@ def test_dic_includes_cbod_oxidation(
     assert np.all(np.asarray(v3_dic_rate) > 0)
 
 
-def test_poc_hydrolysis_no_longer_dox_attenuated(
+def test_poc_hydrolysis_is_independent_of_dox(
     water_temp_5cell, depth_5cell, poc_5cell, doc_5cell, dic_5cell
 ):
-    """Audit C4 (Phase 9.B): POC hydrolysis is independent of DOX."""
+    """POC hydrolysis does not depend on DOX."""
     kpoc_20 = 0.005
     kpoc_theta = 1.047
     KsOxmc = 1.0
@@ -415,7 +413,7 @@ def test_poc_hydrolysis_no_longer_dox_attenuated(
         carbon = Carbon(
             parameters={
                 "kpoc_20": kpoc_20, "kpoc_theta": kpoc_theta, "KsOxmc": KsOxmc,
-                "vsoc": 0.0, "kdoc_20": 0.0, "JDIC": 0.0,
+                "vsoc": 0.0, "kdoc_20": 0.0, "JDIC": 0.0, "SOD_20": 0.0,
                 "kah_20_user": 0.0, "kaw_20_user": 0.0,
                 "hydraulic_reaeration_option": 1, "wind_reaeration_option": 1,
             },
@@ -436,7 +434,7 @@ def test_poc_hydrolysis_no_longer_dox_attenuated(
 
 
 def test_henrys_k_co2_matches_v1(water_temp_5cell):
-    """v3 ``henrys_k_co2`` matches frozen v1 ``Henrys_k`` reference."""
+    """v3 ``henrys_k_co2`` matches the stored v1 ``Henrys_k`` reference."""
     v3_value = henrys_k_co2(water_temp_5cell)
     np.testing.assert_allclose(
         np.asarray(v3_value), V1_HENRYS_K_REFERENCE, rtol=1e-6

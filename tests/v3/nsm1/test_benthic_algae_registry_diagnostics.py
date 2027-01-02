@@ -1,13 +1,8 @@
-"""Phase 5 opportunistic-registry-write contract for BenthicAlgae.
+"""Registry diagnostics of BenthicAlgae.
 
-Asserts pattern G (pattern-alignment spec §3): when a name in
-``BenthicAlgae.REGISTRY_DIAGNOSTICS`` is pre-registered, the value
-cached on ``BenthicAlgae`` is written to the registry each substep;
-when no name is pre-registered, the benthic_algae trajectory is
-bit-identical to the no-diagnostics baseline.
-
-Mirrors the Phase 2/3/4/5 registry-diagnostics templates; retained
-through Phase 10.
+A name in ``BenthicAlgae.REGISTRY_DIAGNOSTICS`` that is registered before the run
+receives the value stored on the process at every substep. Registering the
+names does not change the benthic_algae state.
 """
 
 from __future__ import annotations
@@ -39,7 +34,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     from clearwater_modules_v3.processes.benthic_algae import BenthicAlgae
 
     ic = default_initial_conditions()
@@ -60,7 +55,7 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         )
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
     a = demo_a.registry.get("benthic_algae").values.copy()
@@ -72,11 +67,8 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
-    """Pattern G zero-cost-when-unused: subscribing to BenthicAlgae
-    diagnostics does NOT change the closed-system NSM1 state. This
-    also implicitly verifies the Phase 5 rate_death dedup: if the
-    dedup had broken bit-identicality, this test would fail."""
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
+    """Registering the diagnostics does not change the benthic_algae state."""
     from clearwater_modules_v3.processes.benthic_algae import BenthicAlgae
 
     demo_a = build_nsm1_demo()
@@ -100,12 +92,12 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
             a, b,
             err_msg=(
                 f"{state_name} differs between subscribed and unsubscribed "
-                "runs; pattern G zero-cost-when-unused invariant violated"
+                "runs"
             ),
         )
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     from clearwater_modules_v3.processes.benthic_algae import BenthicAlgae
 
     ic = default_initial_conditions()
@@ -124,13 +116,12 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(
             cached, from_registry,
             err_msg=(
-                f"{name}: registry value differs from self.{name}; "
-                "pattern F/G single-source-of-truth violated"
+                f"{name}: registry value differs from self.{name}"
             ),
         )
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     from clearwater_modules_v3.processes.benthic_algae import BenthicAlgae
 
     subscribed = tuple(BenthicAlgae.REGISTRY_DIAGNOSTICS[::2])
@@ -151,10 +142,9 @@ def test_g_partial_subscription_writes_only_requested_names() -> None:
         assert name not in demo.registry
 
 
-def test_g_pom_routing_cache_remains_set() -> None:
-    """``balgae_pom_from_mortality_rate`` is consumed by POM but is
-    not in REGISTRY_DIAGNOSTICS. Pattern G does not write it to the
-    registry, but pattern F still sets it on self for sibling reads."""
+def test_pom_routing_cache_remains_set() -> None:
+    """POM reads ``balgae_pom_from_mortality_rate`` from the process. It is
+    not in REGISTRY_DIAGNOSTICS, so it is not written to the registry."""
     demo = build_nsm1_demo()
     ba = _benthic_algae_process(demo)
     demo.step(START)
@@ -163,5 +153,5 @@ def test_g_pom_routing_cache_remains_set() -> None:
     assert np.isfinite(pom_cache).all()
     assert "balgae_pom_from_mortality_rate" not in demo.registry, (
         "balgae_pom_from_mortality_rate is not in REGISTRY_DIAGNOSTICS; "
-        "pattern G should not write it to the registry"
+        "it should not be written to the registry"
     )

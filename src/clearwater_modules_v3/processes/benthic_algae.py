@@ -1,32 +1,23 @@
-"""v3 NSM1 BenthicAlgae Process (v3-native; not a v2 re-export).
+"""v3 NSM1 BenthicAlgae Process.
 
-As-implemented record (Phase 2.A, v3 NSM1 design spec Section 11 +
-Section 6 bug list). The parallel set of v2-inherited bugs that
-Phase 2.A fixed for ``FloatingAlgae`` are **fixed and regression-tested**
-here too:
+The state ``benthic_algae`` (g-D/m^2) is advanced with additive Forward
+Euler and stored with ``registry.set_at_time``. Ammonium respiration and
+growth follow the v1 benthic algae kinetics (NH4_AbRespiration /
+NH4_AbGrowth), with the benthic stoichiometry (BWn) and the depth/Fb
+area-integration factor.
 
-- Integrator (fixed): the broken multiplicative integrator inherited
-  from ``FloatingAlgae.run`` was replaced with additive Forward Euler.
-- ``ammonium_respiration`` / ``ammonium_growth`` (implemented) per v1
-  benthic algae kinetics (NH4_AbRespiration / NH4_AbGrowth) using the
-  benthic stoichiometry (BWn) and the depth/Fb area-integration factor.
-- NaN guards (fixed): the broken ``rate == np.nan`` comparisons were
-  replaced with ``isnull`` / ``np.isnan``.
-- Persistence (fixed): updated state is persisted via
-  ``registry.set_at_time``.
+Irradiance basis: the ``solar_radiation`` registry variable is total
+broadband shortwave (W/m^2). Benthic photosynthesis responds to PAR, and
+``KLb`` is a PAR-scale half-saturation value. ``run`` converts
+``PAR = solar_radiation * Fr_PAR`` (``Fr_PAR=0.47``) before
+``limit_light``, as in v1. The registry variable is not changed.
 
-Irradiance basis (NSM1-SCI-A3, gold-standard spec B1): the
-``solar_radiation`` registry variable is **total broadband shortwave**
-(W/m^2); benthic photosynthesis responds to PAR and ``KLb`` is a
-PAR-scale half-saturation value. ``run`` converts at the process
-boundary, ``PAR = solar_radiation * Fr_PAR`` (``Fr_PAR=0.47``), before
-``limit_light`` -- mirroring NSM1 v1. The registry variable is not
-mutated.
-
-Adopt the v3 ``BALGAE_DEFAULTS`` merge pattern. Algal-mortality routing
-methods are added that mirror FloatingAlgae's, using benthic
+``BALGAE_DEFAULTS`` is merged with the ``parameters`` dict. The
+algal-mortality routing methods mirror those of FloatingAlgae, with benthic
 stoichiometry (BWn, BWp, BWc) and the v1 ``Fw`` (fraction to water
-column) and ``Fb`` (fraction of bottom area) factors.
+column) and ``Fb`` (fraction of bottom area) factors. Growth is limited by the
+inorganic carbon that floating and benthic algae share; see
+``FloatingAlgae._limit_growth_to_dic``.
 """
 
 from datetime import datetime, timedelta
@@ -38,13 +29,17 @@ import xarray as xr
 from clearwater_data.variables import VariableRegistry
 from clearwater_data.custom_types import ArrayLike
 
-from .floating_algae import FloatingAlgae
+from .floating_algae import FloatingAlgae, _wet_algae_and_depth
 
+from clearwater_modules_v3.parameters.shared import share_parameters
 from clearwater_modules_v3.processes.base import ProcessFactory
 
 from clearwater_modules_v3.utils.conversions import arrhenius_correction
 from clearwater_modules_v3.utils.numerics import clip_negative_state
-from clearwater_modules_v3.utils.light import L as compute_light_extinction
+from clearwater_modules_v3.utils.light import (
+    L as compute_light_extinction,
+    read_doc,
+)
 
 
 def _sanitize_cache(value):
@@ -93,42 +88,52 @@ _BENTHIC_FDP_DEFAULTS = {
     "Solid": 1.0,
     "use_TIP": True,
     # mortality routing fractions (v1 carbon: f_pocb).
-    # NSM1-SCI-A2 (gold-standard spec C1, E1 author decision 2026-05-16):
-    # 0.5 -> 0.8 (CE-QUAL-W2 ``APOM`` ~0.8; v1 used 0.9). Operative value
-    # (Carbon consumes the BenthicAlgae-cached rate); keep consistent with
-    # ``parameters/carbon.py`` f_pocb. See parameter_defaults_corrections.md.
+    # CE-QUAL-W2 ``EPOM`` is 0.8; the NSM report (ERDC/EL TR-16-1, Table 6) and
+    # v1 use 0.9. Carbon reads the rate computed here, so keep this value equal to ``parameters/carbon.py`` f_pocb. See
+    # parameter_defaults_corrections.md.
     "f_pocb": 0.8,  # fraction of benthic algal mortality C that goes to POC
+    # NH4 preference factor; matches v3 nitrogen DEFAULTS. ``share_parameters``
+    # copies a value set on Nitrogen to this process and the reverse.
+    "PNb": 0.5,     # unitless; 1 = NH4 only, 0 = NO3 only
 }
 
 
 class BenthicAlgae(FloatingAlgae):
-    variables = ["benthic_algae", "solar_radiation"]
+    variables = [
+        "benthic_algae",
+        "solar_radiation",
+        "depth",
+        "water_temperature",
+    ]
+    optional_variables = (
+        "ammonium",
+        "nitrate",
+        "tip",
+        "phosphorus_total_inorganic",
+        "dic",
+        "algae_floating",
+        "poc",
+        "doc",
+        "Solid",
+    )
 
-    # Outputs this process writes — the wet-mask scope (model.py
-    # __apply_wet_mask, C5 fix). MUST override FloatingAlgae's
-    # ``output_variables`` (BenthicAlgae subclasses it): the benthic state is
-    # ``benthic_algae``, not ``algae_floating``. ``solar_radiation`` is an
-    # input forcing and must NOT be masked.
+    # State that ``run`` writes. Cells without water, and cells outside the wet
+    # mask, keep these values; see ``processes/base.py``. This list must
+    # replace that of ``FloatingAlgae``, the parent class.
     output_variables = ["benthic_algae"]
 
     # Class-level v3 defaults for benthic algae parameters. Lazy-loaded
     # on first instantiation to avoid the v2 <-> v3 circular import.
     DEFAULTS: dict[str, float | int | bool] = {}
 
-    # Pattern-alignment spec §4 / Appendix A diff: the registry-diagnostics
-    # surface BenthicAlgae exposes via the opportunistic-write loop in
-    # ``run``. Each name maps to a ``self.<name>`` cache attribute set
-    # inside ``_change_with_components`` (or as a side effect of the
-    # rate / mortality-routing helpers it calls) and matches the
-    # inventory in ``design/clearwater_modules_v3_nsm1_appendix_a_diff.md``
-    # §3.
+    # Diagnostics that ``run`` writes when the same name is in the registry.
+    # Each one is a ``self.<name>`` attribute set in
+    # ``_change_with_components``.
     #
-    # The cache attribute names consumed by sibling Processes
-    # (Carbon / DOX read ``balgae_growth_rate`` and
-    # ``balgae_respiration_rate``; Nitrogen reads
-    # ``balgae_nh4_uptake_fraction``; Carbon / Nitrogen / Phosphorus /
-    # POM read the ``balgae_*_from_mortality_rate`` family) are
-    # preserved attribute names — Phase 5 keeps them exact.
+    # Other processes read these attributes by name: Carbon and DOX read
+    # ``balgae_growth_rate`` and ``balgae_respiration_rate``; Nitrogen reads
+    # ``balgae_nh4_uptake_fraction``; Carbon, Nitrogen, Phosphorus and POM
+    # read ``balgae_*_from_mortality_rate``.
     #
     # Note: this tuple shadows ``FloatingAlgae.REGISTRY_DIAGNOSTICS``;
     # BenthicAlgae's ``run`` (defined below) iterates *this* class's
@@ -145,13 +150,28 @@ class BenthicAlgae(FloatingAlgae):
         "balgae_light_limitation",
         "balgae_nutrient_limitation_n",
         "balgae_nutrient_limitation_p",
+        "balgae_carbon_limitation",
+        "balgae_chlorophyll",
     )
 
-    # Phase 9.A.1 wiring fix: BenthicAlgae overrides the legacy-kwarg
-    # to v3-DEFAULTS mapping inherited from FloatingAlgae so that
-    # benthic-specific defaults (e.g. ``KsNb`` instead of ``KsN``,
-    # ``mub_max_20`` instead of ``mu_max_20``) flow into the legacy
-    # attribute names that the rate methods read.
+    # See FloatingAlgae.
+    _GROWTH_NAME = "balgae_growth_rate"
+    _CARBON_LIMIT_NAME = "balgae_carbon_limitation"
+    _OTHER_ALGAE = "FloatingAlgae"
+    _CARBON_FLAG = "use_Balgae"
+
+    # Defaults of parameters that live in other parameter tables.
+    _EXTRA_DEFAULTS: dict[str, float | int | bool] = _BENTHIC_FDP_DEFAULTS
+
+    # Allowed values of the growth selector. The harmonic mean is for
+    # floating algae only.
+    _GROWTH_RATE_OPTIONS: dict[int, str] = {
+        1: "multiplicative", 2: "limiting nutrient",
+    }
+
+    # Overrides the FloatingAlgae mapping so that benthic defaults (``KsNb``
+    # instead of ``KsN``, ``mub_max_20`` instead of ``mu_max_20``) reach the
+    # attribute names that the inherited rate methods read.
     _LEGACY_TO_DEFAULTS: dict[str, str] = {
         "growth_rate_max": "mub_max_20",
         "growth_rate_correction": "mub_max_theta",
@@ -169,6 +189,7 @@ class BenthicAlgae(FloatingAlgae):
         self,
         parameters: dict | None = None,
         *args,
+        settling_velocity: float | None = None,
         density_michaelis_menton_constant: float | None = None,
         **kwargs,
     ) -> None:
@@ -177,27 +198,32 @@ class BenthicAlgae(FloatingAlgae):
         Args:
             parameters: Optional dict of v3 balgae parameter overrides.
                 Merged with the class-level ``DEFAULTS`` (v3
-                ``BALGAE_DEFAULTS``). Unknown keys are warned and ignored.
+                ``BALGAE_DEFAULTS``). The partitioning and light-extinction
+                keys in ``_BENTHIC_FDP_DEFAULTS`` and
+                ``_LIGHT_EXT_DEFAULTS`` are also accepted. Other keys log a
+                warning and have no effect.
+            settling_velocity: Must be omitted or 0, because benthic algae
+                do not settle.
             density_michaelis_menton_constant: Michaelis-Menton constant
                 for benthic-density limitation (v1 Ksb). If None, falls
                 back to ``Ksb`` (10.0 g-D/m^2) from BALGAE_DEFAULTS.
 
-        Phase 9.A.1 wiring fix: see FloatingAlgae.__init__ for the
-        contract. BenthicAlgae overrides ``_LEGACY_TO_DEFAULTS`` so
-        the rate methods (most of which are inherited) read benthic-
-        specific values (``mub_max_20``, ``kdb_20``, ``KsNb``, etc.)
-        rather than the floating-algae shadows.
+        See FloatingAlgae.__init__ for the keyword arguments. BenthicAlgae
+        overrides ``_LEGACY_TO_DEFAULTS`` so the inherited rate methods read
+        benthic values (``mub_max_20``, ``kdb_20``, ``KsNb``, etc.).
         """
-        # --- Phase 2.A: v3-style parameter merge for BALGAE_DEFAULTS ---
-        # Done here rather than relying on FloatingAlgae.__init__ because
-        # BenthicAlgae has its own DEFAULTS (BALGAE_DEFAULTS) that
-        # override ALGAE_DEFAULTS for benthic-specific parameters.
-        # Lazy-load BALGAE_DEFAULTS to break the v2 <-> v3 circular
-        # import. Phase 3.5 inter-process coupling: compose ``h2``
-        # (active sediment layer thickness) from POM_DEFAULTS so
-        # ``balgae_pom_from_mortality_rate`` can be cached without
-        # requiring ``h2`` to be passed explicitly. Mirrors the
-        # Phase 5.B DOX multi-group composition pattern.
+        if settling_velocity:
+            raise ValueError(
+                f"BenthicAlgae: settling_velocity={settling_velocity!r} is not "
+                "valid, because benthic algae do not settle. Set it on "
+                "FloatingAlgae."
+            )
+
+        # --- Defaults for benthic algae ---
+        # BALGAE_DEFAULTS is loaded on the first instantiation because of the
+        # circular import. ``h2`` (active sediment layer thickness) is added
+        # from POM_DEFAULTS so ``balgae_pom_from_mortality_rate`` can be
+        # computed without the user passing ``h2``.
         if not type(self).DEFAULTS:
             from clearwater_modules_v3.parameters.balgae import DEFAULTS as BALGAE_DEFAULTS
             from clearwater_modules_v3.parameters.pom import DEFAULTS as POM_DEFAULTS
@@ -220,40 +246,21 @@ class BenthicAlgae(FloatingAlgae):
                 ]
             type(self).DEFAULTS = composed
 
-        user_params = parameters or {}
-        unknown_keys = set(user_params) - set(self.DEFAULTS)
-        for key in sorted(unknown_keys):
-            logger.warning(
-                "BenthicAlgae: unknown parameter %r in 'parameters' dict; "
-                "ignoring (not in BALGAE_DEFAULTS).",
-                key,
-            )
-        merged = {**self.DEFAULTS, **user_params}
-        for k, v in merged.items():
-            setattr(self, k, v)
+        # The inherited rate methods read ``growth_rate_option`` and
+        # ``light_limitation_option``, so a user value for either benthic
+        # selector is copied to the name those methods read.
+        user_params = dict(parameters or {})
+        for name in ("growth_rate_option", "light_limitation_option"):
+            if f"b_{name}" in user_params:
+                user_params[name] = user_params[f"b_{name}"]
 
-        # Inline partitioning / routing defaults from non-balgae groups.
-        for k, v in _BENTHIC_FDP_DEFAULTS.items():
-            if not hasattr(self, k):
-                setattr(self, k, user_params.get(k, v))
-
-        # FloatingAlgae.__init__ does NOT take a `parameters` kwarg here;
-        # we already applied the BALGAE_DEFAULTS merge above. Pass
-        # parameters=None to FloatingAlgae to skip a second merge against
-        # ALGAE_DEFAULTS (which would overwrite our BALGAE values for any
-        # non-overlapping keys with algae-pelagic defaults). Legacy v2
-        # kwargs pass through unchanged. The Phase 9.A.1 wiring fix
-        # (resolving the legacy-kwarg shadow with self._LEGACY_TO_DEFAULTS)
-        # runs inside FA.__init__ and uses BenthicAlgae's overridden
-        # mapping (``mub_max_20``, ``kdb_20``, ``KsNb``, etc.) because
-        # ``self._LEGACY_TO_DEFAULTS`` resolves to the leaf class.
-        # ``density_michaelis_menton_constant`` is handled by FA.__init__
-        # via the inherited legacy-kwarg path; pass it through kwargs.
+        # FloatingAlgae.__init__ merges ``user_params`` over this class's
+        # DEFAULTS and then maps the older keyword arguments through this
+        # class's ``_LEGACY_TO_DEFAULTS``, so the rate methods read the
+        # benthic values.
         if density_michaelis_menton_constant is not None:
-            kwargs["density_michaelis_menton_constant"] = (
-                density_michaelis_menton_constant
-            )
-        FloatingAlgae.__init__(self, parameters=None, *args, **kwargs)
+            user_params["Ksb"] = density_michaelis_menton_constant
+        FloatingAlgae.__init__(self, user_params, *args, **kwargs)
 
         # Step-scoped rate-variable cache for benthic algae, keyed for the
         # benthic-specific consumer side (v1 NH4_AbRespiration etc.).
@@ -265,41 +272,21 @@ class BenthicAlgae(FloatingAlgae):
         self.balgae_orgp_from_mortality_rate: ArrayLike = 0.0
         self.balgae_poc_from_mortality_rate: ArrayLike = 0.0
         self.balgae_doc_from_mortality_rate: ArrayLike = 0.0
-        # Phase 3.5 inter-process coupling: POM consumer reads this
-        # cache. v1 ``POM_benthic_algae_mortality = Ab * kdb_tc * Fb *
+        # POM reads this rate. v1 ``POM_benthic_algae_mortality = Ab * kdb_tc * Fb *
         # (1 - Fw) / h2`` (mg/L/d). Note: this uses ``(1 - Fw)`` (the
         # fraction of mortality NOT released to the water column, which
         # ends up as POM in the active sediment layer); the OrgN / OrgP
         # / POC / DOC routings above use ``Fw`` (the fraction released
         # to the water column) instead.
         self.balgae_pom_from_mortality_rate: ArrayLike = 0.0
+        # Chlorophyll in benthic algae (mg-Chla/m^2).
+        self.balgae_chlorophyll: ArrayLike = 0.0
 
     def init_process(self, model: "Model", registry: VariableRegistry) -> None:
-        # Phase 1.D: replace the hardcoded ``use_* = True`` with sibling
-        # discovery via ``model.has_process``, matching the FloatingAlgae
-        # pattern. Defaults remain ``True`` when ``model`` does not
-        # expose ``has_process`` (e.g., legacy test harnesses) for back-compat.
-        has_proc = getattr(model, "has_process", None)
-        if has_proc is None:
-            # Legacy / fixture-only path: keep prior behaviour so isolated
-            # unit tests that exercise BenthicAlgae without a real Model
-            # continue to work.
-            self.use_nitrate = True
-            self.use_ammonium = True
-            self.use_phosphate = True
-        else:
-            # When wired through a Model, the per-state-variable flags
-            # follow the sibling-Process presence. BenthicAlgae's
-            # nutrient-limitation kinetics need NH4 / NO3 / TIP whether
-            # or not the matching Process is present, but the *uptake*
-            # path (which writes to NH4/NO3/TIP via the rate cache) is
-            # only meaningful when a sibling Process consumes those
-            # values. Match FloatingAlgae's convention exactly:
-            self.use_nitrate = model.has_process("Nitrogen")
-            self.use_ammonium = model.has_process("Nitrogen")
-            self.use_phosphate = model.has_process("Phosphorus")
+        share_parameters(model)
+        self._find_carbon(model)
 
-        # Capture run-level Diagnostics (Phase 2.0 prerequisite).
+        # Use the Model's run-level Diagnostics for clip events.
         model_diagnostics = getattr(model, "diagnostics", None)
         if model_diagnostics is not None:
             self.diagnostics = model_diagnostics
@@ -314,40 +301,69 @@ class BenthicAlgae(FloatingAlgae):
     def run(self, time: datetime, registry: VariableRegistry) -> None:
         """Run the benthic algae process.
 
-        Pattern-alignment spec §3 patterns A–J: reads forcings at top
-        (A); delegates rate composition to ``_change_with_components``
-        (B); applies Forward Euler with unconditional clip-with-log
-        (C, D); persists primary output (E); caches step-scoped rates
-        on ``self.<name>`` (F); opportunistically writes diagnostics
-        (G).
+        Reads the states and forcings, computes the rates, and takes one
+        Forward Euler step. Negative results are set to zero and logged. Rates
+        that other processes read are stored on ``self``, and any diagnostic
+        name present in the registry is updated.
 
-        redundant ``rate_death`` invocation that was deferred from
-        Phase 1: ``_change_with_components`` computes ``ab_death`` once
-        and reuses it for both the rate composition and the mortality
-        routing caches.
+        ``_change_with_components`` computes ``ab_death`` once and uses it
+        for both the net rate and the mortality routing.
         """
-        # --- State and forcing reads (pattern A) ---
+        algae, depth, rate, components = self._evaluate(time, registry)
+        rate, components = self._limit_growth_to_dic(
+            time, registry, depth, rate, components
+        )
+
+        # --- Forward Euler in days ---
+        dt_days = self.time_step.total_seconds() / 86400.0
+        algae_new = algae + rate * dt_days
+
+        # --- Set negative values to zero and log them ---
+        algae_new = clip_negative_state(
+            algae_new, "benthic_algae", self.diagnostics
+        )
+
+        # Chlorophyll of the new biomass, Chlb = rab * Ab with rab = BWa / BWd
+        # (ug-Chla/mg-D), as in Fortran modBenthicAlgae.f90 and v1 ``Chlb``.
+        # g-D/m^2 * ug-Chla/mg-D = mg-Chla/m^2.
+        components["balgae_chlorophyll"] = self.BWa / self.BWd * algae_new
+
+        # --- Cache step-scoped rates on ``self.<name>`` ---
+        # Names match REGISTRY_DIAGNOSTICS. Some of these attributes are also
+        # set, to the same value, by the helpers that
+        # ``_change_with_components`` calls.
+        for name in self.REGISTRY_DIAGNOSTICS:
+            setattr(self, name, components[name])
+
+        # --- Persist primary output ---
+        registry.set_at_time("benthic_algae", time, algae_new)
+
+        # --- Opportunistic diagnostic registry writes ---
+        for name in self.REGISTRY_DIAGNOSTICS:
+            if name in registry:
+                registry.set_at_time(name, time, components[name])
+
+    def _evaluate(
+        self, time: datetime, registry: VariableRegistry
+    ) -> tuple[ArrayLike, ArrayLike, ArrayLike, dict]:
+        """Read the inputs and return ``(algae, depth, rate, components)``.
+
+        The growth rate here is not yet limited by inorganic carbon. In dry
+        cells the rates are zero and the returned depth is 1 m; see
+        ``_wet_algae_and_depth``.
+        """
+        # --- State and forcing reads ---
         algae = registry.get_at_time("benthic_algae", time)
-        ammonium = registry.get_at_time("ammonium", time)
-        nitrate = registry.get_at_time("nitrate", time)
-        # Phase 8.A: read the canonical v3 inorganic-P state name "tip".
-        # The legacy v2 name "phosphorus_total_inorganic" (still used by
-        # v2 Riverine and a handful of v2-era YAML configs) is supported
-        # as a fallback so older configs continue to run unchanged.
-        if "tip" in registry:
-            phosphorus_total_inorganic = registry.get_at_time("tip", time)
-        else:
-            phosphorus_total_inorganic = registry.get_at_time(
-                "phosphorus_total_inorganic", time
-            )
-        depth = registry.get_at_time("depth", time)
+        ammonium, nitrate, phosphorus_total_inorganic = self._read_nutrients(
+            time, registry
+        )
+        wet_algae, depth = _wet_algae_and_depth(
+            algae, registry.get_at_time("depth", time)
+        )
         water_temperature = registry.get_at_time("water_temperature", time)
         # ``solar_radiation`` is total broadband shortwave (W/m^2);
         # benthic photosynthesis responds to PAR and ``KLb`` is PAR-scale.
-        # Convert at the process boundary (mirrors NSM1 v1 PAR = q_solar *
-        # Fr_PAR). NSM1-SCI-A3 fix (gold-standard spec B1): pre-fix v3
-        # passed total shortwave straight into ``limit_light`` against the
-        # PAR-scale ``KLb`` (v1->v3 regression -- v1 applied Fr_PAR).
+        # Convert here, as in v1 (PAR = q_solar * Fr_PAR).
         solar_shortwave = registry.get_at_time("solar_radiation", time)
         solar = solar_shortwave * self.Fr_PAR
 
@@ -360,8 +376,8 @@ class BenthicAlgae(FloatingAlgae):
         # Shared suspended-solids input (clearwater_modules_v3_solid_input_source):
         # prefer the canonical per-cell ``Solid`` registry forcing when present,
         # else fall back to the constructor scalar ``self.Solid``. Mirrors
-        # Temperature's optional wind_shelter_coefficient read; runs that register
-        # no ``Solid`` are byte-identical to before.
+        # Temperature's optional wind_shelter_coefficient read; runs without
+        # ``Solid`` use ``self.Solid``.
         solid = (
             registry.get_at_time("Solid", time)
             if "Solid" in registry
@@ -397,13 +413,17 @@ class BenthicAlgae(FloatingAlgae):
                 Ap=ap,
                 use_Algae=self.use_Algae,
                 use_POC=self.use_POC,
+                lambdad=self.lambdad,
+                DOC=read_doc(
+                    registry, "doc", time, self.lambdad, "BenthicAlgae"
+                ),
             )
         else:
             self._light_extinction = self.light_attenuation_coefficient
 
-        # --- Fused rate composition (pattern B) ---
+        # --- Rates and their components ---
         rate, components = self._change_with_components(
-            algae=algae,
+            algae=wet_algae,
             depth=depth,
             water_temperature=water_temperature,
             phosphorus_total_inorganic=phosphorus_total_inorganic,
@@ -412,34 +432,11 @@ class BenthicAlgae(FloatingAlgae):
             solar=solar,
             solid=solid,
         )
+        return algae, depth, rate, components
 
-        # --- Cache step-scoped rates on ``self.<name>`` (pattern F) ---
-        # Names match REGISTRY_DIAGNOSTICS. Most are already populated
-        # as side effects of the helpers called inside
-        # ``_change_with_components``; the setattr loop is idempotent on
-        # those names and adds the new ``balgae_light_limitation`` /
-        # ``balgae_nutrient_limitation_*`` entries.
-        for name in self.REGISTRY_DIAGNOSTICS:
-            setattr(self, name, components[name])
-
-        # --- Forward Euler in days (pattern C) ---
-        dt_days = self.time_step.total_seconds() / 86400.0
-        algae_new = algae + rate * dt_days
-
-        # --- Clip-with-log per the resolved Q7 contract (pattern D) ---
-        # Import is module-level (Phase 1.C); step attribution is
-        # automatic via ``diagnostics.current_step`` (Phase 0.6 Q1).
-        algae_new = clip_negative_state(
-            algae_new, "benthic_algae", self.diagnostics
-        )
-
-        # --- Persist primary output (pattern E; Bug #16 parallel) ---
-        registry.set_at_time("benthic_algae", time, algae_new)
-
-        # --- Opportunistic diagnostic registry writes (pattern G) ---
-        for name in self.REGISTRY_DIAGNOSTICS:
-            if name in registry:
-                registry.set_at_time(name, time, components[name])
+    def _carbon_uptake(self, growth: ArrayLike, depth: ArrayLike) -> ArrayLike:
+        """Carbon taken up by ``growth`` (g-D/m^2/d), in mg-C/L/d."""
+        return growth * (self.BWc / self.BWd) * self.Fb / depth
 
     # ------------------------------------------------------------------
     # Rate-composition helpers
@@ -463,25 +460,13 @@ class BenthicAlgae(FloatingAlgae):
         density (g-D/m^2/d). ``components`` is the dict[str, ArrayLike]
         indexed by ``REGISTRY_DIAGNOSTICS``.
 
-        **Phase 5 dedup**: ``rate_death`` is called exactly once here
-        (computing ``ab_death``) and the cached value feeds both the
-        rate composition AND the mortality routing. Pre-Phase-5 ran
-        ``rate_death`` twice — once inside ``rate()`` and once inside
-        ``_cache_benthic_mortality_rates`` — producing two identical
-        values from the pure function. The new path is bit-identical to
-        the old (``rate_death`` is pure: same inputs → same output).
-        Spec §6 Phase 5 explicitly authorises this dedup.
-
-        Code-motion-only refactor of ``run``'s former inline
-        composition (§11.6): operand order, intermediate names, and
-        kinetic-helper calls are preserved verbatim, except for the
-        ``rate_death`` cache substitution noted above.
-
+        ``rate_death`` is called once, and its value ``ab_death`` is used for
+        both the net rate and the mortality routing.
         """
         # Use v3 fdp utility for the dissolved P fraction.
         from clearwater_modules_v3.utils.partitioning import fdp as fdp_partition
-        # ``solid`` is resolved registry-first in ``run`` (Solid input source
-        # spec); ``None`` only when a direct caller omitted it -> scalar default.
+        # ``run`` takes ``solid`` from the registry when present; ``None``
+        # only when a direct caller omitted it -> scalar default.
         if solid is None:
             solid = self.Solid
         phosphate_fraction_dissolved = fdp_partition(
@@ -490,13 +475,10 @@ class BenthicAlgae(FloatingAlgae):
             kdpo4=self.kdpo4,
         )
 
-        # Phase 5 dedup: compute ab_death ONCE and reuse below.
+        # Benthic death rate, used for the net rate and the routing below.
         ab_death = self.rate_death(algae, water_temperature)
 
-        # Inline ``rate()``'s body using the cached ``ab_death`` (vs the
-        # pre-Phase-5 ``rate()`` invocation that recomputed it). Operand
-        # order, helper signatures, and the four growth-limit factors
-        # are preserved verbatim from the override at lines 437-435 (pre-Phase-5).
+        # Same expression as ``rate()``, with the stored ``ab_death``.
         limit_phosphorus = self.limit_phosphorus(
             concentration=phosphorus_total_inorganic,
             fraction_dissolved=phosphate_fraction_dissolved,
@@ -531,9 +513,7 @@ class BenthicAlgae(FloatingAlgae):
         # (Carbon / Nitrogen / Phosphorus / POM) read identical values.
         self._compute_balgae_mortality_components_from_death(ab_death, depth)
 
-        # NH4-uptake fraction. Side-effect parity with the pre-Phase-5
-        # ``run`` body, which assigned this attribute directly. The
-        # pattern F setattr loop in ``run`` is idempotent on this name.
+        # NH4-uptake fraction, read by Nitrogen.
         nh4_uptake_fraction = self._ab_uptake_fr_nh4(
             ammonium=ammonium, nitrate=nitrate
         )
@@ -560,12 +540,10 @@ class BenthicAlgae(FloatingAlgae):
         ab_death: ArrayLike,
         depth: ArrayLike,
     ) -> None:
-        """Mortality routing math — verbatim copy of
-        ``_cache_benthic_mortality_rates``'s body MINUS the
-        ``self.rate_death(...)`` call. Takes the pre-computed
-        ``ab_death`` as input.
+        """Store the mortality routing rates from a given ``ab_death``.
 
-        Phase 5 dedup helper; spec §6 Phase 5 explicit deliverable.
+        Same expressions as ``_cache_benthic_mortality_rates``, without the
+        call to ``rate_death``.
         """
         rnb = self.BWn / self.BWd  # mg-N/mg-D
         rpb = self.BWp / self.BWd  # mg-P/mg-D
@@ -588,6 +566,7 @@ class BenthicAlgae(FloatingAlgae):
         self.balgae_pom_from_mortality_rate = (
             ab_death * fb * (1.0 - fw) / self.h2
         )
+
     def _cache_benthic_mortality_rates(
         self,
         algae: ArrayLike,
@@ -614,10 +593,9 @@ class BenthicAlgae(FloatingAlgae):
         (water column depth). The POM routing uses ``(1 - Fw)`` (the
         complementary fraction NOT released to water; it ends up as
         POM in the active sediment layer) divided by ``h2`` (active
-        sediment layer thickness, m). Per the Phase 4 Phosphorus agent
-        report, the mortality-routing caches return consumer-ready
-        fluxes: the consumer reads them directly without re-multiplying
-        by ``Fw``, ``Fb``, ``depth``, or ``h2``.
+        sediment layer thickness, m). The stored rates are ready to use:
+        the reader does not multiply again by ``Fw``, ``Fb``, ``depth`` or
+        ``h2``.
         """
         ab_death = self.rate_death(algae, water_temperature)
 
@@ -648,7 +626,7 @@ class BenthicAlgae(FloatingAlgae):
     ) -> ArrayLike:
         """v1 AbUptakeFr_NH4 (lines 1263-1302). Same shape as
         ``ApUptakeFr_NH4`` but uses the benthic preference factor PNb."""
-        pnb = getattr(self, "PNb", 0.5)
+        pnb = self.PNb
 
         if self.use_ammonium and not self.use_nitrate:
             return 1.0
@@ -735,16 +713,18 @@ class BenthicAlgae(FloatingAlgae):
                 growth_rate * limit_phosphorus * limit_light * limit_density,
             )
         else:
-            raise ValueError("Invalid growth rate option")
+            self._check_option(
+                "growth_rate_option",
+                self.growth_rate_option,
+                self._GROWTH_RATE_OPTIONS,
+            )
 
         result = rate * algae
-        # Cache for downstream consumers (Q10 GS-rates pattern).
-        # Sanitize NaN at the cache source: a per-cell NaN here propagates
-        # via DOX / Nitrogen / Phosphorus rate sums and zeroes the *entire*
-        # cell's rate after their final ``sanitize_rate`` step, freezing the
-        # state at IC indefinitely. When ``algae == 0`` the contribution is
-        # mathematically 0 regardless of upstream computation, so NaN -> 0
-        # is the semantically correct value at dry / never-wet cells.
+        # Stored for other processes. NaN is replaced with 0 here, because a
+        # NaN would spread through the DOX, Nitrogen and Phosphorus rate sums,
+        # and ``sanitize_rate`` would then set the whole rate of that cell to
+        # zero. With no algae the contribution is 0, so 0 is the right value
+        # in dry cells.
         result = _sanitize_cache(result)
         self.balgae_growth_rate = result
         return result
@@ -807,10 +787,8 @@ class BenthicAlgae(FloatingAlgae):
                 )
             )
         # Steele Model
-        # Phase 9.A.1 audit B6: with x = PAR*KEXT/KLb, the Steele form
-        # is ``x * exp(1 - x)``. The previous form used division
-        # (``x / exp(1-x)`` = ``x * exp(x-1)``), which is the wrong
-        # sign for the exponent argument. v1/Fortran use ``x * exp(1-x)``.
+        # With x = PAR*KEXT/KLb, the Steele form is ``x * exp(1 - x)``, as in
+        # v1 and Fortran.
         elif self.light_limitation_option == 3:
             raw_rate = xr.where(
                 abs(self.light_limitation_constant) < 1e-10,
@@ -828,7 +806,11 @@ class BenthicAlgae(FloatingAlgae):
                 ),
             )
         else:
-            raise ValueError("Invalid light limitation option")
+            self._check_option(
+                "light_limitation_option",
+                self.light_limitation_option,
+                self._LIGHT_LIMITATION_OPTIONS,
+            )
 
         # conditions where growth is limited to zero
         # no algae present
@@ -846,7 +828,7 @@ class BenthicAlgae(FloatingAlgae):
         """
         limit_raw = 1.0 - (algae / (algae + self.density_michaelis_menton_constant))
         limit = xr.where(limit_raw > 1, 1, limit_raw)
-        # Bug fix: x == np.nan is always False per IEEE 754. Use isnull.
+        # ``x == np.nan`` is always False (IEEE 754), so use isnull.
         if isinstance(limit, xr.DataArray):
             limit = xr.where(limit.isnull(), 0, limit)
         else:
@@ -888,7 +870,7 @@ class BenthicAlgae(FloatingAlgae):
         return self.balgae_nh4_uptake_fraction * rnb * fb * self.balgae_growth_rate / depth
 
     # ------------------------------------------------------------------
-    # Algal mortality routing helpers (Q10 GS-rates contract)
+    # Algal mortality routing helpers
     # ------------------------------------------------------------------
 
     def death_to_orgn(self) -> ArrayLike:

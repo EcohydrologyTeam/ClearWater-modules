@@ -1,7 +1,4 @@
-"""v3 FloatingAlgae kinetic regression against frozen v1 reference values.
-
-Migration from ``tests/test_5_floating_algae_calculations_v2.py``.
-"""
+"""v3 FloatingAlgae rates compared with stored v1 reference values."""
 from datetime import timedelta
 
 import numpy as np
@@ -152,12 +149,10 @@ def test_limit_phosphorus_matches_v1_FP(fa_instance, tip_5cell):
 
 
 def test_limit_nitrogen_matches_v1_FN(fa_instance, nh4_5cell, no3_5cell):
-    """v3 ``limit_nitrogen`` matches frozen v1 ``FN`` reference.
+    """v3 ``limit_nitrogen`` matches the stored v1 ``FN`` reference.
 
-    Pass deep copies into v3 to defend against the legacy in-place
-    mutation of the nitrate input (the original parity test flagged
-    this as a known v2-side bug; v3 may still have the same issue
-    pending review).
+    The inputs are deep copies, so a change of an input inside the function
+    cannot affect the comparison.
     """
     v3_limit = fa_instance.limit_nitrogen(
         nitrate=no3_5cell.copy(deep=True), ammonium=nh4_5cell.copy(deep=True)

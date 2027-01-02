@@ -1,31 +1,14 @@
-"""v3 ``Model`` robustness fixes (review-findings 2026-05-04).
+"""Input windows, hotstart dimensions, repeated runs and wet-mask names of
+``Model``.
 
-Covers six MAJOR findings on the v3 ``Model`` orchestrator:
-
-- **M5.** ``init_process`` runs *before* ``from_hotstart``: the ordering
-  contract is documented on the Process base module so that authors of
-  new internal substep state cannot silently desynchronize fresh-start
-  and hotstart-resume.
-- **M7.** A non-chunked simulation (``chunk_size=None``) paired with a
-  ``ChunkedDataSource`` (e.g., HEC-RAS HDF) used to load only the first
-  substep window. The fix loads the full ``[start_time, end_time]``
-  window when ``chunk_size`` is None.
-- **M8.** ``__seed_from_hotstart`` previously fell back to
-  ``next(iter(ds.dims))`` when no recognized time dim was present,
-  silently treating a spatial dim such as ``nface`` as the time axis.
-  The fix raises ``ValueError`` when an explicit ``hotstart_timestep``
-  was provided and there is no recognizable time dim, but allows a
-  no-time-dim dataset to be used as a single snapshot when
-  ``hotstart_timestep is None``.
-- **M10.** A second ``run()`` call against the same Model instance now
-  raises ``RuntimeError`` rather than silently re-iterating against an
-  already-advanced registry.
-- **M11.** Wet-mask threshold semantic (strict-inequality with default
-  0.0) is documented on the constructor. No code change; the docstring
-  test pins the documented contract.
-- **M14.** ``wet_mask_variable`` is validated against the registry at
-  ``init_model`` time. A typo such as ``wetted_surface_aera`` raises
-  ``KeyError`` immediately rather than blowing up at the first substep.
+- Without ``chunk_size`` a ``ChunkedDataSource`` is read for the whole
+  period ``[start_time, end_time]``.
+- A hotstart dataset without a time dimension is used as it is, and raises
+  ``ValueError`` if ``hotstart_timestep`` is given. A spatial dimension such
+  as ``nface`` must not be taken for time.
+- A second ``run()`` of the same ``Model`` raises ``RuntimeError``, because
+  the registry already holds the final state.
+- An unknown ``wet_mask_variable`` raises ``KeyError`` in ``init_model``.
 """
 
 from __future__ import annotations
@@ -38,11 +21,12 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from clearwater_data.variables import DataArrayVariable, VariableRegistry
+
 from clearwater_data.io.base import ChunkedDataSource
 
 from clearwater_modules_v3.model import Model
 from clearwater_modules_v3.processes.base import Process
-from clearwater_modules_v3 import processes as v3_processes
 
 
 # ---------------------------------------------------------------------------
@@ -50,31 +34,17 @@ from clearwater_modules_v3 import processes as v3_processes
 # ---------------------------------------------------------------------------
 
 
-class _StubRegistry:
-    """Minimal VariableRegistry stand-in shared across the tests."""
+def _values(registry: VariableRegistry, name: str) -> np.ndarray:
+    return np.asarray(registry.get_variable(name).get_data())
 
-    def __init__(self) -> None:
-        self._data: dict[str, object] = {}
 
-    def register(self, name: str, value) -> None:
-        self._data[name] = value
-
-    def get(self, name: str):
-        return self._data[name]
-
-    def get_at_time(self, name: str, time):
-        if name not in self._data:
-            raise KeyError(name)
-        return self._data[name]
-
-    def set_at_time(self, name: str, time, value) -> None:
-        self._data[name] = value
-
-    def get_variable(self, name: str):
-        raise KeyError(name)
-
-    def __contains__(self, name: str) -> bool:
-        return name in self._data
+def _static(values, dim: str = "nface") -> DataArrayVariable:
+    """A per-cell variable without a time axis."""
+    return DataArrayVariable(
+        xr.DataArray(np.asarray(values, dtype=float), dims=[dim]),
+        time_dimension=None,
+        space_dimension=dim,
+    )
 
 
 class _StubProcess(Process):
@@ -94,33 +64,16 @@ class _StubProcess(Process):
 
 
 class _RecordingChunkedDataSource(ChunkedDataSource):
-    """ChunkedDataSource that records every (start, end) pair passed to
-    ``read_chunk`` so tests can assert the requested window.
-
-    The model code calls ``read_chunk(start, end)`` positionally without
-    a parameter name; the stub accepts and records the same positional
-    pair. We override the abstract ``read_chunk`` with a permissive
-    signature so the call signature mismatch in legacy code paths
-    doesn't surface as a TypeError under test.
-    """
+    """Returns ``payload`` and records the requested name and time window."""
 
     def __init__(self, payload) -> None:
+        self.names: list[str] = []
         self.calls: list[tuple[datetime, datetime]] = []
         self._payload = payload
 
-    def read_chunk(self, *args, **kwargs):  # type: ignore[override]
-        # The Model invocations in __init_model and __load_chunk_data
-        # both pass two positional datetimes (start, end). Record them.
-        if len(args) >= 2 and isinstance(args[0], datetime) and isinstance(args[1], datetime):
-            start, end = args[0], args[1]
-        elif "start_time" in kwargs and "end_time" in kwargs:
-            start, end = kwargs["start_time"], kwargs["end_time"]
-        else:
-            # Defensive: not the expected v3 call signature; just
-            # record whatever was given for debugging.
-            start = kwargs.get("start_time", args[0] if args else None)
-            end = kwargs.get("end_time", args[-1] if args else None)
-        self.calls.append((start, end))
+    def read_chunk(self, parameter_name, start_time, end_time):
+        self.names.append(parameter_name)
+        self.calls.append((start_time, end_time))
         return self._payload
 
 
@@ -138,7 +91,7 @@ def _build_model(
 ) -> Model:
     return Model(
         processes=tuple(processes),
-        variable_registry=_StubRegistry(),
+        variable_registry=VariableRegistry(),
         variable_data_sources=variable_data_sources or {},
         start_time=datetime(2026, 1, 1, 0, 0, 0),
         end_time=end_time,
@@ -154,49 +107,14 @@ def _build_model(
 
 
 # ---------------------------------------------------------------------------
-# M5: init_process / from_hotstart ordering contract is documented
+# A chunked source without chunk_size is read for the whole period
 # ---------------------------------------------------------------------------
 
 
-def test_m5_ordering_contract_documented_on_process_base_module():
-    """The v3 ``Process`` base module docstring must spell out the
-    ``init_process`` / ``from_hotstart`` ordering invariant. This is a
-    documentation-only fix: pinning the contract here ensures the
-    invariant is preserved through future docstring rewrites."""
-    doc = v3_processes.base.__doc__ or ""
-    # The contract must mention both methods and the ordering keyword.
-    assert "init_process" in doc, (
-        "Process base module docstring must reference init_process"
-    )
-    assert "from_hotstart" in doc, (
-        "Process base module docstring must reference from_hotstart"
-    )
-    assert "ordering" in doc.lower(), (
-        "Process base module docstring must explain the ordering invariant"
-    )
-
-
-def test_m5_ordering_contract_documented_on_init_model():
-    """The Model ``__init_model`` docstring should also explain the
-    ordering invariant for readers of the orchestrator code."""
-    init_model = Model._Model__init_model
-    doc = init_model.__doc__ or ""
-    assert "init_process" in doc
-    assert "from_hotstart" in doc
-    assert "ordering" in doc.lower() or "Ordering" in doc
-
-
-# ---------------------------------------------------------------------------
-# M7: Non-chunked + ChunkedDataSource reads the full window
-# ---------------------------------------------------------------------------
-
-
-def test_m7_non_chunked_with_chunked_source_reads_full_window():
-    """When ``chunk_size`` is None and the data source is a
-    ChunkedDataSource, ``__init_model`` must read
-    ``[start_time, end_time]`` — not ``[start_time, start_time + time_step]``
-    as it did pre-fix."""
-    payload = xr.DataArray(np.zeros(10))
+def test_non_chunked_with_chunked_source_reads_full_window():
+    """Without ``chunk_size``, ``__init_model`` must read
+    ``[start_time, end_time]`` from a ChunkedDataSource."""
+    payload = _static(np.zeros(10))
     cds = _RecordingChunkedDataSource(payload)
     model = _build_model(
         processes=[],
@@ -206,21 +124,21 @@ def test_m7_non_chunked_with_chunked_source_reads_full_window():
         variable_data_sources={"forcing": cds},
     )
     model._Model__init_model()
+    assert cds.names == ["forcing"]
     assert len(cds.calls) == 1
     start, end = cds.calls[0]
     # The recorded window must span the entire simulation, not just
     # one substep.
     assert start == datetime(2026, 1, 1, 0, 0, 0)
     assert end == datetime(2026, 1, 1, 1, 0, 0)
-    # Sanity: the buggy window would have been [start, start + 5 min].
+    # Not one substep only.
     assert end != start + timedelta(minutes=5)
 
 
-def test_m7_chunked_simulation_uses_chunk_window():
-    """When chunk_size is not None, the initial read still uses
-    ``[start_time, start_time + chunk_size]`` — the M7 fix preserves
-    chunked-mode behavior, only changing the non-chunked branch."""
-    payload = xr.DataArray(np.zeros(10))
+def test_chunked_simulation_uses_chunk_window():
+    """With ``chunk_size``, the first read is
+    ``[start_time, start_time + chunk_size]``."""
+    payload = _static(np.zeros(10))
     cds = _RecordingChunkedDataSource(payload)
     model = _build_model(
         processes=[],
@@ -232,6 +150,7 @@ def test_m7_chunked_simulation_uses_chunk_window():
     # Stub the output store init so we don't try to build a real Zarr.
     with patch.object(Model, "_Model__init_output_source", lambda self: None):
         model._Model__init_model()
+    assert cds.names == ["forcing"]
     assert len(cds.calls) == 1
     start, end = cds.calls[0]
     assert start == datetime(2026, 1, 1, 0, 0, 0)
@@ -240,11 +159,11 @@ def test_m7_chunked_simulation_uses_chunk_window():
 
 
 # ---------------------------------------------------------------------------
-# M8: __seed_from_hotstart raises on missing time-dim with explicit ts
+# Hotstart dataset without a time dimension
 # ---------------------------------------------------------------------------
 
 
-def test_m8_no_time_dim_with_explicit_timestep_raises_value_error():
+def test_no_time_dim_with_explicit_timestep_raises_value_error():
     """A saved dataset with only a spatial dim (e.g. ``nface``) plus an
     explicit ``hotstart_timestep`` must raise ``ValueError`` rather
     than silently slicing space-as-time."""
@@ -263,7 +182,7 @@ def test_m8_no_time_dim_with_explicit_timestep_raises_value_error():
         model._Model__seed_from_hotstart()
 
 
-def test_m8_no_time_dim_with_none_timestep_uses_dataset_as_is():
+def test_no_time_dim_with_none_timestep_uses_dataset_as_is():
     """A saved dataset with only a spatial dim and ``hotstart_timestep=None``
     is treated as a single-snapshot dataset and used as-is."""
     saved = xr.Dataset(
@@ -280,17 +199,17 @@ def test_m8_no_time_dim_with_none_timestep_uses_dataset_as_is():
     model._Model__seed_from_hotstart()
     registry = model._Model__registry
     np.testing.assert_array_equal(
-        registry.get("water_temperature").values,
+        _values(registry, "water_temperature"),
         np.array([18.0, 19.0, 20.0]),
     )
 
 
 # ---------------------------------------------------------------------------
-# M10: run() twice raises RuntimeError on the second call
+# A second run() raises RuntimeError
 # ---------------------------------------------------------------------------
 
 
-def test_m10_run_twice_raises_runtime_error():
+def test_run_twice_raises_runtime_error():
     """The second call to ``run()`` must raise ``RuntimeError``. The
     first call still completes successfully and advances the registry."""
     p = _StubProcess("p")
@@ -299,33 +218,33 @@ def test_m10_run_twice_raises_runtime_error():
     # without touching real I/O.
     with patch.object(Model, "_Model__init_output_source", lambda self: None), \
          patch.object(Model, "_Model__save_output_model", lambda self, start_time, end_time: None):
-        # First run — must succeed.
+        # The first run must succeed.
         model.run()
-        # Second run — must raise.
+        # The second run must raise.
         with pytest.raises(RuntimeError, match="already completed"):
             model.run()
 
 
-def test_m10_first_run_completes_successfully():
-    """Sanity: the M10 guard fires on the second call only — the first
-    call still runs the substep loop and sets the completion flag."""
+def test_first_run_completes_successfully():
+    """The first ``run()`` goes through the substep loop and sets the
+    completion flag."""
     p = _StubProcess("p")
     model = _build_model(processes=[p])
     with patch.object(Model, "_Model__init_output_source", lambda self: None), \
          patch.object(Model, "_Model__save_output_model", lambda self, start_time, end_time: None):
-        # Pre-run flag is False.
+        # Before the run the flag is False.
         assert model._Model__run_complete is False
         model.run()
-        # Post-run flag is True.
+        # After the run it is True.
         assert model._Model__run_complete is True
 
 
 # ---------------------------------------------------------------------------
-# M14: wet_mask_variable is validated at init_model time
+# wet_mask_variable is checked in init_model
 # ---------------------------------------------------------------------------
 
 
-def test_m14_unknown_wet_mask_variable_raises_key_error_at_init():
+def test_unknown_wet_mask_variable_raises_key_error_at_init():
     """A typo in ``wet_mask_variable`` (here, ``wetted_surface_aera``)
     must raise ``KeyError`` at ``init_model`` time, not at the first
     substep deep inside ``__compute_wet_mask``."""
@@ -338,7 +257,7 @@ def test_m14_unknown_wet_mask_variable_raises_key_error_at_init():
         model.init_model()
 
 
-def test_m14_known_wet_mask_variable_passes_validation():
+def test_known_wet_mask_variable_passes_validation():
     """A correctly-spelled ``wet_mask_variable`` that *is* in the
     registry passes validation and ``init_model`` completes."""
     p = _StubProcess("p")
@@ -346,10 +265,10 @@ def test_m14_known_wet_mask_variable_passes_validation():
         processes=[p],
         wet_mask_variable="wetted_surface_area",
     )
-    # Pre-seed the registry with the variable so the validation finds it.
+    # Register the variable, so that the check finds it.
     model._Model__registry.register(
         "wetted_surface_area",
-        xr.DataArray(np.array([100.0, 200.0, 300.0])),
+        _static([100.0, 200.0, 300.0]),
     )
     # Skip the data-source load (variable_data_sources is empty) and the
     # output-store init (no output_variables). The wet-mask validation

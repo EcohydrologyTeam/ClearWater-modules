@@ -1,12 +1,8 @@
-"""Phase 6 opportunistic-registry-write contract for Phosphorus.
+"""Registry diagnostics of Phosphorus.
 
-Asserts pattern G (pattern-alignment spec §3): when a name in
-``Phosphorus.REGISTRY_DIAGNOSTICS`` is pre-registered, the value cached
-on ``Phosphorus`` is written to the registry each substep; when no name
-is pre-registered, the TIP / OrgP trajectories are bit-identical to
-the no-diagnostics baseline.
-
-Mirrors the Phase 2-5 templates; retained through Phase 10.
+A name in ``Phosphorus.REGISTRY_DIAGNOSTICS`` that is registered before the run
+receives the value stored on the process at every substep. Registering the
+names does not change TIP and OrgP.
 """
 
 from __future__ import annotations
@@ -38,7 +34,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     from clearwater_modules_v3.processes.phosphorus import Phosphorus
 
     ic = default_initial_conditions()
@@ -59,7 +55,7 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         )
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
     state_a = {
@@ -78,9 +74,8 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
         np.testing.assert_array_equal(state_a[name], state_b[name])
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
-    """Pattern G zero-cost-when-unused: subscribing to Phosphorus
-    diagnostics does NOT change the TIP / OrgP trajectories."""
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
+    """Registering the diagnostics does not change TIP and OrgP."""
     from clearwater_modules_v3.processes.phosphorus import Phosphorus
 
     demo_a = build_nsm1_demo()
@@ -100,12 +95,12 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
             a, b,
             err_msg=(
                 f"{state_name} differs between subscribed and unsubscribed "
-                "runs; pattern G zero-cost-when-unused invariant violated"
+                "runs"
             ),
         )
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     from clearwater_modules_v3.processes.phosphorus import Phosphorus
 
     ic = default_initial_conditions()
@@ -124,13 +119,12 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(
             cached, from_registry,
             err_msg=(
-                f"{name}: registry value differs from self.{name}; "
-                "pattern F/G single-source-of-truth violated"
+                f"{name}: registry value differs from self.{name}"
             ),
         )
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     from clearwater_modules_v3.processes.phosphorus import Phosphorus
 
     subscribed = tuple(Phosphorus.REGISTRY_DIAGNOSTICS[::2])
@@ -151,9 +145,9 @@ def test_g_partial_subscription_writes_only_requested_names() -> None:
         assert name not in demo.registry
 
 
-def test_g_orgp_hydrolysis_alias_to_legacy_attribute() -> None:
-    """``orgp_hydrolysis_rate`` (Appendix A name) registry value must
-    equal ``self.orgp_to_tip_hydrolysis_rate`` (the legacy attribute
+def test_orgp_hydrolysis_has_two_names() -> None:
+    """``orgp_hydrolysis_rate`` registry value must
+    equal ``self.orgp_to_tip_hydrolysis_rate`` (the attribute
     name read by test_phosphorus_v1_parity_v3.py via getattr)."""
     ic = default_initial_conditions()
     reference = ic["tip"]
@@ -164,5 +158,5 @@ def test_g_orgp_hydrolysis_alias_to_legacy_attribute() -> None:
     demo.step(START)
 
     from_registry = _as_array(demo.registry.get("orgp_hydrolysis_rate"))
-    legacy_attr = _as_array(p.orgp_to_tip_hydrolysis_rate)
-    np.testing.assert_array_equal(from_registry, legacy_attr)
+    attribute = _as_array(p.orgp_to_tip_hydrolysis_rate)
+    np.testing.assert_array_equal(from_registry, attribute)

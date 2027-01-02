@@ -1,9 +1,8 @@
-"""Phase 11 profiling — cProfile a coupled NSM1 demo run.
+"""Profile the coupled NSM1 demo with cProfile.
 
-Runs ``build_nsm1_demo()`` + N_PROFILE substeps under cProfile,
-writes the .prof to ``profile_perf.prof`` and a text summary to
-``profile_perf.txt``. The text summary covers the top-30 hot functions
-by both cumulative time and self time.
+Writes the raw statistics to ``profile_perf.prof`` and a text summary of the
+slowest functions, by cumulative time and by self time, to
+``profile_perf.txt`` next to this script.
 
 Usage:
     pixi run --environment dev python tests/v3/nsm1/baseline/profile_perf.py
@@ -18,14 +17,13 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC = _REPO_ROOT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 
-# Same warmup + measurement window as the perf benchmark for direct
-# comparability.
+# Same warmup and measurement window as benchmark_perf.py.
 N_WARMUP = 60
 N_PROFILE = 500
 START = datetime(2026, 1, 1, 0, 0, 0)
@@ -77,7 +75,7 @@ def main() -> int:
     stats.sort_stats("cumulative")
     stats.print_stats("clearwater_modules_v3", 40)
 
-    out.write("\n\n--- Pattern-G hot-spot candidates ---\n\n")
+    out.write("\n\n--- Helper functions called by every process ---\n\n")
     stats.sort_stats("cumulative")
     stats.print_stats(r"_change_with_components|_rate_with_components|sanitize_rate|clip_negative_state|setattr|set_at_time", 40)
 

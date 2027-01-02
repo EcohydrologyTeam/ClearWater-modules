@@ -1,131 +1,77 @@
 Temperature Simulation Module (TSM)
 ===================================
 
-Overview
---------
+TSM, formerly TEMP, calculates water temperature from a heat budget of the water column. It is available in three packages:
 
-The Temperature Simulation Module (TSM), formerly known as TEMP, simulates water temperature dynamics in aquatic systems. It accounts for various heat exchange processes including solar radiation, atmospheric heat exchange, and bed heat conduction.
+- ``clearwater_modules_v3.processes.Temperature``, for new work.
+- ``clearwater_modules_v2.processes.Temperature``.
+- ``clearwater_modules.tsm.EnergyBudget`` (v1).
 
-Key Features
-------------
+Heat budget
+-----------
 
-- Comprehensive heat budget calculations
-- Surface heat exchange modeling
-- Bed heat conduction
-- Ice formation and melting processes
-- Integration with hydrodynamic models
+- Solar radiation that enters the water, supplied as input
+- Longwave radiation from the atmosphere and from the water
+- Latent heat of evaporation and condensation
+- Sensible heat exchange with the air
+- Heat exchange with the sediment
 
-Module Components
------------------
+Input
+-----
 
-Constants
-~~~~~~~~~
+.. list-table::
+   :header-rows: 1
 
-The TSM uses various physical constants defined in ``tsm.constants``:
+   * - Input
+     - Registry name in v3
+     - Units
+   * - Air temperature
+     - ``air_temperature``
+     - deg C
+   * - Wind speed
+     - ``wind_speed``
+     - m/s
+   * - Vapor pressure of the air
+     - ``atmospheric_vapor_pressure``
+     - mb
+   * - Atmospheric pressure
+     - ``atmospheric_pressure``
+     - mb
+   * - Cloud cover
+     - ``cloudiness``
+     - fraction
+   * - Net solar radiation
+     - ``solar_radiation``
+     - W/m2
+   * - Water volume and surface area
+     - ``volume``, ``wetted_surface_area``
+     - m3, m2
+   * - Sediment temperature and thickness
+     - ``sediment_temperature``, ``sediment_thickness``
+     - deg C, m
 
-- Stefan-Boltzmann constant
-- Specific heat of water
-- Latent heat of vaporization
-- Thermal conductivity values
-
-State Variables
-~~~~~~~~~~~~~~~
-
-Primary state variables tracked by TSM:
-
-- **TwaterC**: Water temperature (°C)
-- **surface_area**: Water surface area (m²)
-- **volume**: Water volume (m³)
-
-Processes
-~~~~~~~~~
-
-The module implements several key processes:
-
-1. **Solar Radiation**
-   
-   - Calculation of incident solar radiation
-   - Absorption through the water column
-   - Reflection at the water surface
-
-2. **Atmospheric Heat Exchange**
-   
-   - Long-wave radiation
-   - Sensible heat transfer
-   - Latent heat transfer (evaporation/condensation)
-
-3. **Bed Heat Conduction**
-   
-   - Heat exchange with sediments
-   - Temperature gradient calculations
-
-Usage Example
--------------
-
-Basic usage of the TSM module:
+Example with version 1
+----------------------
 
 .. code-block:: python
 
-   from clearwater_modules.tsm import model
-   from clearwater_modules.tsm import state_variables, static_variables
-   
-   # Initialize state variables
-   state_vars = state_variables.StateVariables(
-       water_temp_c=20.0,
-       surface_area=1000.0,
-       volume=10000.0
+   from clearwater_modules.tsm import EnergyBudget
+
+   model = EnergyBudget(
+       time_steps=24,
+       initial_state_values={
+           "water_temp_c": 20.0,    # deg C
+           "surface_area": 1000.0,  # m2
+           "volume": 2000.0,        # m3
+       },
+       meteo_parameters={
+           "air_temp_c": 25.0,      # deg C
+           "q_solar": 400.0,        # W/m2
+           "wind_speed": 3.0,       # m/s
+       },
+       temp_parameters={"dt": 1.0 / 24.0},  # days
    )
-   
-   # Set static parameters
-   static_vars = static_variables.StaticVariables(
-       latitude=40.0,
-       longitude=-74.0,
-       elevation=100.0
-   )
-   
-   # Run the model
-   model = model.TSM()
-   results = model.run(
-       state_vars=state_vars,
-       static_vars=static_vars,
-       timestep=3600  # 1 hour
-   )
+   for _ in range(24):
+       model.increment_timestep()
 
-Input Requirements
-------------------
-
-Meteorological Data
-~~~~~~~~~~~~~~~~~~~
-
-- Air temperature
-- Wind speed
-- Relative humidity
-- Cloud cover
-- Solar radiation (optional)
-
-Physical Parameters
-~~~~~~~~~~~~~~~~~~~
-
-- Water depth
-- Surface area
-- Volume
-- Sediment properties
-
-Output Variables
-----------------
-
-The TSM provides the following outputs:
-
-- Water temperature time series
-- Heat flux components
-- Energy budget terms
-- Ice formation indicators
-
-References
-----------
-
-The TSM algorithms are based on established heat transfer principles and have been validated against field data from various aquatic systems. Key references include:
-
-- Heat exchange formulations from CE-QUAL-W2
-- Solar radiation algorithms from EPA models
-- Bed heat conduction methods from scientific literature
+   model.dataset["water_temp_c"]

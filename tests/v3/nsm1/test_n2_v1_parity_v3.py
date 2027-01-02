@@ -1,16 +1,10 @@
-"""v3 N2 kinetic regression against frozen v1 reference values.
+"""v3 N2 rates compared with stored v1 reference values.
 
-Migration from ``tests/test_5_n2_calculations_v2.py``. v1 references
-captured 2026-05-10 and frozen as numpy literals so v1 source can be
-retired.
-
-Notes on conventions:
-- v1 ``celsius_to_kelvin`` uses ``+273.16``; v3 uses ``+273.15``. The
-  stateless-helper tests use Kelvin values from the v1 convention so
-  the kinetic formulas match exactly; the run-cached tests use the v3
-  convention (+273.15) and the v1 reference was captured accordingly.
-- v1 ``N2sat`` uses literal ``0.000986923 mb -> atm`` factor; v3 uses
-  ``1/1013.25``. Both agree to ~7 significant figures (rtol=1e-6).
+- v1 ``celsius_to_kelvin`` adds 273.16 and v3 adds 273.15. The tests of the
+  helper functions use the v1 Kelvin values, and the tests of ``run`` use
+  references computed with 273.15.
+- v1 ``N2sat`` converts mb to atm with ``0.000986923`` and v3 with
+  ``1/1013.25``. They agree to about 7 digits (rtol=1e-6).
 """
 from datetime import datetime, timedelta
 
@@ -138,9 +132,14 @@ def test_n2sat_henry_matches_v1_N2sat(water_temp_k_5cell):
 def test_n2_atmospheric_exchange_matches_v1_dN2dt(
     water_temp_c_5cell, n2_5cell, depth_5cell, time_zero
 ):
-    """v3 cached ``n2_atm_exchange_rate`` matches frozen v1 ``dN2dt``
+    """v3 cached ``n2_atm_exchange_rate`` matches the stored v1 ``dN2dt``
     reference (rtol=1e-5 to accommodate the literal mb->atm conversion
-    factor difference between v1 and v3, amplified by ``N2sat - N2``)."""
+    factor difference between v1 and v3, amplified by ``N2sat - N2``).
+
+    The reference is the rate at the start of the step. v3 gives the mean over
+    the step, which is ``(1 - exp(-x)) / x`` times that, with
+    ``x = 1.034 * ka * dt``.
+    """
     ka_user = 1.5
     n2 = N2(
         parameters={
@@ -162,9 +161,10 @@ def test_n2_atmospheric_exchange_matches_v1_dN2dt(
 
     n2.run(time_zero, registry)
 
+    x = 1.034 * ka_user * 5.0 / 1440.0
     np.testing.assert_allclose(
         np.asarray(n2.n2_atm_exchange_rate),
-        V1_DN2DT_REFERENCE,
+        V1_DN2DT_REFERENCE * (1.0 - np.exp(-x)) / x,
         rtol=1e-5,
     )
 
@@ -172,7 +172,7 @@ def test_n2_atmospheric_exchange_matches_v1_dN2dt(
 def test_n2_sat_cached_matches_v1_N2sat_at_run_time(
     water_temp_c_5cell, n2_5cell, depth_5cell, time_zero
 ):
-    """v3 cached ``n2_sat`` matches frozen v1 ``N2sat`` reference
+    """v3 cached ``n2_sat`` matches the stored v1 ``N2sat`` reference
     (computed via v1 at +273.15 to match v3's internal convention)."""
     n2 = N2(
         parameters={

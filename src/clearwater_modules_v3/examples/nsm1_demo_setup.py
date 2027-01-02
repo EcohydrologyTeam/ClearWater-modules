@@ -1,35 +1,10 @@
-"""Headless NSM1 demo construction helper.
+"""Build a runnable NSM1 demo in memory.
 
-Phase 8.A (v3 NSM1 implementation plan): a programmatic builder that
-constructs all 11 v3 NSM1 Process classes against a synthetic in-memory
-registry, wires them together via a minimal ``Model`` stand-in, and
-returns a runnable handle. The helper closes the gap between the v3
-``init_from_file`` YAML entry point (which requires a Riverine mesh or
-fully-specified ``data_sources`` mapping) and the NSM1 unit tests
-(which build their own ad-hoc fixtures). It is the recommended
-"NSM1-only, no transport, no I/O" entry point.
-
-Why this exists
----------------
-
-The Phase 7.C demo notebook (`examples/V3/04_Example_NSM1.ipynb`)
-manually constructed a 5-cell synthetic mesh, instantiated each
-Process class with parameter overrides, set five legacy attributes on
-the v2 ``Nitrogen`` overlay that the YAML config path normally
-injects, mirrored the Phosphorus state into the legacy
-``phosphorus_total_inorganic`` registry name, and built a private
-``_DemoModel`` stand-in to satisfy the ``init_process(model, registry)``
-hook. That construction was correct but fragile — every consumer had
-to repeat the same five workarounds.
-
-Phase 8.A (this module) consolidates the construction into a single
-helper. The legacy-attribute and state-name workarounds are no longer
-needed because:
-
-* v2 ``Nitrogen.__init__`` now seeds the five legacy attributes from
-  the v3 ``ALGAE_DEFAULTS`` / ``BALGAE_DEFAULTS`` (``Fix 1``).
-* v2 ``FloatingAlgae.run`` and ``BenthicAlgae.run`` now read the
-  canonical v3 inorganic-P state name ``tip`` (``Fix 2``).
+Constructs all 11 v3 NSM1 Process classes with a synthetic in-memory
+registry and a minimal ``Model`` stand-in, and returns a handle that steps
+them. Use it to run the NSM1 kinetics without transport or files.
+``init_from_file`` is the entry point for a configuration file; it needs a
+Riverine mesh or a complete ``data_sources`` mapping.
 
 Public API
 ----------
@@ -43,8 +18,8 @@ Public API
   physically reasonable mesotrophic-stream values.
 * :func:`default_process_parameters` — returns a fresh dict mapping
   each Process class name to its parameter-override dict. Every
-  Process gets ``{}`` (use v3 defaults) except ``DOX``, which enables
-  hydraulic reaeration so the kinetics run in physical equilibrium.
+  Process uses the v3 defaults, so DOX, N2 and Carbon share one
+  reaeration formula.
 * :func:`build_nsm1_demo` — constructs the registry, the 11 Process
   instances, the firing schedule, and a minimal Model stand-in;
   returns a :class:`Nsm1Demo` handle with a ``step()`` method.
@@ -63,10 +38,8 @@ Usage
         demo.step(t)
         t += demo.time_step
 
-    # Inspect any state variable on the registry. Phase I-5 migrated
-    # the substrate's deprecated `registry.get(...)` to
-    # `registry.get_variable(...).get_data()`.
-    final_dox = demo.registry.get_variable("oxygen_dissolved").get_data()
+    # Inspect any state variable on the registry.
+    final_dox = demo.registry.get("oxygen_dissolved").values
 """
 
 from __future__ import annotations
@@ -92,7 +65,7 @@ from clearwater_modules_v3.processes.pom import POM
 from clearwater_modules_v3.utils.numerics import Diagnostics
 
 # Default mesh dimension for the synthetic demo. Five cells matches the
-# Tier 1 conservation-test fixture in tests/v3/nsm1/conftest.py so the
+# conservation test fixture in tests/v3/nsm1/conftest.py so the
 # demo and the test suite produce comparable trajectories.
 N_CELLS_DEFAULT = 5
 
@@ -128,9 +101,8 @@ class InMemoryRegistry:
         self._data[name] = value
 
     def get_variable(self, name: str) -> Any:
-        # The Tier 1 conftest raises KeyError; the v3 Model only calls
-        # ``get_variable`` for output-variable bookkeeping, which is
-        # not exercised by this demo.
+        # Model calls ``get_variable`` only for output variables, which
+        # this demo does not use.
         raise KeyError(name)
 
     def __contains__(self, name: str) -> bool:
@@ -161,7 +133,7 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
     """Return a fresh dict of NSM1 initial conditions on an ``n_cells`` mesh.
 
     Values are physically reasonable for a mesotrophic stream and
-    overlap with the Tier 1 conservation-test fixture in
+    overlap with the conservation test fixture in
     ``tests/v3/nsm1/conftest.py`` so demo runs and unit tests are
     cross-comparable. Forcings are encoded as cell-aligned constants so
     the demo can reuse the same registry plumbing as the state
@@ -183,7 +155,7 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
         # --- Carbon ---
         "poc":                const(4.0),     # mg-C/L
         "doc":                const(1.0),     # mg-C/L
-        "dic":                const(1.0),     # mg-C/L
+        "dic":                const(24.0),    # mg-C/L; pH 8.4 with the alkalinity below
         # --- Particulate organic matter ---
         "pom":                const(10.0),    # mg/L
         # --- CBOD (single group) ---
@@ -193,7 +165,7 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
         # --- Pathogen ---
         "pathogen":           const(1.0),     # count/100mL (relative)
         # --- Alkalinity ---
-        "alkalinity":         const(1.0),     # mg-CaCO3/L (small for visibility)
+        "alkalinity":         const(100.0),   # mg-CaCO3/L; typical of a moderately hard river
         # --- Algae ---
         "algae_floating":     const(40.0),    # ug-Chla/L
         "benthic_algae":      const(24.0),    # g-D/m^2
@@ -208,12 +180,12 @@ def default_initial_conditions(n_cells: int = N_CELLS_DEFAULT) -> dict[str, xr.D
 def default_process_parameters() -> dict[str, dict[str, Any]]:
     """Return per-Process parameter overrides for the headless demo.
 
-    All Process classes default to v3 ``DEFAULTS`` (empty override
-    dict). The exception is ``DOX``, which enables hydraulic
-    reaeration with ``kah_20_user=20.0 1/d`` so air-water exchange can
-    balance algal photosynthesis at the demo's solar forcing. Without
-    that override, DOX would accumulate non-physically because the v3
-    default ``kah_20_user=0.0`` disables reaeration.
+    All Process classes use the v3 ``DEFAULTS``. ``pressure_mb`` is
+    repeated for ``DOX`` and ``N2`` to show where to set it. DOX, N2 and
+    Carbon all compute reaeration from velocity and depth
+    (``hydraulic_reaeration_option`` 10). They share the reaeration
+    settings, so a value set on one of them applies to all three. The
+    demo has no flow, so the water velocity is a constant set on ``DOX``.
     """
     return {
         "FloatingAlgae": {},
@@ -225,8 +197,10 @@ def default_process_parameters() -> dict[str, dict[str, Any]]:
         "CBOD":          {},
         "DOX": {
             "pressure_mb": 1013.25,
-            "kah_20_user": 20.0,
-            "hydraulic_reaeration_option": 1,
+            # m/s; constant water velocity for the reaeration formula, in
+            # every cell. N2 and Carbon use the same value. It equals the
+            # library default. A real model supplies a value for each cell.
+            "velocity": 1.0,
         },
         "N2": {
             "pressure_mb": 1013.25,
@@ -342,8 +316,7 @@ def build_nsm1_demo(
     """Build a runnable headless v3 NSM1 demo.
 
     Constructs a 5-cell synthetic mesh by default, instantiates all 11
-    NSM1 Process classes with v3 ``DEFAULTS`` (plus the DOX reaeration
-    override), wires them through the ``init_process(model, registry)``
+    NSM1 Process classes with v3 ``DEFAULTS``, wires them through the ``init_process(model, registry)``
     hook on a minimal ``_DemoModel`` stand-in, and returns a
     :class:`Nsm1Demo` handle. Callers can step the demo via
     ``demo.step(t)`` or ``demo.run(start, n_steps)``.
@@ -362,8 +335,7 @@ def build_nsm1_demo(
         process_parameters: Optional override dict mapping Process
             class names (``"FloatingAlgae"``, ``"Nitrogen"``, etc.) to
             parameter-override dicts. Missing class names fall back to
-            :func:`default_process_parameters`. Pass ``{"DOX": {}}``
-            to disable the hydraulic-reaeration override.
+            :func:`default_process_parameters`.
 
     Returns:
         :class:`Nsm1Demo` with the populated registry, the 11 Process
@@ -419,7 +391,7 @@ def build_nsm1_demo(
         alkalinity,        # consumes nitrogen + algae rates
     ]
 
-    # --- Model stand-in + init_process wiring ---
+    # --- Model stand-in and init_process ---
     model = _DemoModel(process_order)
     for process in process_order:
         process.init_process(model, registry)

@@ -1,4 +1,4 @@
-"""Phase 9 opportunistic-registry-write contract for Alkalinity."""
+"""Registry diagnostics of Alkalinity."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _as_array(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def test_g_diagnostics_written_when_pre_registered() -> None:
+def test_diagnostics_written_when_pre_registered() -> None:
     from clearwater_modules_v3.processes.alkalinity import Alkalinity
 
     ic = default_initial_conditions()
@@ -48,7 +48,7 @@ def test_g_diagnostics_written_when_pre_registered() -> None:
         assert np.isfinite(arr).all()
 
 
-def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
+def test_diagnostics_skipped_when_not_pre_registered() -> None:
     demo_a = build_nsm1_demo()
     demo_a.run(START, n_steps=N_STEPS)
     a = demo_a.registry.get("alkalinity").values.copy()
@@ -60,7 +60,7 @@ def test_g_diagnostics_skipped_when_not_pre_registered() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
+def test_state_bit_identical_with_and_without_diagnostics() -> None:
     from clearwater_modules_v3.processes.alkalinity import Alkalinity
 
     demo_a = build_nsm1_demo()
@@ -78,7 +78,7 @@ def test_g_state_bit_identical_with_and_without_diagnostics() -> None:
     np.testing.assert_array_equal(a, b)
 
 
-def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
+def test_diagnostics_attribute_caches_match_registry_writes() -> None:
     from clearwater_modules_v3.processes.alkalinity import Alkalinity
 
     ic = default_initial_conditions()
@@ -97,7 +97,7 @@ def test_g_diagnostics_attribute_caches_match_registry_writes() -> None:
         np.testing.assert_array_equal(cached, from_registry)
 
 
-def test_g_partial_subscription_writes_only_requested_names() -> None:
+def test_partial_subscription_writes_only_requested_names() -> None:
     from clearwater_modules_v3.processes.alkalinity import Alkalinity
 
     subscribed = tuple(Alkalinity.REGISTRY_DIAGNOSTICS[::2])
@@ -118,28 +118,27 @@ def test_g_partial_subscription_writes_only_requested_names() -> None:
         assert name not in demo.registry
 
 
-def test_g_legacy_attribute_aliases_remain_set() -> None:
-    """The four legacy attribute names
-    (``alk_nitrification_rate``, ``alk_denitrification_rate``,
-    ``alk_benthic_algae_growth_rate``, ``alk_benthic_algae_respiration_rate``)
-    consumed by ``test_alkalinity_v1_parity_v3.py`` and
-    ``test_alkalinity_tier1.py`` must remain populated on self after
-    run, regardless of registry subscription. NOT in REGISTRY_DIAGNOSTICS
-    so pattern G does not write them to the registry."""
+def test_rate_attributes_are_set() -> None:
+    """The attributes ``alk_nitrification_rate``,
+    ``alk_denitrification_rate``, ``alk_benthic_algae_growth_rate`` and
+    ``alk_benthic_algae_respiration_rate`` are set by ``run`` whether or not
+    the registry holds them, because ``test_alkalinity_v1_parity_v3.py`` and
+    ``test_alkalinity_closed_system.py`` read them. They are not in
+    REGISTRY_DIAGNOSTICS, so they are not written to the registry."""
     demo = build_nsm1_demo()
     alk = _alkalinity_process(demo)
     demo.step(START)
 
-    for legacy_name in (
+    for attr_name in (
         "alk_nitrification_rate",
         "alk_denitrification_rate",
         "alk_benthic_algae_growth_rate",
         "alk_benthic_algae_respiration_rate",
     ):
-        cached = _as_array(getattr(alk, legacy_name))
+        cached = _as_array(getattr(alk, attr_name))
         assert np.isfinite(cached).all(), (
-            f"legacy attribute {legacy_name} has non-finite values"
+            f"attribute {attr_name} has non-finite values"
         )
-        assert legacy_name not in demo.registry, (
-            f"{legacy_name} is a legacy alias; not in REGISTRY_DIAGNOSTICS"
+        assert attr_name not in demo.registry, (
+            f"{attr_name} is not in REGISTRY_DIAGNOSTICS"
         )

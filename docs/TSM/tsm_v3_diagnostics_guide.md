@@ -1,179 +1,68 @@
-# TSM v3: per-component flux diagnostics and equilibrium temperature
+# Heat flux diagnostics and equilibrium temperature
 
-The v3 ``Temperature`` process exposes seven per-component heat-flux
-pathway outputs and a Newton-Raphson equilibrium-temperature
-diagnostic. Both are **opt-in via registry pre-registration** — they
-cost nothing when not requested and, when requested, are written to
-the registry alongside ``water_temperature`` each substep.
+The v3 `Temperature` process can save each component of the heat budget and the equilibrium temperature. They are written only when you register a variable with the name before the run.
 
-This guide shows how to enable them, what the values mean, and the
-conventions for interpreting their signs.
+## Heat fluxes
 
-## Quick reference: the seven flux components
+All values are in W/m2 and are means over the time step.
 
-| Registry key | Description | Sign | Composition into `q_net` |
+| Name | Meaning | Sign | In the net flux |
 |---|---|---|---|
-| `q_sensible` | Sensible heat flux | signed by `T_air − T_water` | `+ q_sensible` |
-| `q_latent` | Latent (evaporative) heat flux **magnitude** | signed by `e_sat − e_air` | `− q_latent` |
-| `q_longwave_up` | Upwelling longwave (Stefan-Boltzmann) **magnitude** | always ≥ 0 | `− q_longwave_up` |
-| `q_longwave_down` | Atmospheric (downwelling) longwave **magnitude** | always ≥ 0 | `+ q_longwave_down` |
-| `q_solar` | Solar input (passthrough of `solar_radiation` forcing) | always ≥ 0 | `+ q_solar` |
-| `q_sediment` | Sediment heat flux | signed by `T_sed − T_water` | `+ q_sediment` |
-| `q_net` | Net surface heat flux at the water column | composition | — |
+| `q_sensible` | Sensible heat | Positive when the air is warmer than the water | `+ q_sensible` |
+| `q_latent` | Latent heat of evaporation | Positive when water evaporates | `- q_latent` |
+| `q_longwave_up` | Longwave radiation emitted by the water | Always positive | `- q_longwave_up` |
+| `q_longwave_down` | Longwave radiation from the atmosphere | Always positive | `+ q_longwave_down` |
+| `q_solar` | Solar radiation, as supplied in `solar_radiation` | Always positive | `+ q_solar` |
+| `q_sediment` | Heat from the sediment | Positive when the sediment is warmer than the water | `+ q_sediment` |
+| `q_net` | Net heat flux that changed the water temperature | Positive when the water warms | |
 
-All values are in **W/m²**. The convention is that **positive
-contributions to `q_net` heat the water column**; `q_latent` and
-`q_longwave_up` are stored as positive magnitudes and subtracted at
-composition. This matches v1 ``tsm/processes.py:q_net`` and Fortran-A
-``modTemperature.f90:257``.
+`q_latent` and `q_longwave_up` are losses stored as positive numbers. Each mean is the flux at the start of the step plus its change with the water temperature during the step, taken as linear, with the weather constant. In shallow water with a long step it can differ much from the flux at the start of the step. The components are the values before the limits for shallow water and for the minimum temperature, and `q_net` is the value after them. `q_net` times the surface area and the time step is therefore the heat that the water gained. In a cell where no limit acted, `q_net` equals the sum of the components with the signs in the last column. See `design/clearwater_modules_v3_thin_water_skip.md`.
 
-`q_sensible` and `q_sediment` carry sign through their respective
-temperature-gradient arguments — a positive value means the
-corresponding source is heating the water column.
+`minimum_temperature_heat` (J in each cell) is the heat withheld during the run to keep the water at or above `minimum_water_temperature`. It is saved in the same way.
 
-## Enabling the diagnostics
+## Saving the diagnostics
 
-The pattern is identical to N2's optional ``total_dissolved_gas``
-output: register the variable upfront with the same shape as
-``water_temperature``, and the ``Temperature`` process will write to
-it each substep.
+Register a variable with the same shape as `water_temperature` for each diagnostic, before the model is created:
 
 ```python
-from clearwater_data import Variable
-from clearwater_modules_v3 import Model
+import xarray as xr
+from clearwater_data.variables import DataArrayVariable
 
-# ... build your model and registry as usual ...
+template = registry.get_variable("water_temperature").get_data()
 
-# Pre-register the diagnostic outputs you care about.
-# Each variable must have the same spatial shape as water_temperature.
-shape_template = registry.get_variable("water_temperature").get()
-zeros = xr.zeros_like(shape_template)
-
-for diagnostic_name in (
-    "q_net",
-    "q_latent",
-    "q_sensible",
-    "q_longwave_up",
-    "q_longwave_down",
-    "q_solar",
-    "q_sediment",
-    "equilibrium_temperature",
-):
-    registry.register(diagnostic_name, Variable(name=diagnostic_name, data=zeros))
-
-# Then run the model normally; the diagnostics will be filled in
-# at every substep.
-model.run()
+for name in ("q_net", "q_latent", "q_sensible", "equilibrium_temperature"):
+    registry.register(name, DataArrayVariable(xr.zeros_like(template)))
 ```
 
-If a diagnostic is **not** pre-registered, the ``Temperature`` process
-silently skips writing it (no error, no overhead). This keeps the cost
-of an unused diagnostic at zero — useful when you want
-``q_latent`` only for a specific calibration run but the rest of the
-production runs do not need it.
+Add the names to the output variables of the model to write them to the output store.
 
-## Reading from sibling processes
+## Reading the latest values in code
 
-The seven diagnostics are also cached as instance attributes on the
-``Temperature`` process after each ``run`` call:
+After each step the seven fluxes are also attributes of the process. They are set whether or not the names are registered:
 
 ```python
-temperature_process = model.get_process("Temperature")
-# After model.run() executes the Temperature substep:
-print(temperature_process.q_net)         # most recent net flux per cell
-print(temperature_process.q_latent)      # most recent evaporative magnitude
-print(temperature_process.q_sensible)    # most recent sensible flux
-# ... etc
+temperature = model.get_process("Temperature")
+temperature.q_net
+temperature.q_latent
 ```
-
-This is the same caching pattern that DOX uses to read
-``cbod_oxidation_rate`` from CBOD. You do not need to register the
-diagnostic in the registry to read the cached value from another
-process.
 
 ## Equilibrium temperature
 
-``Temperature.equilibrium_temperature(...)`` solves for the water
-temperature ``T_eq`` at which the surface heat budget vanishes
-under the current met conditions:
+`equilibrium_temperature` (deg C) is the water temperature at which `q_net` is zero for the current weather and sediment temperature. `Temperature` finds it by Newton-Raphson iteration, with at most 10 iterations and a tolerance of 0.01 K. Cells that do not converge are finished by bisection between -50 and 100 deg C. A cell without a solution in that range is NaN, with a warning. It is computed only when `equilibrium_temperature` is registered, because each iteration evaluates all fluxes.
 
-```text
-q_net(T_eq | atmospheric forcing, sediment forcing) = 0
-```
-
-The implementation uses a vectorized Newton-Raphson loop with up to
-10 iterations (configurable) and a 0.01 K per-iteration tolerance
-(configurable), matching Fortran-A
-``modTemperature.f90:209-263``. Analytic derivatives are computed for
-upwelling longwave (`4εσT³`), latent (via the Brutsaert
-`de_sat / dT_K` polynomial), sensible, and sediment fluxes.
-
-**Cost:** computed only when ``equilibrium_temperature`` is
-pre-registered in the registry. Off the hot path otherwise. Each
-iteration is one full flux evaluation plus four analytic derivatives;
-typical convergence is in 3–6 iterations.
+To calculate it for one set of conditions, without a model:
 
 ```python
-# To get T_eq alongside the standard model state:
-registry.register(
-    "equilibrium_temperature",
-    Variable(name="equilibrium_temperature", data=xr.zeros_like(shape_template)),
-)
-model.run()
+from clearwater_modules_v3.processes.temperature import Temperature
 
-# After each substep:
-teq_array = registry.get_at_time("equilibrium_temperature", current_time)
-```
-
-For a single-shot equilibrium-temperature evaluation outside the model
-substep loop, call the method directly:
-
-```python
-teq = temperature_process.equilibrium_temperature(
-    cloudiness=0.3,
-    air_temperature=20.0,
-    solar_flux=400.0,
-    wind_speed=3.0,
-    atmospheric_pressure=1013.0,
-    atmospheric_vapor_pressure=15.0,
-    sediment_temperature=20.0,
-    sediment_thickness=0.1,
-    max_iterations=20,    # tighter convergence
-    tolerance_kelvin=1e-4,
+Temperature().equilibrium_temperature(
+    cloudiness=0.3,                    # fraction
+    air_temperature=20.0,              # deg C
+    solar_flux=400.0,                  # W/m2
+    wind_speed=3.0,                    # m/s
+    atmospheric_pressure=1013.0,       # mb
+    atmospheric_vapor_pressure=15.0,   # mb
+    sediment_temperature=20.0,         # deg C
+    sediment_thickness=0.1,            # m
 )
 ```
-
-## Sign-convention reference
-
-The audit on 2026-05-05 (see
-``design/clearwater_modules_v3_tsm_audit_2026-05-05.md`` finding
-F-sign-convention) refactored the v3 flux methods to the
-"magnitudes-only, signs-at-composition" convention. **Do not
-pre-negate inside any flux method**:
-
-```python
-# Correct (v3 1.0+):
-q_net = (
-    sensible
-    + solar
-    + sediment
-    + atmospheric_lw          # downwelling LW, magnitude
-    - upwelling_lw            # upwelling LW, magnitude
-    - latent                  # evaporative, magnitude
-)
-```
-
-The seven per-component diagnostics are written in this convention
-(`q_latent`, `q_longwave_up` are magnitudes; the rest are signed by
-their physical gradients). When summing for analysis, apply the same
-signs as the composition above to recover `q_net`.
-
-## See also
-
-- `tests/v3/test_tsm_diagnostics_v3.py` — 9 regression tests covering
-  the diagnostic contract.
-- `tests/v3/test_tsm_sign_convention_v3.py` — 7 tests pinning the
-  magnitudes-only sign convention.
-- `design/clearwater_modules_v3_tsm_audit_2026-05-05.md` — full audit
-  documenting the design decisions behind these features (open
-  questions 2 and 3, finding F-sign-convention).

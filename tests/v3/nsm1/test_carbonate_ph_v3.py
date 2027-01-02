@@ -1,14 +1,11 @@
-"""Carbonate-system pH diagnostic (NSM1-I).
+"""pH from the carbonate system.
 
-The carbonate solver ``clearwater_modules_v3.utils.carbonate`` is shared
-byte-for-byte with the nsm2-and-hab line (NSM2 step S4-3); the first four
-tests are the shared solver tests (Tier-5 byte-exact NSM2 constants at
-I=0, Tier-3 residual/speciation, D-A-4 graceful failure, Emerson f_NH3).
-The remaining tests cover this branch's wiring: ``Alkalinity.run``
-computes pH from (alkalinity, dic, water_temperature) at freshwater I=0
-as an opportunistic diagnostic, so it is written only when ``"pH"`` is
-pre-registered and never changes the alkalinity trajectory (in NSM1-I the
-DIC reaeration term uses a constant Fco2, so pH feeds no kinetics).
+The first four tests cover the solver ``clearwater_modules_v3.utils.carbonate``:
+the constants at zero ionic strength, the residual and speciation, the result
+when no root exists, and the un-ionized ammonia fraction (Emerson). The others
+cover ``Alkalinity.run``, which computes pH from alkalinity, DIC and water
+temperature at zero ionic strength, writes it only when ``"pH"`` is registered,
+and does not change the alkalinity trajectory.
 """
 from __future__ import annotations
 
@@ -26,7 +23,7 @@ from .conftest import InMemoryRegistry
 START = datetime(2026, 1, 1, 0, 0, 0)
 
 
-def _nsm2_constants(t_c: float):
+def _freshwater_constants(t_c: float):
     tk = t_c + 273.15
     kw = 10.0 ** (-4787.3 / tk - 7.1321 * np.log10(tk)
                   - 0.010365 * tk + 22.80)
@@ -38,26 +35,26 @@ def _nsm2_constants(t_c: float):
 
 
 # ---------------------------------------------------------------------------
-# Shared carbonate-solver tests (utils.carbonate; byte-identical to nsm2-and-hab)
+# Carbonate solver (utils.carbonate)
 # ---------------------------------------------------------------------------
 
 
 def test_apparent_constants_byte_exact_at_I0():
     """At I=0 the Davies correction vanishes and Kw/K1/K2 are
-    byte-identical to the modAlkalinity temperature formulas."""
+    equal to the temperature formulas of Fortran ``modAlkalinity``."""
     for t_c in (5.0, 15.0, 22.0, 30.0):
         kw, k1, k2 = cb.apparent_constants(t_c, 0.0)
-        nkw, nk1, nk2 = _nsm2_constants(t_c)
+        nkw, nk1, nk2 = _freshwater_constants(t_c)
         assert kw == nkw and k1 == nk1 and k2 == nk2, (
             f"I=0 not byte-exact at T={t_c}"
         )
     # I>0 must actually shift the constants.
     kI = cb.apparent_constants(22.0, 0.7)[1]
-    assert kI != _nsm2_constants(22.0)[1]
+    assert kI != _freshwater_constants(22.0)[1]
 
 
 def test_solver_residual_and_speciation():
-    kw, k1, k2 = _nsm2_constants(25.0)
+    kw, k1, k2 = _freshwater_constants(25.0)
     alk = np.array([50.0, 100.0, 200.0])
     dic = np.array([18.0, 24.0, 30.0])
     ph, fb = cb.solve_ph(alk, dic, np.array([kw] * 3), np.array([k1] * 3),
@@ -76,8 +73,8 @@ def test_solver_residual_and_speciation():
     np.testing.assert_allclose(c0 + c1 + c2, dic, rtol=1e-12)
 
 
-def test_da4_graceful_failure_never_raises():
-    kw, k1, k2 = _nsm2_constants(20.0)
+def test_extreme_inputs_never_raise():
+    kw, k1, k2 = _freshwater_constants(20.0)
     n = 5
     # Extreme/garbage inputs must never raise/NaN; pH finite, clamped.
     alk = np.array([1e-6, 0.0, 5e4, -1e3, 1e9])
@@ -105,7 +102,7 @@ def test_f_nh3_emerson_pka():
 
 
 # ---------------------------------------------------------------------------
-# Alkalinity.run pH-diagnostic wiring (this branch)
+# pH written by Alkalinity.run
 # ---------------------------------------------------------------------------
 
 
@@ -167,7 +164,7 @@ def test_alkalinity_ph_skipped_without_dic(caplog):
     with caplog.at_level(logging.WARNING,
                          logger="clearwater_modules_v3.processes.alkalinity"):
         _alkalinity().run(START, reg)
-    # pH left at its pre-registered placeholder (not overwritten).
+    # pH keeps the value it was registered with.
     np.testing.assert_array_equal(
         np.asarray(reg.get("pH").values), np.full(5, 7.0)
     )

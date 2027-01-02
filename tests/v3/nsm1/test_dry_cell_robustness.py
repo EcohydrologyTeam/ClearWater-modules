@@ -1,18 +1,10 @@
-"""Tier 1 regression: v3 NSM1 Processes don't poison state on dry cells.
+"""NSM1 processes give finite states in a cell with zero depth.
 
-Addresses the Gemini code-review finding (Phase 9.F follow-up) that
-several v3 Process classes divide by ``depth`` (e.g.,
-``vsoc / depth * POC``, ``rpo4_tc / depth``, ``vx / depth * PX``,
-``SOD_tc / depth``, ``Fb / depth * benthic_term``). At ``depth == 0``
-those expressions produce ``inf`` rather than ``NaN``. The
-shared ``utils.numerics.sanitize_rate`` helper now catches both
-``NaN`` and ``inf`` defensively, even though the orchestration-layer
-wet-mask in ``Model`` is the primary line of defense for dry-cell
-gating.
-
-These tests run each Process directly with a 5-cell registry where
-one cell has ``depth == 0`` and assert that the post-Euler state has
-no ``inf`` or ``NaN`` at any cell.
+Several rates are divided by ``depth`` (for example ``vsoc / depth * POC`` and
+``SOD_tc / depth``) and are ``inf`` or ``NaN`` at ``depth == 0``.
+``utils.numerics.sanitize_rate`` replaces those rates. The wet mask in
+``Model`` also excludes dry cells, but these tests run each process directly,
+with one dry cell of five, and check that no state is ``inf`` or ``NaN``.
 """
 from __future__ import annotations
 
@@ -33,7 +25,7 @@ def _make_dry_cell_registry(in_memory_registry: InMemoryRegistry) -> None:
     new_depth.values[2] = 0.0
     in_memory_registry.register("depth", new_depth)
     # Register solar_radiation for Pathogen and any other process that
-    # reads it; the standard Tier 1 fixture omits it.
+    # reads it; the fixture omits it.
     if "solar_radiation" not in in_memory_registry:
         in_memory_registry.register(
             "solar_radiation",
@@ -54,9 +46,7 @@ def test_dry_cell_pathogen_does_not_corrupt_state(
     in_memory_registry: InMemoryRegistry,
     closed_system_time_window: tuple[datetime, datetime, timedelta],
 ) -> None:
-    """Pathogen.run with ``depth == 0`` at one cell should not produce
-    ``inf`` or ``NaN`` in the post-Euler ``pathogen`` state. Phase 9.F
-    follow-up: Pathogen previously had no rate guard at all."""
+    """Pathogen.run gives finite values when one cell has ``depth == 0``."""
     from clearwater_modules_v3.processes.pathogen import Pathogen
 
     _make_dry_cell_registry(in_memory_registry)

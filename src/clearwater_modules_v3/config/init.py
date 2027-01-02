@@ -1,36 +1,33 @@
-"""v3 ``init_from_file`` entry point.
+"""Build a ``Model`` from a YAML configuration.
 
-Backward-compatible extension of v2's ``init_from_file``. Two new optional
-top-level YAML keys are honored:
+``example_config.yml`` in this folder shows every section;
+``clearwater_modules_v3.config.export_example`` writes a copy of it. Two
+top-level sections are optional:
 
 ```yaml
-hotstart:                     # optional
-  dataset_path: hotstart.nc   # path resolved relative to simulation_directory
-  timestep: '2022-05-13 12:00:00'   # optional; default is the last timestep
+hotstart:
+  dataset_path: hotstart.nc   # relative to simulation_directory
+  timestep: '2022-05-13 12:00:00'   # default: the model start_datetime
 
-wet_mask:                     # optional
+wet_mask:
   variable: wetted_surface_area     # registry variable to threshold
-  threshold: 1.0              # cells with value > threshold are considered wet
+  threshold: 1.0              # cells with value > threshold are wet
 ```
 
-When neither key is present, v3 behavior matches v2 exactly: every
-existing v2 configuration runs against v3 unchanged.
+To continue a saved run, set ``model.start_datetime`` to the saved time.
 
-Implementation. v3 owns the process and data-source wiring directly via
-the module-private helpers ``_init_processes``, ``_init_model_data``,
-``_init_data_sources``, ``_parse_variable_map``, and
-``_rename_parameter``. These were originally lifted from v2 and v3
-reused them by attribute lookup; the v3-self-sufficient refactor moved
-them in-tree so the v3 config layer is independent of
-``clearwater_modules_v2.config.init``. Process instantiation goes
-through ``clearwater_modules_v3.processes.base.ProcessFactory``.
+A key that is not read stops the run, and the message gives the closest valid
+key.
 """
 
 from __future__ import annotations
 
+import inspect
 import warnings
 from datetime import datetime, timedelta
+from difflib import get_close_matches
 from pathlib import Path
+from typing import Any, Iterable
 
 import pandas as pd
 import xarray as xr
@@ -41,16 +38,28 @@ from clearwater_data.io.csv import CSVDataSource
 from clearwater_data.io.float import FloatDataSource
 from clearwater_data.io.pathing import resolve_path
 from clearwater_data.io.zarr import ZarrDataSource, ZarrDataStore
-from clearwater_data.variables import Variable, VariableRegistry
+from clearwater_data.variables import DataArrayVariable, Variable, VariableRegistry
 
-# read_config is still reused from v2 (YAML parsing helper that has not
-# been forked into v3). The process-construction and data-source-wiring
-# helpers were ported in-tree by the v3-self-sufficient refactor; see
-# the module-private functions further down in this file.
 from clearwater_modules_v3.config.read import read_config
-
 from clearwater_modules_v3.model import Model
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
+
+# Every key that is read from the configuration. Other keys are refused, so a
+# key that is added below must be added here too.
+_TOP_LEVEL_KEYS = (
+    "model", "processes", "data_sources", "variable_map", "hotstart", "wet_mask",
+)
+_MODEL_KEYS = (
+    "start_datetime", "end_datetime", "time_step", "simulation_directory",
+    "output_variables", "chunk_size", "chunk_time_step",
+)
+_SOURCE_KEYS = ("provider", "data")
+_PROVIDER_DATA_KEYS = {
+    "csv": ("file_path", "time_field", "spatial_field", "value_field"),
+    "float": ("value",),
+}
+_HOTSTART_KEYS = ("dataset_path", "timestep")
+_WET_MASK_KEYS = ("variable", "threshold")
 
 
 def init_from_file(file_path: Path | str) -> Model:
@@ -61,12 +70,11 @@ def init_from_file(file_path: Path | str) -> Model:
 
 def init_from_config(config: dict) -> Model:
     """Build a v3 ``Model`` from an already-parsed configuration dict."""
-    # ----- v2-compatible model-level fields -----
-    # Per-section validation produces error messages that name the
-    # offending YAML path (top-level block, list index, or key). See
-    # finding M15 in design/clearwater_modules_v3_review_findings.md:
-    # the previous monolithic ``try/except KeyError`` lost the deep key
-    # path and made sponsor-support triage harder than necessary.
+    # Errors name the full path of the missing or invalid key.
+    _check_keys(config, _TOP_LEVEL_KEYS, "the configuration")
+    _check_keys(config.get("model"), _MODEL_KEYS, "model")
+    _check_keys(config.get("hotstart"), _HOTSTART_KEYS, "hotstart")
+    _check_keys(config.get("wet_mask"), _WET_MASK_KEYS, "wet_mask")
 
     # config['model'] required keys
     start_time = pd.to_datetime(_required(config, "model", "start_datetime"))
@@ -86,10 +94,17 @@ def init_from_config(config: dict) -> Model:
                 f"Invalid entry at config['processes'][{index}]: expected a "
                 f"single-key dict naming the process; got {process_dict!r}"
             )
+        if len(process_dict) > 1:
+            raise ValueError(
+                f"The entry at config['processes'][{index}] has "
+                f"{len(process_dict)} keys: {list(process_dict)!r}. Each process "
+                f"needs its own list item, and its settings must be indented "
+                f"below its name."
+            )
         process_name = next(iter(process_dict.keys()))
         process_spec = process_dict[process_name]
         if process_spec is None:
-            # v2 tolerates a None spec; nothing more to resolve here.
+            # A process with no settings.
             continue
         if not isinstance(process_spec, dict):
             raise ValueError(
@@ -120,13 +135,21 @@ def init_from_config(config: dict) -> Model:
                 f"Invalid value at config['data_sources'][{source_name!r}]['data']: "
                 f"expected a mapping; got {source_data!r}"
             )
+        source_config = data_sources_section[source_name]
+        _check_keys(source_config, _SOURCE_KEYS, f"data_sources.{source_name}")
+        provider = str(_required(config, "data_sources", source_name, "provider"))
+        if provider.lower() in _PROVIDER_DATA_KEYS:
+            _check_keys(
+                source_data,
+                _PROVIDER_DATA_KEYS[provider.lower()],
+                f"data_sources.{source_name}.data",
+            )
         file_path_value = source_data.get("file_path")
         if file_path_value is not None:
             config["data_sources"][source_name]["data"]["file_path"] = resolve_path(
                 simulation_directory_path / file_path_value
             )
 
-    # Chunking (v2-compatible).
     chunk_size = config["model"].get("chunk_size", None)
     if chunk_size is None:
         chunk_size = config["model"].get("chunk_time_step", None)
@@ -143,13 +166,17 @@ def init_from_config(config: dict) -> Model:
 
     variable_registry = VariableRegistry()
 
-    # Process and data-source wiring through v3-native helpers. These were
-    # originally reused from v2 via attribute lookup; the v3-self-sufficient
-    # refactor ported them in-tree (see the module-private helpers below).
     processes = _init_processes(
         config, variable_registry, default_time_step=time_step
     )
-    variables = {v for p in processes for v in p.variables}
+    _required(config, "variable_map")
+    variables = {
+        v for p in processes for v in (*p.variables, *p.optional_variables)
+    }
+    wet_mask_variable, wet_mask_threshold = _resolve_wet_mask(config.get("wet_mask"))
+    _check_variable_names(
+        config["variable_map"], processes, variables, wet_mask_variable
+    )
     variable_data_sources = _init_model_data(
         config=config,
         variables=variables,
@@ -158,13 +185,9 @@ def init_from_config(config: dict) -> Model:
         time_step=time_step,
     )
 
-    # ----- v3 additions: hotstart -----
     hotstart_dataset, hotstart_timestep = _resolve_hotstart(
         config.get("hotstart"), simulation_directory_path
     )
-
-    # ----- v3 additions: wet-mask -----
-    wet_mask_variable, wet_mask_threshold = _resolve_wet_mask(config.get("wet_mask"))
 
     return Model(
         processes=processes,
@@ -183,18 +206,106 @@ def init_from_config(config: dict) -> Model:
     )
 
 
-# ----- v3-specific helpers -----
+def _closest(name: str, valid: Iterable[str], cutoff: float = 0.6) -> str | None:
+    """The name in ``valid`` that is most like ``name``, if any is like it."""
+    lower = {str(key).lower(): str(key) for key in valid}
+    close = get_close_matches(str(name).lower(), lower, n=1, cutoff=cutoff)
+    return lower[close[0]] if close else None
+
+
+def _check_keys(block: Any, valid: Iterable[str], location: str) -> None:
+    """Raise ``ValueError`` if ``block`` has a key that is not in ``valid``."""
+    if not isinstance(block, dict):
+        return
+    valid = tuple(valid)
+    unknown = []
+    for key in block:
+        if key not in valid:
+            close = _closest(key, valid)
+            unknown.append(
+                f"{key!r} (did you mean {close!r}?)" if close else f"{key!r}"
+            )
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) in {location}: {', '.join(unknown)}. "
+            f"Valid keys: {', '.join(sorted(valid))}."
+        )
+
+
+def _check_variable_names(
+    variable_map: dict | None,
+    processes: list[Process],
+    inputs: set[str],
+    wet_mask_variable: str | None,
+) -> None:
+    """Check the names of the variables in ``variable_map``.
+
+    A name that no process reads raises ``ValueError`` if it is nearly that of
+    a variable that one does read, and gives a warning otherwise.
+    """
+    known = set(inputs)
+    for process in processes:
+        known.update(process.written_variables())
+        known.update(getattr(process, "REGISTRY_DIAGNOSTICS", ()))
+    if wet_mask_variable is not None:
+        known.add(wet_mask_variable)
+    for name in variable_map or ():
+        if name in known:
+            continue
+        close = _closest(name, known, cutoff=0.8)
+        if close is not None:
+            raise ValueError(
+                f"variable_map: no process reads {name!r}. Did you mean {close!r}?"
+            )
+        warnings.warn(
+            f"variable_map: no process reads {name!r}, so it has no effect on "
+            f"the reactions.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _process_keys(process_name: str) -> tuple[str, ...] | None:
+    """Keys that the configuration of a process can have.
+
+    ``None`` for a process that builds itself in its own way.
+    """
+    if process_name == "riverine":
+        return ("configuration_path", "time_step")
+    factory = ProcessFactory.processes.get(process_name)
+    # ``factory`` is the ``from_config`` function in the body of the class.
+    class_name = getattr(factory, "__qualname__", "").split(".")[0]
+    cls = getattr(inspect.getmodule(factory), class_name, None)
+    if not inspect.isclass(cls):
+        return None
+    names: list[str] = []
+    for base in cls.__mro__:
+        if "__init__" not in base.__dict__:
+            continue
+        parameters = inspect.signature(base.__init__).parameters.values()
+        names.extend(
+            p.name for p in parameters
+            if p.name != "self" and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+        )
+        # ``**kwargs`` passes the other keys on to the parent class.
+        if not any(p.kind is p.VAR_KEYWORD for p in parameters):
+            break
+    return tuple(dict.fromkeys(names))
+
+
+class _InMemorySource(DataSource):
+    """Values that are already on the time steps of the model."""
+
+    def __init__(self, variable: Variable) -> None:
+        self._variable = variable
+
+    def read(self, parameter_name: str) -> Variable:
+        return self._variable
 
 
 def _required(d: dict, *path):
     """Look up ``d[path[0]][path[1]]...`` and raise ``ValueError`` with the
     full key path on ``KeyError`` or on a non-mapping intermediate value.
-
-    Used by ``init_from_config`` to produce error messages that name the
-    offending YAML location (top-level block, list index, or key) instead
-    of bubbling up a bare ``KeyError`` whose message lacks the parent
-    path. See finding M15 in
-    ``design/clearwater_modules_v3_review_findings.md``.
     """
     cur = d
     for i, key in enumerate(path):
@@ -226,9 +337,7 @@ def _resolve_hotstart(
 
     Raises a descriptive ``ValueError`` naming the YAML key when the
     suffix is unsupported, when the dataset cannot be opened, or when
-    a non-integer ``timestep`` cannot be parsed by ``pandas``. See
-    findings M12 and M13 in
-    ``design/clearwater_modules_v3_review_findings.md``.
+    a non-integer ``timestep`` cannot be parsed by ``pandas``.
     """
     if hotstart_cfg is None:
         return (None, None)
@@ -243,7 +352,7 @@ def _resolve_hotstart(
     # messages naming the YAML key to take precedence over a bare
     # ``FileNotFoundError``. The suffix check below also runs before any
     # filesystem access so unsupported suffixes are caught even when the
-    # file is missing (finding M12).
+    # file is missing.
     raw_path = Path(dataset_path)
     if raw_path.is_absolute():
         dataset_path = raw_path
@@ -252,7 +361,7 @@ def _resolve_hotstart(
     suffix = dataset_path.suffix.lower()
 
     # Enumerate supported suffixes upfront so users get a clear breadcrumb
-    # naming the YAML key rather than a deep xarray traceback (finding M12).
+    # naming the YAML key rather than a deep xarray traceback.
     if suffix in _HOTSTART_ZARR_SUFFIXES:
         opener = xr.open_zarr
     elif suffix in _HOTSTART_NETCDF_SUFFIXES:
@@ -277,7 +386,7 @@ def _resolve_hotstart(
     timestep = hotstart_cfg.get("timestep")
     # Eagerly validate non-integer timesteps so a typo surfaces here with a
     # breadcrumb to ``hotstart.timestep`` rather than deep inside
-    # ``Dataset.sel(method='nearest')`` (finding M13). Integer indexing is
+    # ``Dataset.sel(method='nearest')``. Integer indexing is
     # routed through ``isel`` downstream and is left untouched. ``bool`` is
     # a subclass of ``int`` in Python; reject it explicitly because
     # ``timestep: true`` in YAML is never meaningful.
@@ -325,13 +434,6 @@ def _init_processes(
     ``ClearwaterRiverine`` is a standalone solver that needs the time
     range up front; all other Process classes derive time information
     from the registry and the per-substep ``time`` argument to ``run``.
-
-    Originally lifted verbatim from
-    ``clearwater_modules_v2.config.init.__init_processes``; the
-    v3-self-sufficient refactor moved it in-tree and changed
-    ``ProcessFactory`` to come from
-    ``clearwater_modules_v3.processes.base`` so v3 owns its own factory
-    registry.
     """
     process_instances: list[Process] = []
     for process_spec in config["processes"]:
@@ -341,6 +443,9 @@ def _init_processes(
         )
 
         process_config = process_config if process_config is not None else {}
+        valid = _process_keys(process_name)
+        if valid is not None:
+            _check_keys(process_config, valid, f"processes.{process_name}")
         if "time_step" not in process_config:
             process_config["time_step"] = default_time_step
         if not isinstance(process_config["time_step"], timedelta):
@@ -361,6 +466,14 @@ def _init_processes(
         process_instance = ProcessFactory.from_config(
             process_name, process_config, variable_registry
         )
+        # Known only now: a process collects its defaults in its constructor.
+        defaults = getattr(process_instance, "DEFAULTS", None)
+        if defaults:
+            _check_keys(
+                process_config.get("parameters"),
+                defaults,
+                f"processes.{process_name}.parameters",
+            )
         process_instances.append(process_instance)
 
     return process_instances
@@ -382,11 +495,9 @@ def _init_model_data(
     result is a dict mapping variable names to DataSource instances that
     the Model uses for time-indexed reads at run time.
 
-    Float data sources bypass the zarr store and are passed through as
-    direct DataSource objects (constants don't need resampling).
-
-    Originally lifted verbatim from
-    ``clearwater_modules_v2.config.init.__init_model_data``.
+    Float data sources are passed on directly, because a constant needs no
+    resampling. A variable with one value per cell stays in memory, with or
+    without a time axis. One source can supply several variables.
     """
     sources = _init_data_sources(config)
     source_variable_map = _parse_variable_map(config["variable_map"])
@@ -409,20 +520,37 @@ def _init_model_data(
 
         source = sources[source_name]
         if isinstance(source, FloatDataSource):
-            variable_data_sources[source_name] = source
+            for variable_name in variable_parameter_map:
+                variable_data_sources[variable_name] = source
             continue
 
         for variable_name, parameter_name in variable_parameter_map.items():
+            # ``_check_variable_names`` has given a warning for these.
             if variable_name not in variables:
-                warnings.warn(
-                    f"Variable not required for any processes: {variable_name} "
-                    f"will not be written to the data store"
-                )
                 continue
 
             data = source.read(parameter_name)
+            time_dimension = data.time_dimension
+            values = data.get_data()
+            if time_dimension is None:
+                variable_data_sources[variable_name] = _InMemorySource(
+                    DataArrayVariable(
+                        values.rename(variable_name),
+                        time_dimension=None,
+                        space_dimension=list(values.dims),
+                    )
+                )
+                continue
+            if len(values.dims) > 1:
+                data.resample(new_time_frequency=time_step, origin=start_time)
+                data.subset_time(start_time, end_time)
+                variable_data_sources[variable_name] = _InMemorySource(data)
+                continue
+
+            # Resample first: the values at the start and end times can need
+            # the samples just outside the run.
+            data.resample(new_time_frequency=time_step, origin=start_time)
             data.subset_time(start_time, end_time)
-            data.resample(new_time_frequency=time_step)
             data = _rename_parameter(
                 variable=data,
                 parameter_name=parameter_name,

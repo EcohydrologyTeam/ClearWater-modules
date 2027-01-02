@@ -1,31 +1,18 @@
-"""Tests for v3 TSM's opt-in thin-water heat-flux skip.
+"""Optional skip of heat exchange in very thin water.
 
-Guards the ``q_net_depth_skip_threshold`` parameter on
-``clearwater_modules_v3.processes.temperature.Temperature`` (added
-2026-05-27 per the Corvallis-Santiam Sept 2008 newly-wet-cell
-investigation). The skip is the third, hardest thin-water
-regularization, layered on top of the depth ramp
-(``q_net_depth_ramp_ref``) and the rate cap (``dTdt_max_per_hour``)
-exercised by ``tests/v3/test_tsm_stability_ramp_v3.py``.
+``q_net_depth_skip_threshold`` of ``Temperature`` acts in addition to the
+depth ramp (``q_net_depth_ramp_ref``) and the rate cap
+(``dTdt_max_per_hour``), which ``test_tsm_stability_ramp_v3.py`` tests.
 
-Behavior under test (see
-``design/clearwater_modules_v3_thin_water_skip.md``):
+- ``0.0`` (the default) disables the skip, also for an extremely thin cell.
+- A positive threshold sets the temperature change and the ``ramp`` factor to
+  zero where ``depth < threshold``. ``Temperature.run`` multiplies the
+  sediment change by ``ramp``, so neither water nor sediment changes in a
+  skipped cell and heat is conserved. The flux diagnostics are not set to
+  zero.
 
-- ``q_net_depth_skip_threshold = 0.0`` (the default) DISABLES the skip
-  and preserves byte-identity with prior runs — even an extremely thin
-  cell is not zeroed.
-- A positive threshold zeroes the kinetics-side delta AND the ``ramp``
-  factor for cells with ``depth < threshold`` (strict). Zeroing ``ramp``
-  propagates the skip to the sediment-side delta in ``Temperature.run``
-  (``ramp * clip_ratio`` scaling, audit finding F2), so a skipped cell
-  freezes BOTH the water and sediment reservoirs on the kinetics side —
-  trivially energy-conservative (0 + 0 = 0). The per-component flux
-  diagnostics are NOT zeroed (retained for auditing).
-
-The kinetics-side unit tests patch ``flux_components`` to return a
-controlled W/m^2 value (same approach as the ramp tests) so the skip
-logic is isolated from the full energy budget. The ``run``-driven
-sediment-propagation tests use a minimal registry stub.
+The unit tests replace ``flux_components`` by a given W/m^2 value. The tests
+of ``run`` use a small stub registry.
 """
 from __future__ import annotations
 
@@ -106,6 +93,14 @@ def _patch_flux_components(monkeypatch, flux_w_per_m2):
     monkeypatch.setattr(
         Temperature, "flux_components", _stub_components, raising=True
     )
+    # A flux that does not depend on the water temperature has no slope, so
+    # the step is ``flux * dt / (depth * rho * cp)``.
+    monkeypatch.setattr(
+        Temperature,
+        "_flux_slopes",
+        lambda self, *args, **kwargs: {"q_net": 0.0},
+        raising=True,
+    )
 
 
 def _make(
@@ -139,13 +134,13 @@ def _ramped_delta(temp, *, flux_w, surface_area, volume, water_temp_c, ramp):
 
 
 # ---------------------------------------------------------------------------
-# S1 - default off: skip never fires, byte-identity with ramp+cap path
+# Default off: skip never fires, same result as the ramp and cap alone
 # ---------------------------------------------------------------------------
 
 
-def test_s1_default_off_does_not_zero_thin_cell(monkeypatch):
+def test_default_off_does_not_zero_thin_cell(monkeypatch):
     """``q_net_depth_skip_threshold = 0.0`` (default) leaves a very thin
-    cell untouched by the skip — output equals the ramp result, nonzero."""
+    cell to the ramp alone; the change is not zero."""
     temp = _make(q_net_depth_skip_threshold=0.0, q_net_depth_ramp_ref=0.3)
     flux_w = 200.0
     _patch_flux_components(monkeypatch, flux_w)
@@ -166,11 +161,11 @@ def test_s1_default_off_does_not_zero_thin_cell(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# S2 - skip fires below threshold: delta and ramp both zeroed
+# Skip fires below threshold: delta and ramp both zeroed
 # ---------------------------------------------------------------------------
 
 
-def test_s2_skip_fires_below_threshold(monkeypatch):
+def test_skip_fires_below_threshold(monkeypatch):
     """depth < threshold -> delta == 0 and the returned ramp == 0."""
     temp = _make(q_net_depth_skip_threshold=0.05, q_net_depth_ramp_ref=0.3)
     _patch_flux_components(monkeypatch, 200.0)
@@ -181,19 +176,17 @@ def test_s2_skip_fires_below_threshold(monkeypatch):
         volume=depth * surface_area,
     )
 
-    delta, ramp, _clip, _components = temp._temperature_change_with_factors(
-        **inputs
-    )
+    delta, ramp, *_ = temp._temperature_change_with_factors(**inputs)
     assert _scalar(delta) == 0.0
     assert _scalar(ramp) == 0.0
 
 
 # ---------------------------------------------------------------------------
-# S3 - strict boundary: a cell exactly at the threshold is NOT skipped
+# Strict boundary: a cell exactly at the threshold is NOT skipped
 # ---------------------------------------------------------------------------
 
 
-def test_s3_boundary_is_strict(monkeypatch):
+def test_boundary_is_strict(monkeypatch):
     """``depth < threshold`` is strict: depth == threshold -> not skipped."""
     temp = _make(q_net_depth_skip_threshold=0.05, q_net_depth_ramp_ref=0.3)
     flux_w = 200.0
@@ -205,9 +198,7 @@ def test_s3_boundary_is_strict(monkeypatch):
         water_temperature=20.0, surface_area=surface_area, volume=volume
     )
 
-    delta, ramp, _clip, _components = temp._temperature_change_with_factors(
-        **inputs
-    )
+    delta, ramp, *_ = temp._temperature_change_with_factors(**inputs)
     # Not skipped: ramp is the depth ramp (0.05 / 0.3), delta nonzero.
     np.testing.assert_allclose(_scalar(ramp), 0.05 / 0.3, rtol=1e-12)
     expected = _ramped_delta(
@@ -219,11 +210,11 @@ def test_s3_boundary_is_strict(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# S4 - above threshold: bit-identical with the skip on vs off
+# Above threshold: bit-identical with the skip on vs off
 # ---------------------------------------------------------------------------
 
 
-def test_s4_above_threshold_bit_identical_on_vs_off(monkeypatch):
+def test_above_threshold_bit_identical_on_vs_off(monkeypatch):
     """A deep cell (depth > threshold) is unaffected by the skip."""
     flux_w = 300.0
     _patch_flux_components(monkeypatch, flux_w)
@@ -243,11 +234,11 @@ def test_s4_above_threshold_bit_identical_on_vs_off(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# S5 - multi-cell mixed depths: per-cell skip / ramp / passthrough
+# Multi-cell mixed depths: per-cell skip / ramp / passthrough
 # ---------------------------------------------------------------------------
 
 
-def test_s5_mixed_depths_per_cell(monkeypatch):
+def test_mixed_depths_per_cell(monkeypatch):
     """4-cell mesh, threshold=0.05, ramp_ref=0.3, cap disabled:
 
     - cell 0 (0.02 m): skipped       -> delta 0, ramp 0
@@ -276,9 +267,7 @@ def test_s5_mixed_depths_per_cell(monkeypatch):
         "atmospheric_vapor_pressure": xr.DataArray(np.full(4, 10.0), dims=["nface"]),
     }
 
-    delta, ramp, _clip, _components = temp._temperature_change_with_factors(
-        **inputs
-    )
+    delta, ramp, *_ = temp._temperature_change_with_factors(**inputs)
     delta = np.asarray(delta.values)
     ramp = np.asarray(ramp.values)
 
@@ -300,11 +289,11 @@ def test_s5_mixed_depths_per_cell(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# S6 - ramp disabled: scalar ramp promoted to array, zeroed on skip
+# Ramp disabled: scalar ramp promoted to array, zeroed on skip
 # ---------------------------------------------------------------------------
 
 
-def test_s6_ramp_disabled_scalar_promoted_and_zeroed(monkeypatch):
+def test_ramp_disabled_scalar_promoted_and_zeroed(monkeypatch):
     """With ``q_net_depth_ramp_ref = 0`` the ramp is the scalar 1.0; the
     skip must promote it to a per-cell array and zero the thin cell."""
     temp = _make(q_net_depth_skip_threshold=0.05, q_net_depth_ramp_ref=0.0)
@@ -328,9 +317,7 @@ def test_s6_ramp_disabled_scalar_promoted_and_zeroed(monkeypatch):
         "atmospheric_vapor_pressure": xr.DataArray(np.full(2, 10.0), dims=["nface"]),
     }
 
-    delta, ramp, _clip, _components = temp._temperature_change_with_factors(
-        **inputs
-    )
+    delta, ramp, *_ = temp._temperature_change_with_factors(**inputs)
     # ramp must now be a DataArray (promoted from the scalar 1.0).
     assert isinstance(ramp, xr.DataArray)
     np.testing.assert_allclose(
@@ -346,26 +333,26 @@ def test_s6_ramp_disabled_scalar_promoted_and_zeroed(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# S7 - constructor validation
+# Constructor validation
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("bad", [-0.1, float("inf"), float("nan")])
-def test_s7_rejects_invalid_threshold(bad):
+def test_rejects_invalid_threshold(bad):
     """Negative, +inf, and NaN thresholds are rejected at construction."""
     with pytest.raises(ValueError, match="q_net_depth_skip_threshold"):
         _make(q_net_depth_skip_threshold=bad)
 
 
 @pytest.mark.parametrize("good", [0.0, 0.05, 1.0])
-def test_s7b_accepts_valid_threshold(good):
+def test_accepts_valid_threshold(good):
     """0.0 (disable) and positive finite values construct without error."""
     temp = _make(q_net_depth_skip_threshold=good)
     assert temp.q_net_depth_skip_threshold == good
 
 
 # ---------------------------------------------------------------------------
-# S8 - run(): skip propagates to the sediment side (energy pair-cancellation)
+# Run(): skip propagates to the sediment side (energy pair-cancellation)
 # ---------------------------------------------------------------------------
 
 
@@ -423,13 +410,10 @@ def _run_capture_deltas(temp, *, T_water, T_sed, surface_area, volume, extra=Non
     return dT_water, dT_sed, registry
 
 
-def test_s8_skip_freezes_both_water_and_sediment():
-    """A skipped thin cell freezes BOTH reservoirs (water and sediment
-    kinetics deltas exactly 0) -> trivial energy pair-cancellation.
+def test_skip_freezes_both_water_and_sediment():
+    """In a skipped cell neither water nor sediment temperature changes.
 
-    Sanity: with the skip OFF, the same thin cell exchanges heat on both
-    sides (nonzero deltas), so the fixture genuinely exercises a cell the
-    skip must suppress.
+    With the skip off, both change in the same cell.
     """
     surface_area = 100.0
     volume = 2.0  # depth = 0.02 m < 0.05 m threshold
@@ -464,7 +448,7 @@ def test_s8_skip_freezes_both_water_and_sediment():
     assert dT_sed_off != 0.0, "fixture should drive a nonzero sediment dT"
 
 
-def test_s8b_deep_cell_unaffected_in_run():
+def test_deep_cell_unaffected_in_run():
     """A deep cell behaves identically with the skip on vs off in run()."""
     surface_area = 100.0
     volume = 1000.0  # depth = 10 m, well above threshold
@@ -492,13 +476,13 @@ def test_s8b_deep_cell_unaffected_in_run():
 
 
 # ---------------------------------------------------------------------------
-# S9 - diagnostics are NOT zeroed on a skipped cell
+# Q_net is the applied flux, so it is zero in a skipped cell
 # ---------------------------------------------------------------------------
 
 
-def test_s9_diagnostics_not_zeroed_on_skip(monkeypatch):
-    """The per-component flux diagnostics written to the registry are the
-    unzeroed fluxes even where the cell is skipped (retained for audit)."""
+def test_q_net_is_zero_where_the_cell_is_skipped(monkeypatch):
+    """A skipped cell exchanges no heat, and ``q_net`` in the registry is the
+    flux that changed the water temperature."""
     flux_w = 250.0
     _patch_flux_components(monkeypatch, flux_w)
 
@@ -511,7 +495,7 @@ def test_s9_diagnostics_not_zeroed_on_skip(monkeypatch):
     volume = 2.0  # depth 0.02 m -> skipped
     T_water = 20.0
 
-    # Pre-register q_net so run() writes the diagnostic.
+    # Register q_net so that run() writes it.
     dT_water, _dT_sed, registry = _run_capture_deltas(
         temp, T_water=T_water, T_sed=15.0,
         surface_area=surface_area, volume=volume,
@@ -519,7 +503,5 @@ def test_s9_diagnostics_not_zeroed_on_skip(monkeypatch):
     )
     # Cell was skipped: water delta is zero...
     assert dT_water == 0.0
-    # ...but the q_net diagnostic holds the (unzeroed) patched flux.
-    np.testing.assert_allclose(
-        _scalar(registry.get("q_net")), flux_w, rtol=1e-12, atol=0.0
-    )
+    # ...and so is the flux that was applied.
+    assert _scalar(registry.get("q_net")) == 0.0

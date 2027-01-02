@@ -1,39 +1,15 @@
-"""v3 CBOD kinetic regression against frozen v1 reference values.
+"""v3 CBOD rates compared with stored v1 reference values.
 
-Each test constructs a v3 ``CBOD`` instance, drives ``run`` against an
-in-memory registry, and compares the cached step-scoped rate
-attributes (``cbod_oxidation_rate``, ``cbod_settling_rate``) to v1
-reference arrays captured from the legacy ``clearwater_modules.nsm1``
-helpers (``kbod_tc``, ``ksbod_tc``, ``CBOD_oxidation``,
-``CBOD_sedimentation``) using the same 5-cell fixture inputs.
+Each test builds a v3 ``CBOD``, calls ``run`` with an in-memory registry, and
+compares ``cbod_oxidation_rate`` and ``cbod_settling_rate`` with v1. The
+reference arrays were computed with the v1 functions ``kbod_tc`` and
+``CBOD_oxidation`` from the same 5-cell inputs, so the tests do not import v1.
+If v3 is changed to differ from v1, update the reference and explain the
+difference here.
 
-Migration history (Phase 2 of the v1 retirement plan,
-``design/v1_retirement_plan.md``):
-
-- Originally ``tests/test_5_cbod_calculations_v2.py``: imported v1
-  directly to compute the reference inline. That required keeping
-  ``src/clearwater_modules/nsm1/`` source alive.
-- This v3 file: the v1-side reference values are frozen as numpy
-  array literals (``V1_*_REFERENCE``) captured by running v1 against
-  the test fixtures once. Decouples the test from v1 source, so v1
-  can be retired without breaking the regression.
-
-If a future v3 change intentionally diverges from v1 (e.g. a corrected
-formula in a Phase 9.x audit), update the reference literal here and
-document why in the commit message. The intent is bit-exact match at
-``rtol=1e-6`` until a deliberate divergence is approved.
-
-Settling (NSM1-SCI-CB1, gold-standard spec C2, RESOLVED 2026-05-16):
-v1/Fortran ``CBOD_sedimentation = CBOD * ksbod_tc`` is a first-order
-**1/d rate** (Fortran ``modCBOD.f90:114``; QUAL2E), with **no depth
-division**. Pre-fix v3 used ``ksbod_tc / depth * cbod`` (a velocity,
-m/d), and the old frozen ``V1_SETTLING_PER_DEPTH_REFERENCE`` was v1's
-1/d flux *divided by* the depth fixture to match that v3 defect — a
-shared-path reference that masked the units error. v3 now applies the
-1/d form (no depth division), so the settling test below computes the
-faithful v1/Fortran reference **inline and independently** (no
-``1/depth`` factor) and is a genuine v1↔v3 parity check. The default
-``ksbod_20=0.0`` makes this term identically zero in production anyway.
+Settling in v1 and Fortran is ``ksbod_tc * CBOD``, a first-order rate in 1/d
+with no division by depth (Fortran ``modCBOD.f90:114``; QUAL2E). Its reference
+is computed in the test. The term is zero with the default ``ksbod_20=0.0``.
 """
 from datetime import datetime, timedelta
 
@@ -46,8 +22,8 @@ from clearwater_modules_v3.utils.conversions import arrhenius_correction
 
 
 # ---------------------------------------------------------------------------
-# Frozen v1 reference values (captured 2026-05-10 from
-# clearwater_modules.nsm1.processes against the 5-cell fixtures below)
+# v1 reference values (computed with clearwater_modules.nsm1.processes from
+# the 5-cell fixtures below)
 # ---------------------------------------------------------------------------
 
 V1_OXIDATION_WITH_DOX_REFERENCE = np.array([
@@ -66,11 +42,7 @@ V1_OXIDATION_NO_DOX_REFERENCE = np.array([
     0.6039133717200031,
 ])
 
-# NSM1-SCI-CB1: the former ``V1_SETTLING_PER_DEPTH_REFERENCE`` literal
-# was v1's 1/d sedimentation flux divided by the depth fixture to match
-# the pre-fix v3 ``/depth`` defect (a shared-path reference). Removed;
-# the settling test now computes the faithful v1/Fortran 1/d reference
-# inline (no depth division) — see ``test_cbod_settling_matches_v1_*``.
+# The settling reference is computed in ``test_cbod_settling_matches_v1_*``.
 
 
 # ---------------------------------------------------------------------------
@@ -190,16 +162,14 @@ def test_cbod_oxidation_no_dox_matches_v1_first_order(loaded_registry, time_zero
 def test_cbod_settling_matches_v1_CBOD_sedimentation_1d_rate(
     loaded_registry, time_zero, cbod_5cell, water_temp_5cell, depth_5cell
 ):
-    """v3 cached ``cbod_settling_rate`` matches the faithful v1/Fortran
-    1/d form ``CBOD_sedimentation = ksbod_tc * CBOD`` with **no depth
-    division** (Fortran ``modCBOD.f90:114``; NSM1-SCI-CB1, spec C2).
+    """v3 ``cbod_settling_rate`` matches the v1 and Fortran form
+    ``CBOD_sedimentation = ksbod_tc * CBOD`` in 1/d, with no division by depth
+    (Fortran ``modCBOD.f90:114``).
 
-    The reference is computed inline and independently (the van't Hoff
-    Arrhenius form at the explicit ``ksbod_theta`` test input), not read
-    from the process — a genuine non-shared-path v1↔v3 check.
+    The reference is computed here from the ``ksbod_theta`` test input.
     """
     ksbod_20 = 0.05
-    ksbod_theta = 1.047  # explicit test input; the form must match at any θ
+    ksbod_theta = 1.047  # explicit test input; the form must match at any theta
     cbod = CBOD(
         parameters={
             "kbod_20": 0.12,
@@ -220,8 +190,8 @@ def test_cbod_settling_matches_v1_CBOD_sedimentation_1d_rate(
     np.testing.assert_allclose(
         np.asarray(cbod.cbod_settling_rate), expected_1d, rtol=1e-6
     )
-    # Anti-regression: must NOT be the pre-fix ``/depth`` velocity form.
-    prefix_per_depth = expected_1d / np.asarray(depth_5cell)
+    # It must differ from the form that divides by depth.
+    settling_per_depth = expected_1d / np.asarray(depth_5cell)
     assert not np.allclose(
-        np.asarray(cbod.cbod_settling_rate), prefix_per_depth, rtol=1e-6
-    ), "v3 cbod settling still divides by depth (pre-fix SCI-CB1 defect)"
+        np.asarray(cbod.cbod_settling_rate), settling_per_depth, rtol=1e-6
+    ), "CBOD settling must not be divided by depth"

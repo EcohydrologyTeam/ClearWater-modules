@@ -1,24 +1,12 @@
-"""Standalone unit tests for v3 ``Temperature.latent_heat_vaporization``.
+"""Latent heat of vaporization of ``Temperature`` at reference temperatures.
 
-Purpose: pin the latent-heat-of-vaporization formula's behavior at known
-reference temperatures so that any regression of the unit convention
-inside the function (e.g. someone re-introduces a Kelvin offset) fails
-with a specific, readable error rather than rippling out into the
-integration tests as opaque downstream temperature drifts.
+``Temperature.latent_heat_vaporization`` takes the water temperature in
+deg C. Its coefficients (2,499,999 J/kg and -2385.74 J/kg/C) are for deg C.
+Applied to a temperature in K they would give about 1.80 MJ/kg at 20 deg C
+instead of about 2.45 MJ/kg, and too little evaporative cooling.
 
-Background: v3's ``Temperature.latent_heat_vaporization`` takes water
-temperature directly in **degrees Celsius**. The polynomial coefficients
-(``2,499,999 J/kg`` intercept, ``-2385.74 J/kg/K`` slope) are calibrated
-for Celsius. v2's pre-fix form applied the polynomial to Kelvin (or
-equivalently, ``2.5e6 - 2385.74 * (T_C + 273.16)``), producing
-Lv ~ 1.80 MJ/kg at 20 C instead of the correct ~ 2.45 MJ/kg
-(roughly 27 percent underestimate across typical surface-water
-temperatures). Symptom: simulated water temperatures biased warm
-because evaporative cooling was systematically too small.
-
-This is the v3 port of ``tests/test_tsm_latent_heat.py`` (v1). The v1
-test passes Kelvin and the kernel converts internally; the v3 test
-passes Celsius directly.
+``tests/test_tsm_latent_heat.py`` has the same checks for v1, where the input
+is in K and is converted inside the function.
 """
 from __future__ import annotations
 
@@ -69,46 +57,32 @@ def _lv(temp: Temperature, T_celsius: float) -> float:
 def test_lv_matches_reference_at_known_temps(
     temperature_module: Temperature, T_C: float, expected: float
 ):
-    """Lv at standard temperatures must match published reference values
-    within 0.5%. This is the primary regression guard against the
-    Kelvin-vs-Celsius unit bug: if someone re-introduces a Kelvin
-    offset, the 0 C case alone (``Lv(273.15) ~ 1.85 MJ/kg``) fails by
-    ~26%, far outside the 0.5% tolerance.
+    """Within 0.5 percent of published values. A Kelvin offset would change
+    the value at 0 deg C by about 26 percent.
     """
     assert _lv(temperature_module, T_C) == pytest.approx(expected, rel=RTOL)
 
 
 def test_lv_celsius_input_no_kelvin_offset(temperature_module: Temperature):
-    """Direct sanity check that the input is treated as Celsius (no
-    internal Kelvin offset).
-
-    The formula ``2,499,999 - 2385.74 * T_C`` evaluated at T_C = 0 must
-    give ~2.5 MJ/kg. If a Kelvin offset is re-introduced (i.e. the
-    formula is mistakenly applied to ``T_C + 273.15`` or
-    ``T_C + 273.16``), the result at 0 C is ~1.85 MJ/kg or
-    ~1.80 MJ/kg respectively -- those are the regressions we want to
-    catch.
+    """The input is in deg C: ``2,499,999 - 2385.74 * T_C`` is about
+    2.5 MJ/kg at 0 deg C. With a Kelvin offset it would be about 1.85 MJ/kg.
     """
     lv_at_zero_C = _lv(temperature_module, 0.0)
     assert lv_at_zero_C == pytest.approx(2_499_999.0, abs=1.0), (
         f"Lv at 0 C = {lv_at_zero_C:.0f} J/kg; expected ~2.50e6 J/kg. "
-        "If this is ~1.85e6 J/kg, a Kelvin offset has been "
-        "re-introduced (T+273.15); if ~1.80e6 J/kg, the v2 pre-fix "
-        "form (T+273.16) has regressed."
+        "About 1.85e6 J/kg is the value for kelvin input."
     )
 
 
-def test_lv_not_prefix_v2_value(temperature_module: Temperature):
-    """Anti-regression: the result at 20 C must NOT match the pre-fix
-    v2 form ``2.5e6 - 2385.74 * (T_C + 273.16)``, which gives
-    ~1.80 MJ/kg.
+def test_lv_at_20_c_is_not_the_value_for_kelvin_input(temperature_module: Temperature):
+    """The result at 20 deg C must differ from the same formula applied to
+    K, ``2.5e6 - 2385.74 * (T_C + 273.16)``, which is about 1.80 MJ/kg.
     """
-    prefix_v2_at_20 = 2.5e6 - 2385.74 * (20.0 + 273.16)
+    kelvin_input_at_20 = 2.5e6 - 2385.74 * (20.0 + 273.16)
     lv_at_20 = _lv(temperature_module, 20.0)
-    assert abs(lv_at_20 - prefix_v2_at_20) > 1.0e5, (
-        f"Lv at 20 C = {lv_at_20:.0f} J/kg matches the pre-fix v2 "
-        f"value {prefix_v2_at_20:.0f} J/kg; the Kelvin-offset bug "
-        "has regressed."
+    assert abs(lv_at_20 - kelvin_input_at_20) > 1.0e5, (
+        f"Lv at 20 C = {lv_at_20:.0f} J/kg matches the value for kelvin "
+        f"input, {kelvin_input_at_20:.0f} J/kg; the formula received kelvin."
     )
     # And it should match the documented expected value ~2.45 MJ/kg.
     assert lv_at_20 == pytest.approx(2_452_284.0, abs=1.0)
@@ -132,9 +106,7 @@ def test_lv_documented_expected_values(temperature_module: Temperature):
 def test_lv_monotonic_decreasing_with_temperature(
     temperature_module: Temperature,
 ):
-    """Lv decreases monotonically with temperature across the typical
-    range. This catches sign-flip regressions in the slope coefficient.
-    """
+    """Lv decreases with temperature, so the slope has the right sign."""
     temps_C = np.linspace(0.0, 50.0, 11)
     lvs = [_lv(temperature_module, T) for T in temps_C]
     for i in range(1, len(lvs)):

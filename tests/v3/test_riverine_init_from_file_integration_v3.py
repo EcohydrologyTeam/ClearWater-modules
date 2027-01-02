@@ -1,37 +1,22 @@
-"""End-to-end ``init_from_file`` integration for the Riverine full-state bridge.
+"""Transport and all NSM1 processes from one configuration file.
 
-Proves the config-driven assembly path: a single top-level YAML wires the
-``Riverine`` transport process plus the full NSM1 kinetics process set, and
-``init_from_file`` -> ``model.run()`` advances the coupled model to completion
-with every canonical state variable populated. This is the path the Tier 2
-bridge (``design/clearwater_modules_v3_riverine_full_state_bridge.md``) exists
-to enable: a full-NSM1 coupled run without the hand-rolled stepping loop.
-
-(The design spec refers to reproducing a ``build_v3_modules`` trajectory; no
-function of that name exists in the tree -- it is shorthand for the manual
-``Model(processes=[...])`` construction path. The achievable, durable assertion
-is that the config-driven ``init_from_file`` path assembles the same logical
-model and runs it to completion, which is what this test checks.)
-
-REQUIRED INVOCATION (the conda ``clearwater`` env has a zarr-3-incompatible
-xarray; the riverine pixi ``dev`` env has a working one, and PYTHONPATH adds
-the modules source). Run from the modules repo dir::
-
-    PYTHONPATH=/Users/todd/GitHub/ecohydrology/ClearWater-modules/src \\
-      /Users/todd/GitHub/ecohydrology/ClearWater-riverine/.pixi/envs/dev/bin/python \\
-      -m pytest tests/v3/test_riverine_init_from_file_integration_v3.py -q
+``init_from_file`` builds ``Riverine`` and the 11 NSM1 processes from a YAML
+file, and ``model.run()`` runs them to the end. The test checks that every
+canonical state variable is registered and has values.
 """
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
 import xarray
 import yaml
+
+h5py = pytest.importorskip("h5py")
+cwr = pytest.importorskip("clearwater_riverine")
 from packaging.version import Version
 
 # Importing the processes package runs the @ProcessFactory.register decorators
@@ -41,7 +26,7 @@ import clearwater_modules_v3.processes  # noqa: F401
 from clearwater_modules_v3.config.init import init_from_file
 
 
-_RIVERINE_REPO = Path(__file__).resolve().parents[3] / "ClearWater-riverine"
+_RIVERINE_REPO = Path(cwr.__file__).resolve().parents[2]
 PLAN02 = _RIVERINE_REPO / "tests" / "data" / "simple_test_cases" / "plan02_2x1"
 PLAN02_HDF = "clearWaterTestCases.p02.hdf"
 
@@ -62,9 +47,9 @@ _KINETICS_PROCESSES = [
     {"benthic_algae": {}},
     {"nitrogen": {}},
     {"phosphorus": {}},
-    {"carbon": {}},
     {"pom": {}},
     {"cbod": {}},
+    {"carbon": {}},
     # Process parameter overrides nest under ``parameters:`` (the form
     # ``ProcessFactory.from_config`` -> ``DOX(**config)`` accepts; the
     # constructor takes ``parameters`` and ``time_step`` only).
@@ -75,7 +60,7 @@ _KINETICS_PROCESSES = [
     {"alkalinity": {}},
 ]
 
-# Canonical state variables the bridge feeds the kinetics, spot-checked post-run.
+# Canonical state variables that are checked after the run.
 _CANONICAL_SPOT_CHECK = [
     "oxygen_dissolved", "ammonium", "nitrate", "tip",
     "algae_floating", "benthic_algae", "alkalinity", "pathogen",

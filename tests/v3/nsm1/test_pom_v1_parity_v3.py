@@ -1,15 +1,9 @@
-"""v3 POM kinetic regression against frozen v1 reference values.
+"""v3 POM rates compared with stored v1 reference values.
 
-Migration from ``tests/test_5_pom_calculations_v2.py``.
-
-Phase 9.G note: ``pom_hydrolysis_rate`` was renamed to
-``pom_doc_source_rate`` and now carries units of mg-C/L_water/d
-(``fcom * kpom_tc * pom * h2 / depth``). The original raw v1
-dissolution rate (``kpom_tc * pom``, mg-D/L_sed/d) still appears as
-the in-process sink term in dPOM/dt; the dissolution-parity test
-below asserts both forms (the lumped negative rate matches the raw
-v1 form, and the doc-source cache matches the post-9.G corrected
-form).
+The POM sink is the v1 dissolution rate ``kpom_tc * pom`` (mg-D/L_sed/d).
+``pom_doc_source_rate`` is the same mass as carbon in the water column,
+``fcom * kpom_tc * pom * h2 / depth`` (mg-C/L_water/d). The dissolution test
+checks both.
 """
 from datetime import datetime, timedelta
 
@@ -95,8 +89,7 @@ def dummy_time() -> datetime:
 
 @pytest.fixture(scope="module")
 def dummy_registry():
-    """Stub registry supplying only ``depth`` (the only registry read
-    inside POM.rate after Phase 9.G)."""
+    """Registry with only ``depth``, the one variable POM.rate reads."""
     class _Stub:
         def __contains__(self, name: str) -> bool:
             return name == "depth"
@@ -117,6 +110,7 @@ def _make_pom(
             "kpom_20": kpom_20, "kpom_theta": kpom_theta,
             "vb": vb, "vsoc": vsoc, "fcom": fcom, "h2": h2,
             "use_POC": use_POC, "use_Algae": use_Algae, "use_Balgae": use_Balgae,
+            "pom_dissolution_to_doc": True,
         },
         time_step=timedelta(minutes=5),
     )
@@ -128,9 +122,9 @@ def _make_pom(
 def test_pom_dissolution_matches_v1_POM_dissolution(
     pom_5cell, water_temp_5cell, poc_5cell, dummy_time, dummy_registry
 ):
-    """v3 POM dissolution: lumped rate == -v1 ``POM_dissolution``
-    (mg-D/L_sed/d); cached ``pom_doc_source_rate`` ==
-    ``fcom * v1_dissolution * h2 / depth`` (mg-C/L_water/d, post-Phase-9.G)."""
+    """The POM rate is ``-POM_dissolution`` of v1 (mg-D/L_sed/d), and
+    ``pom_doc_source_rate`` is ``fcom * v1_dissolution * h2 / depth``
+    (mg-C/L_water/d)."""
     pom = _make_pom(kpom_20=0.1, kpom_theta=1.047)
     v3_rate = pom.rate(
         pom=pom_5cell,
@@ -191,7 +185,7 @@ def test_pom_poc_settling_matches_v1_POM_POC_settling(
 def test_pom_algal_settling_input_matches_v1_POM_algal_settling(
     algae_5cell, water_temp_5cell
 ):
-    """v3 FloatingAlgae ``algal_pom_from_settling_rate`` matches frozen
+    """v3 FloatingAlgae ``algal_pom_from_settling_rate`` matches the stored
     v1 ``POM_algal_settling = vsap * Ap * (AWd/AWa) / h2`` reference."""
     fa = FloatingAlgae(
         time_step=timedelta(minutes=5),
@@ -214,7 +208,7 @@ def test_pom_algal_settling_input_matches_v1_POM_algal_settling(
 def test_pom_benthic_mortality_input_matches_v1_POM_benthic_algae_mortality(
     benthic_algae_5cell, water_temp_5cell
 ):
-    """v3 BenthicAlgae ``balgae_pom_from_mortality_rate`` matches frozen
+    """v3 BenthicAlgae ``balgae_pom_from_mortality_rate`` matches the stored
     v1 ``POM_benthic_algae_mortality = Ab * kdb_tc * Fb * (1 - Fw) / h2``."""
     ba = BenthicAlgae(
         time_step=timedelta(minutes=5),
@@ -235,8 +229,8 @@ def test_pom_benthic_mortality_input_matches_v1_POM_benthic_algae_mortality(
     )
 
 
-def test_phase9fa_vb_value_pinned():
-    """Phase 9.F.A: vb = 6.85e-6 m/d (= 0.0025 m/yr = 0.25 cm/yr)."""
+def test_vb_default_value():
+    """vb = 6.85e-6 m/d (0.0025 m/yr)."""
     from clearwater_modules_v3.parameters.global_vars import (
         DEFAULTS as GLOBAL_VAR_DEFAULTS,
     )
@@ -248,8 +242,8 @@ def test_phase9fa_vb_value_pinned():
     assert vb < 0.01 / 100
 
 
-def test_phase9fa_vb_dimensional_smell_test():
-    """Phase 9.F.A: burial timescale vb/h2 is physically reasonable."""
+def test_burial_time_scale():
+    """The burial time scale h2/vb is physically reasonable."""
     from clearwater_modules_v3.parameters.global_vars import (
         DEFAULTS as GLOBAL_VAR_DEFAULTS,
     )

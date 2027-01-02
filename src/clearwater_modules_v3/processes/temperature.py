@@ -1,55 +1,179 @@
 """v3 Temperature process (Temperature Simulation Module).
 
-This is the v3-native merged TSM. It combines:
+Energy-balance water temperature with the ``Process`` framework,
+``ProcessFactory`` registration, a per-process ``time_step`` and
+YAML-driven configuration. The heat budget is linearized and solved exactly
+over each step, so the step is stable at any depth and time step.
 
-- v2's class-based ``Process`` framework, ``ProcessFactory`` registration,
-  per-process ``time_step``, and YAML-driven ``init_from_file`` configuration.
-- v1's latent-heat unit fix (Kelvin polynomial → Celsius polynomial).
-- v1's thin-water stability guard (depth ramp on net flux + per-hour rate
-  cap on dT/dt).
-- v2's ``mixing_ratio_air`` edge guard, ``use_sediment_temperature`` flag,
-  and ``__skip_first_time_step`` v1-coupling-compat logic.
+Four settings limit the temperature change:
 
-Default values for the v1-inherited stability parameters
-(``q_net_depth_ramp_ref=0.3`` and ``dTdt_max_per_hour=5.0``) match v1's
-hardened defaults. Both can be disabled to reproduce the unguarded v2
-behavior:
+- ``minimum_water_temperature`` (default 0.0 deg C): the water does not
+  become colder. ``None`` disables it.
+- ``dTdt_max_per_hour`` (default infinity, disabled): cap on the rate of
+  temperature change in deg C/hour. This is an optional stability measure
+  with no published source.
+- ``q_net_depth_ramp_ref`` (default 0.0 m, disabled): the net flux is scaled
+  by ``min(1, depth / q_net_depth_ramp_ref)``. This is an optional stability
+  measure with no published source.
+- ``q_net_depth_skip_threshold`` (default 0.0 m, disabled): no heat
+  exchange in cells thinner than the threshold.
 
-- ``q_net_depth_ramp_ref=0.0`` disables the depth ramp.
-- ``dTdt_max_per_hour=float("inf")`` disables the rate cap.
-
-An additional, opt-in thin-water guard
-(``q_net_depth_skip_threshold``, default ``0.0`` = disabled) skips the
-heat-flux step entirely for cells thinner than the threshold (recommended
-``0.05`` m for runs that exhibit newly-wet-cell T artifacts). Default off
-preserves byte-identity with prior runs.
+A cell with no water keeps its water and sediment temperatures.
 
 References:
+    Zhang, Z. and B.E. Johnson (2016), *Aquatic Nutrient Simulation Modules
+    (NSMs) Developed for Hydrologic and Hydraulic Models*, ERDC/EL TR-16-1.
     https://erdc-library.erdc.dren.mil/server/api/core/bitstreams/81b728f8-87a7-4ef8-e053-411ac80adeb3/content
 """
 
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, NamedTuple
 import warnings
 
 import numpy as np
 import xarray as xr
 
 from clearwater_data.custom_types import ArrayLike
-from clearwater_data.variables import VariableRegistry
+from clearwater_data.variables import (
+    DataArrayVariable,
+    FloatVariable,
+    VariableRegistry,
+)
 
 from clearwater_modules_v3.processes.base import Process, ProcessFactory
 from clearwater_modules_v3.utils import constants, conversions
+
+if TYPE_CHECKING:
+    from clearwater_modules_v3.model import Model
+
+
+class _HeatStep(NamedTuple):
+    """One step of the heat budget, one value per cell.
+
+    Attributes:
+        change: Change of water temperature (deg C), after the depth ramp,
+            the thin-water skip and the rate cap.
+        ramp: Factor of the depth ramp, 0 in skipped cells (unitless).
+        clip_ratio: Change after the rate cap divided by the change before
+            it, in [0, 1] (unitless).
+        components: Fluxes of :py:meth:`Temperature.flux_components`, as means
+            over the step (W/m2), before the ramp, the skip and the cap.
+        slopes: Change of each flux with water temperature (W/m2/deg C).
+        mean_change: Mean over the step of the water temperature minus its
+            value at the start (deg C), before the cap.
+    """
+
+    change: ArrayLike
+    ramp: ArrayLike
+    clip_ratio: ArrayLike
+    components: dict
+    slopes: dict
+    mean_change: ArrayLike
 
 
 class Temperature(Process):
     """Energy-balance water temperature kinetics.
 
-    Implements the methodology in the ERDC Water Temperature Simulation
-    Module (NSM/TSM). The energy budget integrates atmospheric longwave,
-    upwelling longwave, latent heat, sensible heat, sediment heat exchange,
-    and incident solar radiation; the resulting net flux drives a forward
-    Euler update of water temperature with the v1 thin-water guards
-    applied.
+    Implements the full energy balance of Zhang and Johnson (2016), *Aquatic
+    Nutrient Simulation Modules (NSMs) Developed for Hydrologic and Hydraulic
+    Models*, ERDC/EL TR-16-1, section 2.1. The energy budget sums atmospheric longwave,
+    upwelling longwave, latent heat, sensible heat, sediment heat exchange
+    and solar radiation.
+
+    ``solar_radiation`` (W/m2) is the net shortwave flux that enters the
+    water. No reflection at the water surface is applied here, so measured
+    or modeled incident radiation must be reduced by the surface albedo
+    before it is supplied.
+
+    Ice is outside the scope of this module: no ice forms, and there is no
+    latent heat of freezing or melting. In freezing weather the water stays at
+    ``minimum_water_temperature``. The heat that this limit withholds from the
+    cooling is added up in ``minimum_temperature_heat`` (J in each cell, zero
+    at the start of a run and of a restart), and is saved when a variable of
+    that name is registered. It is counted after the limit on the rate of
+    change, so cooling that ``dTdt_max_per_hour`` removes is not in it. The
+    sediment keeps its own heat exchange with the water, calculated before
+    the lowest temperature is applied.
+
+    **Time step.** The net flux is linearized about the water temperature
+    ``T`` at the start of the step, ``q_net(T + s) = q_net(T) - K s``, with
+    the surface heat exchange coefficient ``K = -d(q_net)/dT`` (W/m2/deg C)
+    from the derivative of every term, including the sediment
+    (:py:meth:`_flux_slopes`). This is the linearization of the equilibrium
+    temperature method, ``dT/dt = K (Te - T) / (rho_w cp h)`` (equation 2.17
+    of ERDC/EL TR-16-1), with the weather and the sediment temperature
+    constant over the step, and ``Te = T + q_net / K``. Its solution is::
+
+        x = K dt / (rho_w cp h)
+        T(t + dt) = T + q_net dt / (rho_w cp h) * (1 - exp(-x)) / x
+
+    with the depth ``h`` (m), the density ``rho_w`` (kg/m3) and the specific
+    heat ``cp`` (J/kg/deg C). As ``x`` goes to 0 this is the explicit step
+    ``T + q_net dt / (rho_w cp h)``. For a large ``x`` the water reaches the
+    equilibrium temperature within the step, which is what shallow water
+    does. The result is stable for any ``x``, so no warning is given for a
+    long step. Changes of the weather within a step are not resolved.
+
+    The losses grow faster than linearly with temperature, so the tangent at
+    ``T`` can take warming water past the temperature where ``q_net`` is
+    zero. Where the net flux changes sign over the step, the step is repeated
+    with the mean slope between the start and the end
+    (:py:meth:`_solve_heat_budget`), which ends before that temperature.
+
+    ``K`` can be zero or negative only with the stability function
+    (``use_richardson_stability``), where warming water makes the air less
+    stable and increases the heat that it receives from the air. There is no
+    equilibrium temperature on the tangent then, and the step is explicit.
+    The same test of the sign keeps it from passing the equilibrium.
+
+    **Saved fluxes** are means over the step. ``q_net * area * dt`` is the
+    heat that the water gained, and the sediment gains exactly the heat that
+    the mean ``q_sediment`` takes from the water.
+
+    The sources of the linearization are:
+
+    * Thomann, R.V., and J.A. Mueller (1987), *Principles of Surface Water
+      Quality Modeling and Control*, section 9.4: equations 9.8 and 9.9 give
+      the heat balance with the exchange coefficient ``K`` and the equilibrium
+      temperature, after Edinger, Brady and Geyer (1974), and equation 9.21
+      gives the exponential solution of that linear balance.
+    * Edinger, J.E. (2002), *Waterbody Hydrodynamic and Water Quality
+      Modeling*, ASCE Press, chapter 11: equation 11.9 gives the net surface
+      heat exchange as ``-CSHE (Tw - Teq)``, with the coefficient of surface
+      heat exchange and the equilibrium temperature of Edinger, Brady and
+      Geyer (1974).
+    * ERDC/EL TR-16-1, section 2.2, which cites Edinger, Brady and Geyer
+      (1974) and Thomann and Mueller (1987).
+    * Ryan, P.J., and D.R.F. Harleman (1973), *An Analytical and Experimental
+      Study of Transient Cooling Pond Behavior*, Report 161, R.M. Parsons
+      Laboratory, MIT, section 2.9, which cites Edinger and Geyer (1965).
+    * Bowie, G.L., and others (1985), *Rates, Constants, and Kinetics
+      Formulations in Surface Water Quality Modeling*, 2nd ed.,
+      EPA/600/3-85/040, section 2.4.7. ``K`` "varies with the surface
+      temperature and thus should be recalculated as the water temperature
+      changes".
+    * CE-QUAL-W2 manual (version 4.5, Part 2, eq. 4-32), where it is an
+      alternative to the sum of the separate terms.
+
+    Differences from the Fortran ``modTemperature.f90`` of HEC-RAS:
+
+    * The latent heat of vaporization, ``2499999 - 2385.74 * T``, uses the
+      temperature in deg C. The Fortran applies it to K, which gives 1.80
+      instead of 2.45 MJ/kg at 20 deg C.
+    * 0 deg C is 273.15 K; the Fortran adds 273.16.
+    * The stability function is off by default (``Richardson_option`` is
+      ``.true.`` in the Fortran). For stable air both use
+      ``(1 + 34 Ri)^-0.80``; equation 2.14d of the report prints a minus
+      sign, which has no real value for ``Ri > 1/34``.
+    * The wind coefficients have the defaults of Brady, Graves and Geyer
+      (4.59, 0.2295, 2) instead of 1, 1 and 1, and the wind is converted to
+      the height they apply to (7 m) and can be reduced for shelter here.
+    * The lowest water temperature (``minimum_water_temperature``) is not in
+      the Fortran or the report. It is on by default. The limit on the rate
+      of change (``dTdt_max_per_hour``) and the flux reduction in shallow
+      water (``q_net_depth_ramp_ref``) are not in them either, and are off.
+    * Where the iteration for the equilibrium temperature does not converge,
+      it is finished by bisection.
     """
 
     # Brutsaert (1982) saturation-vapor-pressure polynomial coefficients.
@@ -61,6 +185,11 @@ class Temperature(Process):
     __A4 = 4.393587233e-5
     __A5 = -8.023923082e-8
     __A6 = 6.136820929e-11
+
+    # Largest number of repetitions of a step that passes the equilibrium
+    # temperature (:py:meth:`_solve_heat_budget`). One is enough without the
+    # stability function.
+    _MAX_REPETITIONS = 20
 
     variables = [
         "water_temperature",
@@ -75,19 +204,26 @@ class Temperature(Process):
         "sediment_temperature",
         "sediment_thickness",
     ]
+    optional_variables = (
+        "wind_shelter_coefficient",
+    )
 
-    # C5 fix (review-findings 2026-05-04): variables this process *writes*
-    # back to the registry. The orchestration-layer wet-mask in
-    # ``Model.__apply_wet_mask`` reads this list and masks NaN on dry
-    # cells **only for outputs**, leaving forcing inputs (wind_speed,
-    # air_temperature, solar_radiation, cloudiness, atmospheric_pressure,
-    # atmospheric_vapor_pressure, wetted_surface_area, volume,
-    # sediment_thickness) untouched. ``sediment_temperature`` is in the
-    # output list because v3 evolves it dynamically (see C10 / Fortran
-    # parity); when ``evolve_sediment_temperature=False`` the kernel
-    # writes the unchanged value, so masking dry cells of
-    # ``sediment_temperature`` is still correct (dry cells didn't have
-    # heat exchange anyway).
+    # Limits for ``run``: (lowest, highest, unit). They are wider than any
+    # value in nature, and are there to find inputs in the wrong unit, such as
+    # a pressure in atm, a temperature in K or a cloud cover in percent.
+    __INPUT_LIMITS = {
+        "water_temperature": (-60.0, 100.0, "deg C"),
+        "cloudiness": (0.0, 1.0 + 1e-6, "(a fraction)"),
+        "air_temperature": (-100.0, 70.0, "deg C"),
+        "solar_radiation": (-50.0, 2000.0, "W/m2"),
+        "wind_speed": (0.0, 120.0, "m/s"),
+        "atmospheric_pressure": (300.0, 1100.0, "mb"),
+        "atmospheric_vapor_pressure": (0.0, 100.0, "mb"),
+        "sediment_temperature": (-60.0, 100.0, "deg C"),
+    }
+
+    # State this process writes. The wet mask in ``Model`` applies to these
+    # names only, so the forcing inputs stay valid in dry cells.
     output_variables = [
         "water_temperature",
         "sediment_temperature",
@@ -95,197 +231,179 @@ class Temperature(Process):
 
     def __init__(
         self,
-        wind_a: float = 0.3,
-        wind_b: float = 1.5,
+        wind_a: float = 4.59,
+        wind_b: float = 0.2295,
         wind_c: float = 2.0,
-        wind_input_height: float = 2.0,
-        surface_z0: float = 0.001,
-        wind_shelter: float = 1.0,
         sediment_density: ArrayLike = 1600.0,
         sediment_specific_heat: float = 1673.0,
         air_diffusivity_ratio: float = 1.0,
         sediment_diffusivity: float = 0.0432,
         time_step: timedelta = timedelta(minutes=5),
         use_sediment_temperature: bool = True,
+        *,
+        wind_input_height: float = 2.0,
+        wind_function_height: float = 7.0,
+        surface_z0: float = 0.001,
+        wind_shelter: float = 1.0,
         evolve_sediment_temperature: bool = True,
-        q_net_depth_ramp_ref: float = 0.3,
+        q_net_depth_ramp_ref: float = 0.0,
         q_net_depth_skip_threshold: float = 0.0,
-        dTdt_max_per_hour: float = 5.0,
+        dTdt_max_per_hour: float = float("inf"),
+        use_richardson_stability: bool = False,
+        minimum_water_temperature: float | None = 0.0,
     ) -> None:
         """Initialize the temperature process.
 
+        The arguments after ``use_sediment_temperature`` are keyword-only.
+
         Args:
-            wind_a, wind_b, wind_c: Wind-function parameters in the
-                Edinger, Brady & Geyer (1974) form
-                ``f(W) = (a + b * W^c) / 1e6`` (multiplied internally
-                by the Richardson stability function in
-                :py:meth:`wind_function`). Defaults are
-                ``a = 0.3, b = 1.5, c = 2.0``.
+            wind_a, wind_b, wind_c: Coefficients of the wind function
+                ``f(W) = (a + b * W^c) / 1e6``, with W and f in m/s and
+                W at ``wind_function_height``. :py:meth:`wind_function`
+                multiplies it by the stability function.
 
-                The exponent ``c = 2.0`` (quadratic in wind) matches the
-                explicit default in the CE-QUAL-W2 user manual
-                (``AFW / BFW / CFW = 9.2 / 0.46 / 2.0``) and the
-                QUAL2K Brady-Graves-Geyer default
-                (``19.0 / 0.95 / 2.0``, different unit system, same
-                exponent). All seven example case studies shipped with
-                CE-QUAL-W2 — including Spokane River, Columbia Slough
-                Estuary, Detroit, DeGray, Long Lake, Bonneville Dam,
-                and Berlin Milton — use ``CFW = 2.0`` regardless of
-                waterbody type. River-specific tuning in W2 is done
-                via the per-segment wind shelter coefficient
-                (``WSC(I)``), not via different wind-function
-                exponents.
+                The defaults are the function of Brady, Graves and Geyer
+                (1969), ``9.2 + 0.46 W^2`` in W/m2/mmHg, in the units used
+                here. CE-QUAL-W2 has the same defaults, ``AFW = 9.2``,
+                ``BFW = 0.46`` and ``CFW = 2``, and computes
+                ``q_latent = (AFW + BFW * W^CFW) * (e_s - e_a)`` with the
+                vapor pressures in mmHg (``heat-exchange.f90``, entry
+                ``SURFACE_TERMS``). This module computes
+                ``q_latent = 0.622 / P * Lv * rho_w * (a + b * W^c) / 1e6
+                * (e_s - e_a)`` with P and the vapor pressures in mb.
+                Setting the two equal gives::
 
-                The v3 magnitude coefficients ``a = 0.3, b = 1.5`` are
-                inherited from v1's ``clearwater_modules.tsm.constants``
-                and use the v3 ``/1e6`` normalisation. They are **not**
-                directly interchangeable with W2's SI values
-                (``9.2 / 0.46``) — the units bake the normalisation
-                into the coefficients. A focused calibration study to
-                revisit ``a`` and ``b`` against observation is tracked
-                as future work.
+                    a = AFW / 1.33322 * 1e6 * P / (0.622 * Lv * rho_w)
+                      = 9.2 / 1.33322 * 1e6 * 1013.25
+                        / (0.622 * 2.45228e6 * 998.207)
+                      = 4.59
+                    b = a * BFW / AFW = 4.59 * 0.05 = 0.2295
 
-                ``wind_c`` is validated: values not in ``{1.0, 2.0}``
-                emit a ``UserWarning``, and values outside
-                ``(0.0, 3.0]`` raise ``ValueError``. ``c = 3.0`` is
-                allowed at the upper bound for back-compat with
-                explicit opt-ins from runs that have already been
-                calibrated against the prior v3 default.
+                with 1.33322 mb per mmHg, the standard sea-level pressure
+                P = 1013.25 mb, and at 20 deg C the latent heat
+                Lv = 2.45228e6 J/kg (:py:meth:`latent_heat_vaporization`)
+                and water density rho_w = 998.207 kg/m3
+                (:py:meth:`water_density`). Between 0 and 30 deg C the
+                converted ``a`` ranges from 4.50 to 4.65. The CE-QUAL-W2
+                form has no pressure term, so at 800 mb these defaults give
+                1.27 times its latent heat.
 
-                Pass any subset to override per-instance; YAML configs
-                may also override via ``wind_a / wind_b / wind_c`` keys
-                at ``init_from_file`` time.
+                CE-QUAL-W2 has no stability function, and by default none is
+                applied here. With ``use_richardson_stability=True`` the
+                coefficients are multiplied by up to 12.3 in light wind over water warmer
+                than the air, or when the air is dry. For 20 deg C water
+                and air and a vapor pressure of 10 mb, the latent heat at
+                0.5 m/s is 575 W/m2 with the stability function and
+                94 W/m2 without it.
+
+                ``wind_a`` and ``wind_b`` belong to one exponent and one wind
+                height. When ``wind_c`` is changed, set all three, and set
+                ``wind_function_height`` to the height they were fitted for.
+                ``wind_c`` must be in (0, 3]; values other than 1 and 2 give
+                a warning.
+            sediment_density: Sediment bulk density (kg/m3).
+            sediment_specific_heat: Sediment specific heat (J/kg/C).
+            air_diffusivity_ratio: Sensible-heat diffusivity ratio
+                (unitless).
+            sediment_diffusivity: Sediment thermal diffusivity (m2/day).
+                The default 0.0432 is the ``alphas`` default of the Fortran
+                ``modTemperature.f90`` and of v1
+                ``clearwater_modules.tsm.constants``.
+            time_step: Substep length.
+            use_sediment_temperature: If False, there is no sediment heat
+                exchange and sediment temperature does not change.
+            evolve_sediment_temperature: If True, sediment temperature is a
+                state: it starts from the supplied ``sediment_temperature``
+                at the start time (one value, one value per cell, or a time
+                series) and changes each substep by
+                ``dTsed/dt = alphas / (0.5 * h2^2) * (T_water - T_sed)``,
+                so the water and the sediment exchange equal amounts of
+                heat. If False, the supplied values are used at every step,
+                which is the way to prescribe a measured time series.
+            wind_input_height: Height above the water (m) at which
+                ``wind_speed`` was measured. Use 10.0 for standard 10 m
+                weather-station wind.
+            wind_function_height: Height above the water (m) of the wind in
+                the wind function. The supplied wind is converted to it with
+                the log law, ``U_f / U_z = ln(f / z0) / ln(z / z0)``. A 2 m
+                wind is multiplied by 1.165 to give the 7 m wind. Martin and
+                McCutcheon (1999, eq. 92, p. 379) give the same law, after
+                Adams and others (1975).
+
+                The sources of the default coefficients differ on the height:
+
+                * 7 m, the default here: Thomann and Mueller (1987, eq. 9.6
+                  and 9.12),
+                  Chapra (1997, eq. 30.22) and the QUAL2K documentation
+                  (Chapra, Pelletier and Tao, 2008).
+                  Equation 2.19 of ERDC/EL TR-16-1, for the
+                  equilibrium temperature, uses the same coefficients at 7 m.
+                * 2 m: the CE-QUAL-W2 manual (version 4.5, Part 2, eq. 4-28)
+                  and code. Set 2.0 to follow CE-QUAL-W2.
+                * Not specified: Ryan and Harleman (1973, pp. 60-61), who
+                  report that Brady, Graves and Geyer measured the wind at
+                  5, 18 and 22 ft (1.5, 5.5 and 6.7 m) and did not convert it
+                  to one height.
 
                 References:
 
-                * Edinger, J.E., D.K. Brady, and J.C. Geyer (1974),
-                  *Heat exchange and transport in the environment*,
-                  Report 14, Cooling Water Discharge Research Project
-                  (RP-49), Electric Power Research Institute, Palo
-                  Alto, CA, 125 pp.
                 * Brady, D.K., W.L. Graves, and J.C. Geyer (1969),
                   *Surface heat exchange at power plant cooling
                   lakes*, Cooling Water Discharge Research Project
-                  Report 5, Edison Electric Institute, New York.
-                * CE-QUAL-W2 User Manual, AFW/BFW/CFW default entries.
-                * Chapra, S.C. (2008), *QUAL2K User Manual*,
-                  §4.1.4 wind function ``f(Uw)``.
-                * ``design/clearwater_modules_v3_tsm_wind_function_specification.md``
-                  in this repo (full spec with W2 source citations and
-                  case-study sensitivity sweep).
-            wind_input_height: Height (m) above the water surface at
-                which the application's ``wind_speed`` registry
-                variable was measured. Default ``2.0`` (no correction),
-                matching the Edinger 1974 / CE-QUAL-W2 convention. Set
-                to ``10.0`` when registering raw ASOS / METAR /
-                GridMET / NLDAS wind without external pre-correction.
-                The log-law conversion uses ``surface_z0`` (default
-                ``0.001`` m, typical for open water) per
-                ``U_2 / U_z = ln(2 / z0) / ln(z / z0)``. For ASOS
-                over a flat airfield (i.e., not over the water
-                surface itself) the user should additionally apply an
-                airfield-to-water roughness correction at the
-                application layer; the in-module log-law assumes the
-                wind was measured above the same surface as the
-                receiving water.
-            surface_z0: Roughness length (m) of the water surface,
-                used by the in-module log-law height correction when
-                ``wind_input_height != 2.0``. Default ``0.001`` m.
-                Larger values (e.g., ``0.003`` m) are sometimes used
-                for smoother-water regimes; sensitivity is small.
-            wind_shelter: Scalar wind shelter coefficient applied to
-                ``wind_speed`` before the Edinger formula and before
-                any height correction. Default ``1.0`` (no shelter).
-                Values < 1 represent canopy or topographic wind
-                reduction; typical W2 values are ``1.0`` (open lake),
-                ``0.85-0.90`` (open river / reservoir), ``0.5-0.85``
-                (narrow channel with riparian canopy), ``0.3-0.5``
-                (heavily shaded backwater). Mirrors CE-QUAL-W2's
-                ``WSC(I)`` per-segment shelter coefficient (see
-                ``w2_4_unix.f90:480``). For per-cell shelter,
-                register ``wind_shelter_coefficient`` as an optional
-                forcing variable in the registry; the registry value
-                overrides this constructor scalar when present.
-            sediment_density: Sediment bulk density (kg/m^3). Fortran
-                default ``pb = 1600``; matches v1.
-            sediment_specific_heat: Sediment specific heat (J/kg/C).
-                Fortran default ``Cps = 1673``; matches v1.
-            air_diffusivity_ratio: Sensible-heat diffusivity ratio.
-            sediment_diffusivity: Sediment thermal diffusivity in
-                **m^2/day**. Default ``0.0432`` matches the Fortran
-                ``alphas`` default in
-                ``HEC-RAS-WQ/RAS-1D-WQ/Kinetics Libraries/Temperature*/Source files/modTemperature.f90``
-                and v1 ``clearwater_modules.tsm.constants.alphas``. The
-                ``flux_sediment`` formula divides by 86400 to convert to
-                W/m^2 internally; supplying an m^2/s value will produce a
-                86400x-too-small flux.
-            time_step: Substep length.
-            use_sediment_temperature: If False, all sediment heat exchange
-                is disabled (no flux, no sediment temperature evolution).
-                Matches the Fortran ``use_SedTemp`` flag.
-            evolve_sediment_temperature: If True (default), sediment
-                temperature evolves each substep per the Fortran formula
-                ``dTsed/dt = alphas / (0.5 * h2^2) * (T_water - T_sed)``.
-                The water-sediment heat exchange is energy-conservative
-                in this mode. If False, sediment temperature stays at
-                its registered (or hotstart-seeded) value forever — this
-                reproduces the v1/v2 Python ports' behavior, which is
-                **not** energy-conservative and biases sediment heat
-                damping under sustained warm or cold forcing. Has no
-                effect when ``use_sediment_temperature`` is False.
-            q_net_depth_ramp_ref: Reference depth (m) for the thin-water
-                flux ramp. The net flux is multiplied by
-                ``min(1, depth / q_net_depth_ramp_ref)``. Set to ``0.0``
-                to disable (legacy behavior).
-            q_net_depth_skip_threshold: Hard depth (m) below which the
-                temperature kinetics are skipped entirely (delta T = 0
-                on the kinetics side; the sediment-side delta is also
-                zeroed via ``ramp = 0`` for energy pair-cancellation).
-                Default ``0.0`` disables the skip and preserves
-                byte-identity with prior runs. A defensible non-zero
-                value is ``0.05`` m (5 cm), which sits below the linear
-                ramp's natural shutoff and below any cell where the
-                kinetics term is physically meaningful: at depth < 5 cm
-                the surface-area / volume ratio is large enough that
-                even moderate solar (200 W/m^2) drives multi-K/hr T
-                deltas before the dT/dt cap fires, and the cell will
-                typically dry-up within a substep or two so the
-                kinetics contribution is dominated by numerical
-                artifact. Generalisation of the linear depth ramp:
-                cells thinner than this threshold have transport-only
-                T evolution (T tracks neighbors via CWR's LHS), and
-                kinetics resume once the cell deepens. See
-                ``design/clearwater_modules_v3_thin_water_skip.md``
-                and the Corvallis-Santiam Sept 2008 investigation notes
-                for the underlying motivation.
-            dTdt_max_per_hour: Maximum |dT/dt| (K/hr). Per-substep delta T
-                is clipped to ``+/- dTdt_max_per_hour * dt_hours``. Set to
-                ``float("inf")`` to disable.
+                  Report 5, Edison Electric Institute, New York. Cited from
+                  the sources below.
+                * Chapra, S.C. (1997), *Surface Water-Quality Modeling*,
+                  McGraw-Hill, New York.
+                * Chapra, S.C., G.J. Pelletier, and H. Tao (2008), *QUAL2K:
+                  A Modeling Framework for Simulating River and Stream Water
+                  Quality, Version 2.11: Documentation and Users Manual*.
+                * Ryan, P.J., and D.R.F. Harleman (1973), *An Analytical and
+                  Experimental Study of Transient Cooling Pond Behavior*,
+                  Report 161, R.M. Parsons Laboratory, MIT.
+                * Thomann, R.V., and J.A. Mueller (1987), *Principles of
+                  Surface Water Quality Modeling and Control*,
+                  HarperCollins, New York.
+                * Martin, J.L., and S.C. McCutcheon (1999), *Hydrodynamics
+                  and Transport for Water Quality Modeling*, CRC Press,
+                  Boca Raton.
+            surface_z0: Roughness length of the water surface (m) in that
+                conversion.
+            wind_shelter: Factor applied to ``wind_speed`` for canopy or
+                topographic shelter (unitless); 1.0 is no shelter. A
+                registered ``wind_shelter_coefficient`` variable replaces
+                it, for example to give one value per cell.
+            q_net_depth_ramp_ref: Reference depth (m) of the thin-water
+                flux ramp: water shallower than this heats and cools as if it
+                had this depth. It is an optional stability measure with no
+                published source. ``0.0``, the default, disables it.
+            q_net_depth_skip_threshold: Depth (m) below which there is no
+                heat exchange with the air or the sediment. ``0.0``
+                disables it.
+            dTdt_max_per_hour: Largest rate of change of water temperature
+                (deg C/hour). It is an optional stability measure with no
+                published source. ``float("inf")``, the default, disables it.
+            use_richardson_stability: Multiply the latent and sensible heat
+                by the stability function of the bulk Richardson number
+                (True) or by 1 (False, the default). CE-QUAL-W2, which has
+                the same wind coefficients, has no stability function. The
+                option is ``Richardson_option`` of the Fortran
+                ``modTemperature.f90``, whose default is ``.true.``.
+                See :py:meth:`_stability_function`.
+            minimum_water_temperature: Lowest water temperature (deg C). The
+                default 0.0 is the freezing point of fresh water; saline
+                water needs a lower value. Colder water, from the heat budget
+                or from transport, is set to this value. ``None`` disables
+                the limit.
         """
-        # Wind-function parameters (Edinger, Brady & Geyer 1974). v3
-        # defaults are ``0.3 / 1.5 / 2.0`` per the constructor docstring;
-        # ``c = 2.0`` matches the CE-QUAL-W2 manual default and the
-        # QUAL2K Brady-Graves-Geyer default. Callers may override
-        # per-instance or via YAML at config time. See
-        # design/clearwater_modules_v3_tsm_wind_function_specification.md.
         self.wind_a = wind_a
         self.wind_b = wind_b
         self.wind_c = wind_c
-        # Wind input transforms: log-law height correction +
-        # wind-shelter scalar. Mirrors CE-QUAL-W2's
-        # ``WIND2(I) = WIND(JW) * WSC(I) * log_law`` pre-correction
-        # at ``w2_4_unix.f90:480``. The composition
-        # ``raw_wind * shelter * height_factor`` is applied in
-        # :py:meth:`wind_function` (and in the equilibrium-temperature
-        # Newton-Raphson iteration which also goes through that
-        # method). Default values (``input_height=2.0``,
-        # ``z0=0.001``, ``shelter=1.0``) make the transforms a no-op.
         self.wind_input_height = wind_input_height
+        self.wind_function_height = wind_function_height
         self.surface_z0 = surface_z0
         self.wind_shelter = wind_shelter
-        # Per-cell shelter cache populated in :py:meth:`run` if the
-        # registry has a ``wind_shelter_coefficient`` forcing variable;
-        # ``None`` means "fall back to the scalar ``self.wind_shelter``".
+        # Set by ``run`` when ``wind_shelter_coefficient`` is registered;
+        # None selects the scalar ``self.wind_shelter``.
         self._cached_shelter: ArrayLike | None = None
         self.sediment_density = sediment_density
         self.sediment_specific_heat = sediment_specific_heat
@@ -296,46 +414,38 @@ class Temperature(Process):
         self.q_net_depth_ramp_ref = q_net_depth_ramp_ref
         self.q_net_depth_skip_threshold = q_net_depth_skip_threshold
         self.dTdt_max_per_hour = dTdt_max_per_hour
+        self.use_richardson_stability = bool(use_richardson_stability)
+        self.minimum_water_temperature = minimum_water_temperature
+        # Heat (J in each cell) that the limit has withheld since the start of
+        # the run; 0.0 until it acts.
+        self.minimum_temperature_heat: ArrayLike = 0.0
+        self._minimum_temperature_warned = False
 
-        # M1 fix (review-findings 2026-05-04): validate stability params.
-        # ``q_net_depth_ramp_ref`` must be finite and >= 0 (0 disables the
-        # depth ramp). NaN, +inf, and negative values are rejected so a
-        # silent-disable cannot occur from a typo or bad config.
+        if minimum_water_temperature is not None and not np.isfinite(
+            minimum_water_temperature
+        ):
+            raise ValueError(
+                f"minimum_water_temperature must be finite (deg C), or None to "
+                f"disable it; got {minimum_water_temperature!r}"
+            )
+
         if not (np.isfinite(q_net_depth_ramp_ref) and q_net_depth_ramp_ref >= 0.0):
             raise ValueError(
                 f"q_net_depth_ramp_ref must be >= 0.0 and finite (set 0.0 to disable); "
                 f"got {q_net_depth_ramp_ref!r}"
             )
-        # Same predicate for ``q_net_depth_skip_threshold`` (added
-        # 2026-05-27 per Corvallis-Santiam Sept 2008 newly-wet-cell
-        # investigation): finite and >= 0; 0.0 (the default) disables the
-        # skip and preserves byte-identity with prior runs.
         if not (np.isfinite(q_net_depth_skip_threshold) and q_net_depth_skip_threshold >= 0.0):
             raise ValueError(
                 f"q_net_depth_skip_threshold must be >= 0.0 and finite (set 0.0 to disable); "
                 f"got {q_net_depth_skip_threshold!r}"
             )
-        # ``dTdt_max_per_hour`` must be strictly > 0. ``+inf`` is the
-        # documented disable value and passes ``> 0.0``. Zero would freeze
-        # the temperature field; negatives produce a constant-pegged
-        # field; NaN propagates everywhere. Reject all three.
-        # Note: ``np.isnan(+inf)`` is False, so the ``> 0.0`` predicate
-        # admits ``+inf`` and rejects NaN (NaN comparisons are False).
+        # ``> 0.0`` accepts +inf, which disables the cap, and rejects NaN.
         if not (dTdt_max_per_hour > 0.0):
             raise ValueError(
                 f"dTdt_max_per_hour must be > 0.0 (set float('inf') to disable); "
                 f"got {dTdt_max_per_hour!r}"
             )
 
-        # Validate ``wind_c`` against the literature reference family.
-        # CE-QUAL-W2's manual default is ``CFW = 2.0`` and the source
-        # supports ``CFW in {1.0, 2.0}`` (``heat-exchange.f90:78``
-        # comment "CFW not determined for other values of CFW"). v3
-        # defaults to ``2.0`` and warns outside ``{1.0, 2.0}``; values
-        # outside ``(0.0, 3.0]`` are physically indefensible and are
-        # rejected. ``c = 3.0`` is allowed at the upper bound for
-        # back-compat with explicit opt-ins from runs calibrated
-        # against the prior v3 default.
         if not (0.0 < wind_c <= 3.0):
             raise ValueError(
                 f"wind_c must be in (0.0, 3.0]; got {wind_c!r}"
@@ -356,15 +466,18 @@ class Temperature(Process):
                 stacklevel=2,
             )
 
-        # Validate ``wind_input_height`` and ``surface_z0``. The log-law
-        # correction ``log(2 / z0) / log(input_height / z0)`` requires
-        # both ``z0 > 0`` and ``input_height > z0`` (otherwise the
-        # logarithm denominators are non-positive or zero). Default
-        # ``input_height = 2.0`` makes the correction a no-op.
+        # The log-law factor ``log(function_height / z0) /
+        # log(input_height / z0)`` is finite and positive only for z0 below
+        # both heights.
         if not (np.isfinite(wind_input_height) and wind_input_height > 0.0):
             raise ValueError(
                 f"wind_input_height must be > 0.0 and finite (m); "
                 f"got {wind_input_height!r}"
+            )
+        if not (np.isfinite(wind_function_height) and wind_function_height > 0.0):
+            raise ValueError(
+                f"wind_function_height must be > 0.0 and finite (m); "
+                f"got {wind_function_height!r}"
             )
         if not (np.isfinite(surface_z0) and surface_z0 > 0.0):
             raise ValueError(
@@ -376,17 +489,17 @@ class Temperature(Process):
                 f"surface_z0 must be strictly less than wind_input_height; "
                 f"got z0 = {surface_z0!r}, input_height = "
                 f"{wind_input_height!r}. The log-law correction "
-                f"log(2/z0) / log(input_height/z0) requires z0 < "
-                f"input_height for both logarithms to be finite and "
+                f"log(function_height/z0) / log(input_height/z0) requires "
+                f"z0 < input_height for both logarithms to be finite and "
                 f"positive."
             )
+        if surface_z0 >= wind_function_height:
+            raise ValueError(
+                f"surface_z0 must be strictly less than wind_function_height; "
+                f"got z0 = {surface_z0!r}, wind_function_height = "
+                f"{wind_function_height!r}."
+            )
 
-        # Validate ``wind_shelter``. Must be > 0 (zero shuts off all
-        # wind-driven flux including the wind-independent ``a`` term
-        # via the ``wind_speed * shelter`` multiplication). Values >> 1
-        # are physically unusual but possible for funneled flow regimes
-        # so we warn rather than reject. CE-QUAL-W2 manual typical
-        # range: 0.3 (heavy shelter) to 1.0 (no shelter).
         if not (np.isfinite(wind_shelter) and wind_shelter > 0.0):
             raise ValueError(
                 f"wind_shelter must be > 0.0 and finite (set 1.0 for "
@@ -404,11 +517,9 @@ class Temperature(Process):
                 stacklevel=2,
             )
 
-        # v1's coupling protocol skipped step 1 and started kinetics on step
-        # 2. v2 reproduces that behavior so coupled TSM+Riverine runs match
-        # v1 outputs exactly. See v3 hotstart contract: when resuming from a
-        # saved dataset, ``from_hotstart`` flips this back to False so the
-        # next substep is processed normally.
+        # The state at the start time is the initial condition, so the first
+        # call to ``run`` changes nothing. ``Riverine`` does the same, which
+        # keeps heat exchange and transport on the same time levels.
         self.__skip_first_time_step = True
 
         Process.__init__(self, time_step)
@@ -418,36 +529,176 @@ class Temperature(Process):
     def from_config(config: dict, variable_registry: VariableRegistry) -> "Temperature":
         return Temperature(**config)
 
-    # ---------- v3 hotstart hooks ----------
+    # ---------- initialization ----------
+
+    def init_process(self, model: "Model", registry: VariableRegistry) -> None:
+        """Set up sediment temperature as a state with one value per cell.
+
+        The supplied ``sediment_temperature`` can be a constant, a time
+        series or an array on the mesh. None of these can carry a state that
+        changes in every cell, so the value at the start time is copied into
+        a new array that ``run`` updates. The supplied data are not changed.
+
+        With ``evolve_sediment_temperature=False`` or
+        ``use_sediment_temperature=False`` the supplied variable is left as
+        it is.
+
+        A host model can run this process with a registry that holds plain
+        arrays and has no ``get_variable``, and with a ``model`` that has no
+        ``start_time``. ``run`` then replaces the array of the registry at
+        each step, which already keeps one value per cell, so nothing is set
+        up here.
+        """
+        self.minimum_temperature_heat = 0.0
+        self._minimum_temperature_warned = False
+
+        if not (self.use_sediment_temperature and self.evolve_sediment_temperature):
+            return
+        needed = ("sediment_temperature", "sediment_thickness", "water_temperature")
+        if any(name not in registry for name in needed):
+            # ``Model`` reports inputs that have no provider.
+            return
+
+        start_time = getattr(model, "start_time", None)
+        try:
+            variable = registry.get_variable("sediment_temperature")
+        except (AttributeError, KeyError):
+            variable = None
+        if start_time is None or variable is None:
+            return
+
+        supplied = variable.get_data()
+        initial = registry.get_at_time("sediment_temperature", start_time)
+        water_temperature = registry.get_at_time("water_temperature", start_time)
+
+        time_dimension = variable.time_dimension
+        if time_dimension in getattr(supplied, "dims", ()):
+            changes = supplied != supplied.isel({time_dimension: 0})
+            if bool((changes & supplied.notnull()).any()):
+                warnings.warn(
+                    "sediment_temperature varies in time, but with "
+                    "evolve_sediment_temperature=True only its value at the "
+                    "start time is used, as the initial condition. Set "
+                    "evolve_sediment_temperature=False to prescribe the "
+                    "series.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        self._check_sediment_time_step(
+            registry.get_at_time("sediment_thickness", start_time)
+        )
+
+        if np.ndim(water_temperature) == 0:
+            state = FloatVariable(float(initial))
+        else:
+            values = np.broadcast_to(
+                np.asarray(initial, dtype=float), water_temperature.shape
+            ).copy()
+            state = DataArrayVariable(
+                xr.DataArray(
+                    values, dims=water_temperature.dims, name="sediment_temperature"
+                ),
+                time_dimension=None,
+                space_dimension=list(water_temperature.dims),
+            )
+        registry.register("sediment_temperature", state, overwrite=True)
+
+    def _check_sediment_time_step(self, sediment_thickness: ArrayLike) -> None:
+        """Raise if the time step is too long for the sediment layer.
+
+        The explicit update of sediment temperature has the time scale
+        ``tau = 0.5 * h2^2 / alphas``. For a step longer than ``tau`` the
+        sediment passes the water temperature it is relaxing toward, and for
+        a step longer than ``2 * tau`` the error grows without limit.
+        """
+        dt_days = self.time_step_seconds / 86400.0
+        thinnest_allowed = np.sqrt(2.0 * self.sediment_diffusivity * dt_days)
+        thickness = np.asarray(sediment_thickness, dtype=float)
+        too_thin = (thickness > 0.0) & (thickness < thinnest_allowed)
+        if np.any(too_thin):
+            thinnest = float(thickness[too_thin].min())
+            tau = 0.5 * thinnest**2 / self.sediment_diffusivity * 86400.0
+            raise ValueError(
+                f"sediment_thickness = {thinnest:.4g} m is too thin for the "
+                f"temperature time step of {self.time_step_seconds:g} s: the "
+                f"sediment temperature update is stable only up to "
+                f"0.5 * thickness^2 / sediment_diffusivity = {tau:.4g} s. Use "
+                f"a time step of at most {tau:.4g} s, a sediment_thickness of "
+                f"at least {thinnest_allowed:.4g} m, or "
+                f"evolve_sediment_temperature=False."
+            )
+
+    def inputs_to_check(self) -> tuple[str, ...]:
+        """None, because ``run`` checks the values of its inputs itself."""
+        return ()
+
+    def _check_inputs(
+        self, time: datetime, has_water: ArrayLike, inputs: dict[str, ArrayLike]
+    ) -> None:
+        """Raise if an input is missing or out of range in a cell with water.
+
+        A missing value would make the water temperature NaN for the rest of
+        the run, and ``Riverine`` would carry the NaN to other cells.
+        """
+        for name, value in inputs.items():
+            low, high, unit = self.__INPUT_LIMITS.get(
+                name, (-np.inf, np.inf, "")
+            )
+            valid = (value >= low) & (value <= high)  # False for NaN
+            if np.all(valid):
+                continue
+            bad = np.asarray(has_water & np.logical_not(valid))
+            if not bad.any():
+                continue
+
+            first = tuple(int(i) for i in np.argwhere(bad)[0])
+            values = np.asarray((xr.zeros_like(has_water, dtype=float) + value)
+                                if isinstance(has_water, xr.DataArray)
+                                else np.broadcast_to(value, bad.shape))
+            where = f" in {int(bad.sum())} of {int(np.sum(has_water))} cells with water"
+            if first:
+                where += f", first at index {first if len(first) > 1 else first[0]}"
+            if np.isnan(values[first]):
+                raise ValueError(
+                    f"Temperature: {name} is missing (NaN) at {time}{where}."
+                )
+            raise ValueError(
+                f"Temperature: {name} is {values[first]:g} at {time}{where}. "
+                f"It must be from {low:g} to {high:g} {unit}. Check the unit "
+                f"of the input."
+            )
+
+    # ---------- hotstart hooks ----------
 
     def to_hotstart(self) -> dict:
-        """Snapshot per-process substep state for a hotstart save.
+        """Snapshot process-internal state for a hotstart save.
 
         Returns the keys this process owns inside the hotstart dataset's
-        ``attrs`` mapping. Currently only ``__skip_first_time_step`` is
-        process-internal; all other state is in the registry.
+        ``attrs`` mapping. All other state is in the registry.
         """
         return {
             "temperature.skip_first_time_step": bool(self.__skip_first_time_step),
         }
 
     def from_hotstart(self, state: dict) -> None:
-        """Restore process-internal substep state from a hotstart save.
+        """Restore process-internal state from a hotstart save.
 
-        After a hotstart, the next substep is processed normally — the
-        v1-coupling ``__skip_first_time_step`` semantic only applies to
-        a fresh start. If the saved hotstart provides an explicit value,
-        we honor it; otherwise we default to ``False`` (don't skip).
+        ``Model`` does not run any process at the start time of a restart, so
+        the first call to ``run`` is a full step. A value saved in ``state``
+        is used when present; the default is to not skip.
         """
-        if "temperature.skip_first_time_step" in state:
-            self.__skip_first_time_step = bool(
-                state["temperature.skip_first_time_step"]
-            )
-        else:
-            self.__skip_first_time_step = False
+        self.__skip_first_time_step = bool(
+            state.get("temperature.skip_first_time_step", False)
+        )
 
     def run(self, time: datetime, registry: VariableRegistry) -> None:
-        """Run one TSM substep at ``time``, updating ``water_temperature``."""
+        """Run one TSM substep at ``time``, updating ``water_temperature``.
+
+        Raises:
+            ValueError: If an input is missing or outside its possible range
+                in a cell with water.
+        """
 
         if self.__skip_first_time_step:
             self.__skip_first_time_step = False
@@ -461,12 +712,8 @@ class Temperature(Process):
         air_temperature = registry.get_at_time("air_temperature", time)
         solar_flux = registry.get_at_time("solar_radiation", time)
         wind_speed = registry.get_at_time("wind_speed", time)
-        # Cache the per-cell wind-shelter forcing (if registered) so
-        # ``wind_function`` and the equilibrium-T Newton-Raphson loop
-        # see the same shelter value across a substep. ``None`` here
-        # signals to fall back to the constructor scalar
-        # ``self.wind_shelter`` -- this preserves back-compat for
-        # applications that don't register the optional forcing.
+        # Cached so that every wind-dependent term of this substep uses the
+        # same shelter value.
         if "wind_shelter_coefficient" in registry:
             self._cached_shelter = registry.get_at_time(
                 "wind_shelter_coefficient", time
@@ -481,16 +728,30 @@ class Temperature(Process):
         sediment_temperature = registry.get_at_time("sediment_temperature", time)
         sediment_thickness = registry.get_at_time("sediment_thickness", time)
 
-        # F2 fix (audit 2026-05-05): use the with-factors helper so we
-        # can apply the SAME depth-ramp factor and rate-cap clip ratio
-        # to the sediment-side delta below, preserving the per-cell
-        # water-sediment energy pair-cancellation invariant.
-        (
-            delta_water_temperature,
-            ramp_factor,
-            cap_clip_ratio,
-            components,
-        ) = self._temperature_change_with_factors(
+        # A cell with no water or no surface has no temperature change; the
+        # formula divides by zero there. ``Riverine`` shares the array, and one
+        # NaN in it can reach every cell through the transport solution. The
+        # boundary cells of the Riverine mesh have no surface area (NaN) and
+        # keep their boundary values.
+        has_water = (volume > 0.0) & (surface_area > 0.0)
+
+        inputs = {
+            "water_temperature": water_temperature,
+            "cloudiness": cloudiness,
+            "air_temperature": air_temperature,
+            "solar_radiation": solar_flux,
+            "wind_speed": wind_speed,
+            "atmospheric_pressure": atmospheric_pressure,
+            "atmospheric_vapor_pressure": atmospheric_vapor_pressure,
+        }
+        if self._cached_shelter is not None:
+            inputs["wind_shelter_coefficient"] = self._cached_shelter
+        if self.use_sediment_temperature:
+            inputs["sediment_temperature"] = sediment_temperature
+            inputs["sediment_thickness"] = sediment_thickness
+        self._check_inputs(time, has_water, inputs)
+
+        step = self._temperature_change_with_factors(
             water_temperature=water_temperature,
             surface_area=surface_area,
             volume=volume,
@@ -503,83 +764,47 @@ class Temperature(Process):
             atmospheric_pressure=atmospheric_pressure,
             atmospheric_vapor_pressure=atmospheric_vapor_pressure,
         )
+        new_temperature, step, withheld_flux = self._apply_minimum_temperature(
+            time,
+            step,
+            water_temperature=water_temperature,
+            has_water=has_water,
+            volume=volume,
+            surface_area=surface_area,
+        )
+        registry.set_at_time("water_temperature", time, new_temperature)
 
-        # m19 fix / C5 (review-findings 2026-05-04; gap-analysis row N8
-        # disposition "remove from process bodies"): the per-process
-        # ``xr.where(volume > 0, ...)`` guard previously applied here
-        # is now removed. ``Model.__apply_wet_mask`` is the single point
-        # of dry-cell handling at the orchestration layer; running both
-        # is dominated by the Model-level mask (per-process zeros the
-        # delta first, then the Model-level mask overwrites the result
-        # with NaN on dry cells), so the per-process branch is dead.
-        # Trade-off: a run without a configured wet-mask that has
-        # ``volume == 0`` cells will produce NaN/inf delta values
-        # (division by zero in ``temperature_change``). This is the
-        # documented behavior change between Phase 2 and Phase 3 and is
-        # acceptable because (a) a run without a wet-mask should have a
-        # uniformly wet mesh, and (b) a run with a wet-mask uses
-        # ``Model.__apply_wet_mask`` to overwrite dry cells with NaN as
-        # the design intent.
-        updated_water_temperature = water_temperature + delta_water_temperature
-
-        registry.set_at_time("water_temperature", time, updated_water_temperature)
-
-        # Sediment temperature evolution. The Fortran TSM
-        # (``HEC-RAS-WQ/RAS-1D-WQ/Kinetics Libraries/Temperature*/Source files/modTemperature.f90``)
-        # gates both ``q_sediment`` and ``dT_sed/dt`` on the same
-        # ``use_SedTemp`` flag, so the water-sediment exchange is
-        # energy-conservative. The earlier Python ports (v1, v2)
-        # dropped the dT_sed/dt update, breaking energy conservation
-        # between the water and sediment heat reservoirs. v3 restores
-        # the Fortran behavior; ``evolve_sediment_temperature=False``
-        # is available for backward-compat against tests that depend
-        # on a static sediment forcing.
+        # The sediment exchanges heat with the mean water temperature of the
+        # step, and its change has the same factors as that of the water, so
+        # the heat one side loses is the heat the other side gains.
         if self.use_sediment_temperature and self.evolve_sediment_temperature:
-            delta_sediment_temperature = self.sediment_temperature_change(
-                water_temperature=water_temperature,
-                sediment_temperature=sediment_temperature,
-                sediment_thickness=sediment_thickness,
-            )
-            # F2 fix (audit 2026-05-05): apply the SAME depth-ramp
-            # factor and rate-cap clip ratio used on the water-side
-            # delta. Without this, the water side absorbs only
-            # ``q_sediment * ramp * clip_ratio`` of energy per substep
-            # while the sediment side loses an unattenuated
-            # ``q_sediment * dt`` worth of energy, breaking the
-            # per-cell water-sediment cancellation invariant by a
-            # factor of ``(1 - ramp * clip_ratio)``. Symmetric scaling
-            # restores per-substep ``dE_water + dE_sediment = 0``
-            # (verified in Phase R-3 +
-            # ``test_water_sediment_energy_conservation_per_substep``;
-            # the guarded-path extension is in
-            # ``test_water_sediment_energy_conservation_under_ramp``
-            # and ``..._under_cap``). Default values
-            # ``q_net_depth_ramp_ref = 0.3 m`` and
-            # ``dTdt_max_per_hour = 5 K/hr`` make ``ramp = 1.0`` and
-            # ``clip_ratio = 1.0`` for typical deep cells, so the
-            # multiplication is a no-op outside the guard regions.
+            self._check_sediment_time_step(sediment_thickness)
             delta_sediment_temperature = (
-                delta_sediment_temperature * ramp_factor * cap_clip_ratio
-            )
-            # m19 fix / C5 (review-findings 2026-05-04; gap-analysis row
-            # N8 disposition "remove from process bodies"): the
-            # per-process ``xr.where(volume > 0, ...)`` guard previously
-            # applied here is now removed in favor of the orchestration
-            # layer's ``Model.__apply_wet_mask``. See the matching
-            # comment above the water-temperature branch for the full
-            # rationale and trade-off.
-            updated_sediment_temperature = (
-                sediment_temperature + delta_sediment_temperature
+                self.sediment_temperature_change(
+                    water_temperature=water_temperature + step.mean_change,
+                    sediment_temperature=sediment_temperature,
+                    sediment_thickness=sediment_thickness,
+                )
+                * step.ramp
+                * step.clip_ratio
             )
             registry.set_at_time(
-                "sediment_temperature", time, updated_sediment_temperature
+                "sediment_temperature",
+                time,
+                sediment_temperature
+                + xr.where(has_water, delta_sediment_temperature, 0.0),
             )
 
-        # Per-component flux diagnostics (audit 2026-05-05 open
-        # question 3). Cache on the process instance for sibling
-        # consumers, and write to the registry for any of these names
-        # the user has pre-registered. Matching N2.run's "only written
-        # when the registry knows the variable" pattern.
+        # Flux diagnostics (W/m2), means over the step: kept on the process
+        # for other processes, and written to the registry for the names the
+        # user has registered. ``q_net`` is the flux that changed the water
+        # temperature, after the depth ramp, the thin-water skip, the rate cap
+        # and the lowest temperature. The components are the values before
+        # them.
+        components = dict(step.components)
+        components["q_net"] = withheld_flux + xr.where(
+            has_water, components["q_net"] * step.ramp * step.clip_ratio, 0.0
+        )
         self.q_sensible = components["q_sensible"]
         self.q_latent = components["q_latent"]
         self.q_longwave_up = components["q_longwave_up"]
@@ -601,11 +826,17 @@ class Temperature(Process):
                     diagnostic_name, time, components[diagnostic_name]
                 )
 
-        # Equilibrium-temperature diagnostic (audit 2026-05-05 open
-        # question 2). Computed only when the user has pre-registered
-        # ``equilibrium_temperature`` in the registry, so the
-        # Newton-Raphson cost stays off the hot path otherwise. Cached
-        # on the process when computed.
+        if "minimum_temperature_heat" in registry:
+            registry.set_at_time(
+                "minimum_temperature_heat",
+                time,
+                xr.zeros_like(new_temperature) + self.minimum_temperature_heat
+                if isinstance(new_temperature, xr.DataArray)
+                else self.minimum_temperature_heat,
+            )
+
+        # Computed only when registered, because the iteration costs several
+        # flux evaluations.
         if "equilibrium_temperature" in registry:
             self.equilibrium_temperature_c = self.equilibrium_temperature(
                 cloudiness=cloudiness,
@@ -621,29 +852,96 @@ class Temperature(Process):
                 "equilibrium_temperature", time, self.equilibrium_temperature_c
             )
 
+    def _apply_minimum_temperature(
+        self,
+        time: datetime,
+        step: _HeatStep,
+        water_temperature: ArrayLike,
+        has_water: ArrayLike,
+        volume: ArrayLike,
+        surface_area: ArrayLike,
+    ) -> tuple[ArrayLike, _HeatStep, ArrayLike]:
+        """Apply ``step``, and set water that it leaves colder than
+        ``minimum_water_temperature`` to that value.
+
+        The mean water temperature of the step is then not below the limit
+        either, so the fluxes, and the sediment, are those of water at the
+        limit and not of water that cooled past it. The heat that holds the
+        water at the limit is added to ``minimum_temperature_heat`` (J in each
+        cell). The first time the limit acts in a run, a warning is given.
+
+        Returns:
+            The water temperature (deg C), the step with the fluxes for that
+            temperature, and the heat as a flux over the step (W/m2).
+        """
+        new_temperature = water_temperature + xr.where(has_water, step.change, 0.0)
+        lowest = self.minimum_water_temperature
+        if lowest is None:
+            return new_temperature, step, 0.0
+        too_cold = has_water & (new_temperature < lowest)
+        if not np.any(too_cold):
+            return new_temperature, step, 0.0
+
+        mean_change = xr.where(
+            too_cold & (step.slopes["q_net"] < 0.0),
+            np.maximum(step.mean_change, lowest - water_temperature),
+            step.mean_change,
+        )
+        extra = mean_change - step.mean_change
+        step = step._replace(
+            components={
+                name: flux + step.slopes.get(name, 0.0) * extra
+                for name, flux in step.components.items()
+            },
+            mean_change=mean_change,
+        )
+
+        # Flux that takes the water to the limit, less the flux of the budget.
+        needed = (
+            (lowest - water_temperature)
+            * volume
+            * self.water_density(water_temperature)
+            * self.water_specific_heat(water_temperature)
+            / xr.where(too_cold, surface_area, 1.0)
+            / self.time_step_seconds
+        )
+        flux = xr.where(
+            too_cold,
+            needed - step.components["q_net"] * step.ramp * step.clip_ratio,
+            0.0,
+        )
+        heat = xr.where(
+            too_cold, flux * surface_area * self.time_step_seconds, 0.0
+        )
+        self.minimum_temperature_heat = self.minimum_temperature_heat + heat
+        if not self._minimum_temperature_warned:
+            self._minimum_temperature_warned = True
+            warnings.warn(
+                f"Temperature: the water reached minimum_water_temperature "
+                f"({lowest:g} deg C) at {time} in {int(np.sum(too_cold))} "
+                f"cell(s) and is held there. Ice is not simulated. The heat "
+                f"withheld is in minimum_temperature_heat (J). This warning is "
+                f"given once per run.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return xr.where(too_cold, lowest, new_temperature), step, flux
+
     # ---------- Energy-balance fluxes ----------
     #
-    # Sign convention (audit 2026-05-05 finding F-sign-convention; v1 +
-    # Fortran-A + Fortran-B agreement). All flux methods return
-    # **magnitudes** (or signed-by-temperature-gradient values for
-    # ``flux_sensible`` and ``flux_sediment``). Signs are applied in
-    # ``flux_net`` at composition time::
+    # Sign convention, as in v1 ``tsm/processes.py:q_net`` and the Fortran
+    # ``modTemperature.f90``: the flux methods return magnitudes, or values
+    # signed by the temperature difference for ``flux_sensible`` and
+    # ``flux_sediment``. The signs are applied when the terms are added::
     #
     #     q_net = (
-    #           q_sensible            # +/- by (T_air - T_water)
-    #         + q_solar               # always positive (input)
-    #         + q_sediment            # +/- by (T_sed - T_water)
-    #         + q_atmospheric_LW      # always positive (incoming)
-    #         - q_upwelling_LW        # always positive (outgoing)
-    #         - q_latent              # always positive (evaporative)
+    #           q_sensible            # sign of (T_air - T_water)
+    #         + q_solar
+    #         + q_sediment            # sign of (T_sed - T_water)
+    #         + q_atmospheric_LW
+    #         - q_upwelling_LW
+    #         - q_latent              # positive for evaporation
     #     )
-    #
-    # This matches v1 ``tsm/processes.py:q_net`` and Fortran-A
-    # ``modTemperature.f90:257`` exactly. **Do not pre-negate inside
-    # any flux method** — it makes the composition asymmetric and
-    # breaks the audit invariant. (Pre-2026-05-05, ``flux_upwelling_longwave``
-    # and ``flux_latent_heat`` were pre-negated; refactored to
-    # magnitudes-only as part of audit finding F-sign-convention.)
 
     def flux_upwelling_longwave(self, water_temperature: ArrayLike) -> xr.DataArray:
         """Upwelling longwave flux **magnitude** (W/m^2).
@@ -670,13 +968,6 @@ class Temperature(Process):
         and the Stefan-Boltzmann radiation law. The temperature
         dependence of emissivity is already captured by the polynomial
         in ``T_K``.
-
-        m2 fix (review-findings 2026-05-04): the prior docstring
-        attributed the ``9.37e-6 * T_K^2`` form to "Brunt" and the
-        cloud correction to "Kiehl", which is incorrect. Brunt's form
-        is ``epsilon = a + b * sqrt(e_a)`` (vapor-pressure dependent,
-        not ``T_K^2``); the ``T_K^2`` form is Swinbank's, and the
-        ``(1 + 0.17 * C^2)`` cloud correction is Bolz's.
         """
         air_temperature_kelvin = conversions.celsius_to_kelvin(air_temperature)
         # Swinbank (1963) air-emissivity polynomial:
@@ -701,7 +992,7 @@ class Temperature(Process):
         """Latent heat flux **magnitude** (W/m^2).
 
         Returns a positive value when ``e_sat > e_air`` (the typical
-        evaporative regime — water evaporates and the latent heat
+        evaporative regime: water evaporates and the latent heat
         leaves with it). Subtract in ``flux_net``. May be negative if
         ``e_sat < e_air`` (condensation onto the surface, an energy
         gain), in which case subtracting a negative still yields the
@@ -748,31 +1039,17 @@ class Temperature(Process):
 
         The factor ``/ 0.5`` represents the sediment active-layer
         half-thickness convention: heat is exchanged across the upper
-        half of ``sediment_thickness``. Matches v1's
+        half of ``sediment_thickness``. Matches v1
         ``tsm/processes.py:q_sediment``. The ``/ 86400`` converts
-        ``sediment_diffusivity`` from its declared units of m^2/day to
-        m^2/s so the resulting flux is in W/m^2 = J/(m^2 s). (Audit
-        2026-05-05 corrected the prior wording, which mis-stated the
-        input units as m^2/s.)
+        ``sediment_diffusivity`` from m2/day to m2/s.
         """
         if not self.use_sediment_temperature:
-            # m6 fix (review-findings 2026-05-04): return a same-shape
-            # zero-array rather than the Python scalar ``0.0`` so
-            # downstream ``flux_net`` arithmetic preserves a consistent
-            # dtype and dask-graph structure across enable/disable
-            # configurations. ``xr.zeros_like`` is used for ``DataArray``
-            # inputs (the production code path); scalar/ndarray inputs
-            # (used in v1-port unit tests) fall back to ``np.zeros_like``
-            # so this method remains type-stable on both surfaces.
+            # An array of zeros, not the scalar 0.0, keeps the shape and
+            # dtype of the net flux the same as with sediment exchange on.
             if isinstance(water_temperature, xr.DataArray):
                 return xr.zeros_like(water_temperature)
             return np.zeros_like(water_temperature)
-        # M2 fix (review-findings 2026-05-04): degenerate-layer guard.
-        # ``sediment_thickness == 0`` (missing data, hotstart artifact)
-        # or ``< 0`` (transport-coupling bug) would produce inf/NaN here
-        # and poison ``water_temperature`` on every wet cell that depends
-        # on this flux. Replace the divisor with 1.0 to keep the
-        # expression finite, then return 0.0 for the degenerate cells.
+        # No exchange where there is no sediment layer (thickness <= 0).
         safe_thickness = xr.where(
             sediment_thickness > 0.0, sediment_thickness, 1.0
         )
@@ -801,27 +1078,15 @@ class Temperature(Process):
     ) -> dict:
         """Return all per-component fluxes plus the net (W/m^2).
 
-        Audit 2026-05-05 open question 3 resolution. Returns a dict
-        with the seven Fortran-A pathway outputs (matching
-        ``modTemperature.f90`` ``q_*`` variables, the
-        ``TempPathwayOutput`` set):
+        Returns a dict with the ``q_*`` terms of the Fortran
+        ``modTemperature.f90``:
 
         * ``q_sensible``: sensible heat flux, signed by
           ``T_air - T_water`` (positive = air heats water).
-        * ``q_latent``: latent heat flux returned as a **signed
-          subtraction term**, NOT a positive magnitude. Phase H-10
-          (2026-05-21) docstring clarification: in the evaporative
-          regime (``e_sat > e_air``) the value is positive and
-          subtracting it in ``q_net`` cools the water; in the
-          condensation regime (``e_sat < e_air``) the value is
-          negative and subtracting it (`-(-x) = +x`) correctly adds
-          the latent heat of condensation back to the column. Sign
-          convention preserved across both regimes; downstream
-          consumers doing an offline mass-balance closure should use
-          the *subtraction-term* form ``q_net = ... - q_latent``,
-          not ``q_net = ... + |q_latent|``. Previously documented as
-          "magnitude", which invited bugs in calibration plotters
-          that took ``abs(q_latent)``.
+        * ``q_latent``: latent heat flux, positive for evaporation
+          (``e_sat > e_air``) and negative for condensation. It is
+          subtracted in ``q_net`` in both cases; do not take its absolute
+          value.
         * ``q_longwave_up``: upwelling longwave **magnitude**.
           Subtracted in ``q_net``.
         * ``q_longwave_down``: downwelling atmospheric longwave
@@ -839,6 +1104,11 @@ class Temperature(Process):
         ``Temperature.run`` substep (``self.q_sensible``,
         ``self.q_latent``, etc.) and are written to the registry by
         ``run`` for any of these names that the user has pre-registered.
+        This method returns the fluxes at ``water_temperature``. ``run`` saves
+        their means over the step. It saves ``q_net`` after the depth ramp, the
+        thin-water skip, the rate cap and the lowest temperature, so
+        ``q_net * area * dt`` is the heat that the water gained. It is the sum
+        of the components only where none of the four acted.
         """
         mixing_ratio_air = self.mixing_ratio_air(
             atmospheric_vapor_pressure, atmospheric_pressure
@@ -848,7 +1118,7 @@ class Temperature(Process):
         )
         density_air_sat = self.density_air_sat(water_temperature, atmospheric_pressure)
 
-        _, richardson_function = self.richardson_number(
+        richardson_function = self._stability_function(
             wind_speed,
             density_air_sat=density_air_sat,
             density_air=density_air,
@@ -868,11 +1138,6 @@ class Temperature(Process):
         )
         longwave_down = self.flux_atmospheric_longwave(air_temperature, cloudiness)
         longwave_up = self.flux_upwelling_longwave(water_temperature)
-        # Audit 2026-05-05 finding F-sign-convention: signs applied
-        # here (composition-time) per the magnitudes-only convention
-        # documented at the top of the energy-balance section. Matches
-        # v1 ``tsm/processes.py:q_net`` and Fortran-A
-        # ``modTemperature.f90:257``.
         net = (
             sensible + solar_flux + sediment + longwave_down - longwave_up - latent
         )
@@ -898,11 +1163,9 @@ class Temperature(Process):
         sediment_temperature: ArrayLike,
         sediment_thickness: ArrayLike,
     ) -> ArrayLike:
-        """Net heat flux (W/m^2). Backward-compat thin wrapper.
+        """Net heat flux (W/m^2).
 
-        Returns the ``q_net`` value of :py:meth:`flux_components`. New
-        code wanting per-component diagnostics should call
-        ``flux_components`` directly.
+        Returns the ``q_net`` value of :py:meth:`flux_components`.
         """
         components = self.flux_components(
             water_temperature=water_temperature,
@@ -916,6 +1179,149 @@ class Temperature(Process):
             sediment_thickness=sediment_thickness,
         )
         return components["q_net"]
+
+    def _net_flux_slope(
+        self,
+        water_temperature: ArrayLike,
+        wind_function: ArrayLike,
+        atmospheric_pressure: ArrayLike,
+        sediment_thickness: ArrayLike,
+    ) -> ArrayLike:
+        """Derivative of the net heat flux with respect to the water
+        temperature (W/m2/deg C), for the iteration of
+        :py:meth:`equilibrium_temperature`; negative.
+
+        :py:meth:`_flux_slopes` has the complete derivative. Here, as in the
+        Fortran ``modTemperature.f90``, the latent heat of vaporization, the
+        water density and the wind function are treated as constant.
+        """
+        kelvin = conversions.celsius_to_kelvin(water_temperature)
+        density_water = self.water_density(water_temperature)
+        d_upwelling_dT = (
+            4.0
+            * constants.EMISSIVITY_WATER
+            * constants.STEFAN_BOLTZMANN
+            * kelvin**3
+        )
+        d_sensible_dT = (
+            -self.air_diffusivity_ratio
+            * constants.AIR_SPECIFIC_HEAT
+            * density_water
+            * wind_function
+        )
+        d_esat_dT = self._saturation_vapor_pressure_slope(water_temperature)
+        d_latent_dT = (
+            (0.622 / atmospheric_pressure)
+            * self.latent_heat_vaporization(water_temperature)
+            * density_water
+            * wind_function
+            * d_esat_dT
+        )
+        d_sediment_dT = self._sediment_flux_slope(sediment_thickness)
+        return -d_upwelling_dT - d_latent_dT + d_sensible_dT + d_sediment_dT
+
+    def _sediment_flux_slope(self, sediment_thickness: ArrayLike) -> ArrayLike:
+        """Derivative of ``flux_sediment`` with respect to the water
+        temperature (W/m2/deg C); zero or negative."""
+        if not self.use_sediment_temperature:
+            return 0.0
+        safe_thickness = xr.where(
+            sediment_thickness > 0.0, sediment_thickness, 1.0
+        )
+        return xr.where(
+            sediment_thickness > 0.0,
+            -(
+                self.sediment_density
+                * self.sediment_specific_heat
+                * self.sediment_diffusivity
+                / 0.5
+                / safe_thickness
+                / 86400.0
+            ),
+            0.0,
+        )
+
+    def _flux_slopes(
+        self,
+        water_temperature: ArrayLike,
+        air_temperature: ArrayLike,
+        wind_speed: ArrayLike,
+        atmospheric_pressure: ArrayLike,
+        atmospheric_vapor_pressure: ArrayLike,
+        sediment_thickness: ArrayLike,
+    ) -> dict:
+        """Derivatives of the fluxes of :py:meth:`flux_components` with
+        respect to the water temperature (W/m2/deg C), by name.
+
+        These are the analytic derivatives of the formulas of this class. They
+        include the change of the vapor pressure, the latent heat of
+        vaporization, the water density and, with
+        ``use_richardson_stability``, the stability function. Solar radiation
+        and the longwave radiation of the atmosphere do not depend on the
+        water temperature and are not listed. ``-slopes["q_net"]`` is the heat
+        exchange coefficient ``K`` of the class docstring.
+        """
+        density_air = self.density_air(
+            atmospheric_pressure,
+            air_temperature,
+            self.mixing_ratio_air(atmospheric_vapor_pressure, atmospheric_pressure),
+        )
+        stability, stability_slope = self._stability_function_and_slope(
+            wind_speed, water_temperature, atmospheric_pressure, density_air
+        )
+        # The wind function is proportional to the stability function.
+        wind = self.wind_function(wind_speed, stability)
+        wind_slope = self.wind_function(wind_speed, stability_slope)
+
+        density = self.water_density(water_temperature)
+        density_slope = self._water_density_slope(water_temperature)
+        vaporization = self.latent_heat_vaporization(water_temperature)
+
+        longwave_up = (
+            4.0
+            * constants.EMISSIVITY_WATER
+            * constants.STEFAN_BOLTZMANN
+            * conversions.celsius_to_kelvin(water_temperature) ** 3
+        )
+        # Product rule for density * wind function * temperature difference.
+        sensible = (
+            self.air_diffusivity_ratio
+            * constants.AIR_SPECIFIC_HEAT
+            * (
+                (density_slope * wind + density * wind_slope)
+                * (air_temperature - water_temperature)
+                - density * wind
+            )
+        )
+        # Product rule for latent heat of vaporization * density * wind
+        # function * vapor pressure difference.
+        latent = (
+            0.622
+            / atmospheric_pressure
+            * (
+                (
+                    self._LATENT_HEAT_SLOPE * density * wind
+                    + vaporization * density_slope * wind
+                    + vaporization * density * wind_slope
+                )
+                * (
+                    self.saturation_vapor_pressure(water_temperature)
+                    - atmospheric_vapor_pressure
+                )
+                + vaporization
+                * density
+                * wind
+                * self._saturation_vapor_pressure_slope(water_temperature)
+            )
+        )
+        sediment = self._sediment_flux_slope(sediment_thickness)
+        return {
+            "q_sensible": sensible,
+            "q_latent": latent,
+            "q_longwave_up": longwave_up,
+            "q_sediment": sediment,
+            "q_net": sensible - latent - longwave_up + sediment,
+        }
 
     # ---------- Equilibrium temperature (diagnostic) ----------
 
@@ -938,19 +1344,18 @@ class Temperature(Process):
         Newton-Raphson root-finding for ``q_net(T_eq) = 0``: the
         water temperature at which the surface net heat flux vanishes
         under the current meteorological forcing and sediment state.
-        Diagnostic only — does not affect the model state.
+        Diagnostic only; it does not affect the model state.
 
-        Mirrors Fortran-A
-        ``modTemperature.f90:209-263``: starts from ``T_eq = T_air``
-        and iterates ``T_eq_next = T_eq - q_net / dq_net/dT`` for up
-        to ``max_iterations`` iterations or until the per-iteration
-        change satisfies ``|T_eq_next - T_eq| < tolerance_kelvin`` for
-        every cell. Per-iteration cost is one full flux evaluation
-        plus four analytic derivative evaluations
-        (``dq_longwave_up/dT``, ``dq_latent/dT``, ``dq_sensible/dT``,
-        ``dq_sediment/dT``). At default ``max_iterations = 10`` the
-        loop converges to machine precision for any realistic forcing
-        from the air-temperature initial guess.
+        Follows the Fortran ``modTemperature.f90``: starts from
+        ``T_eq = T_air`` and iterates ``T_eq_next = T_eq - q_net /
+        (dq_net/dT)`` for up to ``max_iterations`` iterations, or until
+        every cell changes by less than ``tolerance_kelvin``.
+
+        The iteration does not always converge. The derivative leaves out
+        the change of the stability function with temperature, and that
+        function has a step at a Richardson number of +/-0.01, so the
+        iterates can alternate. Cells that have not converged are finished
+        by bisection between -50 and 100 deg C.
 
         Args:
             cloudiness, air_temperature, solar_flux, wind_speed,
@@ -961,22 +1366,17 @@ class Temperature(Process):
                 a constant in the equilibrium balance (independent of
                 ``T_eq``).
             max_iterations: Newton-Raphson iteration cap. Default 10
-                matches Fortran-A.
+                matches the Fortran.
             tolerance_kelvin: Per-cell convergence threshold on the
-                iterate change. Default 0.01 K matches Fortran-A.
+                iterate change. Default 0.01 K matches the Fortran.
 
         Returns:
             Equilibrium temperature in deg C, same shape as the
-            forcing inputs.
-
-        Audit 2026-05-05 open question 2 resolution.
+            forcing inputs. NaN where the net flux does not change sign
+            between -50 and 100 deg C, with a ``RuntimeWarning``.
         """
-        # Initial guess: T_eq = T_air. Copy when array-like so we
-        # don't mutate the input registry slice on the first
-        # assignment; coerce to a Python float only for true scalar
-        # inputs. Earlier the ``else`` branch unconditionally called
-        # ``float()``, which crashed on multi-element ``np.ndarray``
-        # forcings (Gemini review 2026-05-05, finding 1).
+        # Initial guess: T_eq = T_air. Copied so the registry array is not
+        # changed.
         if isinstance(air_temperature, xr.DataArray):
             teq_c = air_temperature.copy()
         elif isinstance(air_temperature, np.ndarray):
@@ -984,10 +1384,7 @@ class Temperature(Process):
         else:
             teq_c = float(air_temperature)
 
-        # Pre-compute air-side quantities that do NOT depend on T_eq.
-        # density_air uses air_temperature, so it is constant across
-        # iterations. We keep mixing_ratio_air and density_air outside
-        # the loop.
+        # Air-side quantities do not depend on T_eq.
         mixing_ratio_air = self.mixing_ratio_air(
             atmospheric_vapor_pressure, atmospheric_pressure
         )
@@ -998,6 +1395,7 @@ class Temperature(Process):
             air_temperature, cloudiness
         )
 
+        change = np.inf
         for _ in range(max_iterations):
             teq_k = conversions.celsius_to_kelvin(teq_c)
             density_water = self.water_density(teq_c)
@@ -1006,7 +1404,7 @@ class Temperature(Process):
             # Sat-air density and Richardson are recomputed each
             # iteration because they depend on teq_c.
             density_air_sat = self.density_air_sat(teq_c, atmospheric_pressure)
-            _, ri_function = self.richardson_number(
+            ri_function = self._stability_function(
                 wind_speed,
                 density_air_sat=density_air_sat,
                 density_air=density_air,
@@ -1046,119 +1444,71 @@ class Temperature(Process):
                 - latent
             )
 
-            # Analytic derivatives w.r.t. T_eq_K. Mirrors Fortran-A
-            # ``modTemperature.f90:225-249``. Approximations matching
-            # Fortran: ``Lv`` and ``density_water`` are taken as
-            # weakly T-dependent and their T-derivatives are dropped
-            # in ``d_latent_dT`` and ``d_sensible_dT``.
-            d_upwelling_dT = (
-                4.0
-                * constants.EMISSIVITY_WATER
-                * constants.STEFAN_BOLTZMANN
-                * teq_k**3
-            )
-            d_sensible_dT = (
-                -self.air_diffusivity_ratio
-                * constants.AIR_SPECIFIC_HEAT
-                * density_water
-                * wind_fn
-            )
-            # de_sat/dT_K — derivative of the Brutsaert polynomial.
-            d_esat_dT = (
-                self.__A1
-                + 2.0 * self.__A2 * teq_k
-                + 3.0 * self.__A3 * teq_k**2
-                + 4.0 * self.__A4 * teq_k**3
-                + 5.0 * self.__A5 * teq_k**4
-                + 6.0 * self.__A6 * teq_k**5
-            )
-            # Use ``wind_function`` (which applies the same shelter +
-            # log-law transforms as the latent-heat flux itself) so
-            # the derivative stays consistent with f(W) inside this
-            # Newton-Raphson loop. ``wind_function`` returns
-            # ``Ri * (a + b * effective_W^c) / 1e6`` so we get the
-            # ri_function multiplication folded in here.
-            d_latent_dT = (
-                (0.622 / atmospheric_pressure)
-                * lv
-                * density_water
-                * self.wind_function(wind_speed, ri_function)
-                * d_esat_dT
-            )
-            # Sediment derivative gated on use_sediment_temperature so
-            # disabled sediment runs see d_sediment/dT = 0 (matches
-            # Fortran's ``if (use_SedTemp)`` branch).
-            if self.use_sediment_temperature:
-                safe_thickness = xr.where(
-                    sediment_thickness > 0.0, sediment_thickness, 1.0
-                )
-                d_sediment_dT_active = -(
-                    self.sediment_density
-                    * self.sediment_specific_heat
-                    * self.sediment_diffusivity
-                    / 0.5
-                    / safe_thickness
-                    / 86400.0
-                )
-                d_sediment_dT = xr.where(
-                    sediment_thickness > 0.0, d_sediment_dT_active, 0.0
-                )
-            else:
-                d_sediment_dT = 0.0
-
-            d_qnet_dT = (
-                -d_upwelling_dT
-                - d_latent_dT
-                + d_sensible_dT
-                + d_sediment_dT
+            d_qnet_dT = self._net_flux_slope(
+                teq_c, wind_fn, atmospheric_pressure, sediment_thickness
             )
 
             teq_next = teq_c - qnet / d_qnet_dT
-            # Vectorized convergence check: stop when every finite
-            # cell is within tolerance. Fortran-A's loop uses the
-            # same test at the abs-of-difference level. NaN cells
-            # (dry cells, missing meteorology) are masked out of the
-            # check so they don't block early exit -- ``NaN < tol``
-            # evaluates to False, which would otherwise force the
-            # loop to run ``max_iterations`` times even when every
-            # finite cell has already converged (Gemini review
-            # 2026-05-05, finding 3).
-            if isinstance(teq_next, xr.DataArray):
-                diff = np.abs(teq_next.values - np.asarray(teq_c))
-            else:
-                diff = np.abs(
-                    np.asarray(teq_next) - np.asarray(teq_c)
-                )
-            valid = ~np.isnan(diff)
-            if not np.any(valid):
-                converged = True
-            else:
-                converged = bool(np.max(diff[valid]) < tolerance_kelvin)
+            # NaN cells (dry cells, missing meteorology) compare False and
+            # do not hold up the exit.
+            change = np.abs(np.asarray(teq_next) - np.asarray(teq_c))
             teq_c = teq_next
-            if converged:
+            if not np.any(change >= tolerance_kelvin):
                 break
 
+        not_converged = change >= tolerance_kelvin
+        if np.any(not_converged):
+            bisected = self._bisect_equilibrium_temperature(
+                tolerance_kelvin,
+                cloudiness=cloudiness,
+                air_temperature=air_temperature,
+                solar_flux=solar_flux,
+                wind_speed=wind_speed,
+                atmospheric_pressure=atmospheric_pressure,
+                atmospheric_vapor_pressure=atmospheric_vapor_pressure,
+                sediment_temperature=sediment_temperature,
+                sediment_thickness=sediment_thickness,
+            )
+            teq_c = xr.where(not_converged, bisected, teq_c)
+            no_root = int(np.sum(not_converged & np.isnan(np.asarray(bisected))))
+            if no_root:
+                warnings.warn(
+                    f"No equilibrium temperature between -50 and 100 deg C in "
+                    f"{no_root} cell(s); NaN is returned there.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
         return teq_c
+
+    def _bisect_equilibrium_temperature(
+        self, tolerance_kelvin: float, **forcing: ArrayLike
+    ) -> ArrayLike:
+        """Water temperature (deg C) at which ``flux_net`` changes sign.
+
+        The net flux is positive in cold water and negative in warm water, so
+        the temperature between them is found also where the net flux jumps
+        over zero.
+        """
+        low = 0.0 * forcing["air_temperature"] - 50.0
+        high = low + 150.0
+        has_root = (self.flux_net(water_temperature=low, **forcing) > 0.0) & (
+            self.flux_net(water_temperature=high, **forcing) < 0.0
+        )
+        for _ in range(int(np.ceil(np.log2(150.0 / tolerance_kelvin)))):
+            middle = 0.5 * (low + high)
+            too_cold = self.flux_net(water_temperature=middle, **forcing) > 0.0
+            low = xr.where(too_cold, middle, low)
+            high = xr.where(too_cold, high, middle)
+        return xr.where(has_root, 0.5 * (low + high), np.nan)
 
     # ---------- Thermodynamic state functions ----------
 
     def water_specific_heat(self, temperature: ArrayLike) -> ArrayLike:
         """Specific heat of water (J/kg/K) as a function of T (Celsius).
 
-        m4 fix (review-findings 2026-05-04): ``np.select`` evaluates
-        every comparison against NaN as False and would silently return
-        the ``default=4178.0`` value, masking missing-data defects.
-        Wrap the result with ``xr.where`` on ``np.isnan(temperature)``
-        so NaN propagates rather than being replaced by a finite value.
-
-        Note (Gemini review 2026-05-05, finding 4): ``np.select`` has
-        no dask dispatch via xarray's ufunc registry. If ``temperature``
-        is a dask-backed ``xr.DataArray``, this call materializes the
-        chunk eagerly. v3's ``Model`` currently runs in-memory per
-        chunk so this is moot, but if dask-backed temperature arrays
-        ever become the production path, replace ``np.select`` with
-        chained ``xr.where`` or ``xr.apply_ufunc(..., dask="allowed")``
-        to preserve the computational graph.
+        NaN temperatures give NaN. ``np.select`` alone would return its
+        default for them.
         """
         result = np.select(
             condlist=[
@@ -1197,86 +1547,23 @@ class Temperature(Process):
     ) -> ArrayLike:
         """Per-substep change in water temperature (Celsius).
 
-        The base form ``flux_net * surface_area * dt / (V * rho * cp)`` is
-        equivalent to ``flux_net * dt / (depth * rho * cp)`` and goes
-        numerically stiff at small depth. v3 applies two regularizations
-        ported from v1 ``tsm/processes.py:dTdt_water_c``:
+        The change is ``q_net * dt / (depth * rho * cp) * (1 - exp(-x)) / x``,
+        with ``x`` of the class docstring. Two guards, both off by default,
+        can act on it:
 
-        1. **Depth ramp** on ``flux_net``:
+        1. **Depth ramp** on the fluxes:
            ``ramp = min(1, depth / q_net_depth_ramp_ref)``.
-           Set ``q_net_depth_ramp_ref = 0.0`` to disable.
         2. **Rate cap** on the per-substep delta T:
            ``|dT| <= dTdt_max_per_hour * dt_hours``.
-           Set ``dTdt_max_per_hour = float("inf")`` to disable.
 
-        With both disabled, the formula reduces to v2's pre-merge form.
-
-        Returns the per-substep delta T (Celsius). For the
-        energy-conservative pairing with the sediment-side update
-        (audit 2026-05-05 finding F2), see
-        ``_temperature_change_with_factors`` and ``Temperature.run``.
+        Returns the per-substep delta T (Celsius), before the limit
+        ``minimum_water_temperature``. It is 0 in cells without water or
+        without surface.
         """
-        delta, _ramp, _clip_ratio, _components = (
-            self._temperature_change_with_factors(
-                water_temperature=water_temperature,
-                surface_area=surface_area,
-                volume=volume,
-                cloudiness=cloudiness,
-                air_temperature=air_temperature,
-                solar_flux=solar_flux,
-                wind_speed=wind_speed,
-                sediment_temperature=sediment_temperature,
-                sediment_thickness=sediment_thickness,
-                atmospheric_pressure=atmospheric_pressure,
-                atmospheric_vapor_pressure=atmospheric_vapor_pressure,
-            )
-        )
-        return delta
-
-    def _temperature_change_with_factors(
-        self,
-        water_temperature: ArrayLike,
-        surface_area: ArrayLike,
-        volume: ArrayLike,
-        cloudiness: ArrayLike,
-        air_temperature: ArrayLike,
-        solar_flux: ArrayLike,
-        wind_speed: ArrayLike,
-        sediment_temperature: ArrayLike,
-        sediment_thickness: ArrayLike,
-        atmospheric_pressure: ArrayLike,
-        atmospheric_vapor_pressure: ArrayLike,
-    ) -> tuple:
-        """Internal helper for ``Temperature.run`` (audit 2026-05-05 F2).
-
-        Returns ``(delta_water, ramp, clip_ratio, components)``:
-
-        - ``delta_water`` — the guarded per-substep water-T delta
-          (Celsius), identical to ``temperature_change``'s public return.
-        - ``ramp`` — the depth-ramp factor applied to ``flux_net``.
-          ``min(1, depth / q_net_depth_ramp_ref)`` element-wise, or the
-          scalar ``1.0`` when the ramp is disabled
-          (``q_net_depth_ramp_ref = 0``).
-        - ``clip_ratio`` — per-cell ratio of clipped to unclipped delta
-          imposed by the rate cap. ``1.0`` for cells where the cap did
-          not fire; ``cap / |delta_unclipped|`` for cells where it did;
-          always in ``[0, 1]``.
-        - ``components`` — the dict of per-component fluxes from
-          :py:meth:`flux_components` (audit 2026-05-05 open question
-          3). Returned alongside the delta/factors so ``run`` can
-          cache and optionally write them to the registry without
-          recomputing.
-
-        The ``ramp`` and ``clip_ratio`` factors are exposed so
-        ``Temperature.run`` can apply the same scaling to the
-        sediment-side delta. Without that, the per-cell
-        water-sediment energy pair-cancellation breaks by a factor of
-        ``(1 - ramp * clip_ratio)`` whenever either guard is active —
-        a one-way energy sink in shallow cells (audit finding F2,
-        2026-05-05).
-        """
-        components = self.flux_components(
+        return self._temperature_change_with_factors(
             water_temperature=water_temperature,
+            surface_area=surface_area,
+            volume=volume,
             cloudiness=cloudiness,
             air_temperature=air_temperature,
             solar_flux=solar_flux,
@@ -1285,79 +1572,193 @@ class Temperature(Process):
             sediment_thickness=sediment_thickness,
             atmospheric_pressure=atmospheric_pressure,
             atmospheric_vapor_pressure=atmospheric_vapor_pressure,
-        )
-        flux_net = components["q_net"]
+        ).change
 
-        # Depth ramp.
-        depth = xr.where(surface_area > 0.0, volume / surface_area, 0.0)
-        # m9 fix (review-findings 2026-05-04): the prior second clamp
-        # ``depth = xr.where(depth > 0.0, depth, 0.0)`` was redundant
-        # against the wet/dry guard above; the only inputs it would
-        # ever rewrite are negative ``volume`` or NaN ``volume`` --
-        # both of which indicate a transport-coupling bug upstream.
-        # Let NaN/inf propagate so the defect surfaces rather than
-        # silently zeroing the cell. Wet/dry margin is already handled
-        # by the ``surface_area > 0`` guard above.
+    def _temperature_change_with_factors(
+        self,
+        water_temperature: ArrayLike,
+        surface_area: ArrayLike,
+        volume: ArrayLike,
+        **forcing: ArrayLike,
+    ) -> _HeatStep:
+        """Water temperature change with the guard factors and the mean
+        fluxes, as a :py:class:`_HeatStep`.
+
+        ``forcing`` holds the other arguments of :py:meth:`flux_components`.
+
+        ``Temperature.run`` multiplies the sediment change by ``ramp`` and
+        ``clip_ratio``, so the heat lost by the water equals the heat gained
+        by the sediment when a guard is active.
+        """
+        has_water = (volume > 0.0) & (surface_area > 0.0)
+        depth = xr.where(
+            has_water, volume / xr.where(has_water, surface_area, 1.0), 0.0
+        )
+
+        # Depth ramp, and thin-water skip as a ramp of zero.
         if self.q_net_depth_ramp_ref > 0.0:
             ramp = np.minimum(1.0, depth / self.q_net_depth_ramp_ref)
         else:
             ramp = 1.0
-        flux_ramped = flux_net * ramp
+        if self.q_net_depth_skip_threshold > 0.0:
+            ramp = xr.where(depth < self.q_net_depth_skip_threshold, 0.0, ramp)
 
-        delta_unclipped = (
-            flux_ramped
-            * surface_area
+        # Change of temperature in one step per unit of constant flux
+        # (deg C per W/m2); 0 in cells without water.
+        change_per_flux = xr.where(
+            has_water,
+            ramp
             * self.time_step_seconds
             / (
-                volume
+                xr.where(has_water, depth, 1.0)
                 * self.water_density(water_temperature)
                 * self.water_specific_heat(water_temperature)
-            )
+            ),
+            0.0,
+        )
+        change, components, slopes, mean_change = self._solve_heat_budget(
+            water_temperature, change_per_flux, has_water, forcing
         )
 
-        # Rate cap. With ``dTdt_max_per_hour = +inf`` both np.minimum and
-        # np.maximum become identity ops, so the cap is a no-op.
-        dt_hours = self.time_step_seconds / 3600.0
-        cap = self.dTdt_max_per_hour * dt_hours
-        delta_clipped = np.maximum(-cap, np.minimum(cap, delta_unclipped))
-
-        # Per-cell rate-cap clip ratio: 1.0 for cells where the cap did
-        # not fire, cap/|delta_unclipped| for cells where it did. Used
-        # by ``Temperature.run`` to apply the same proportional clip to
-        # the sediment-side delta (audit F2). The denominator-safety
-        # ``xr.where(abs > 0, abs, 1.0)`` avoids division by zero on
-        # cells where the unclipped delta was already 0; in that case
-        # the cap doesn't change anything and the ratio degenerates to
-        # 1.0 via the outer ``xr.where``.
-        abs_unclipped = np.abs(delta_unclipped)
+        # Rate cap; ``dTdt_max_per_hour = +inf`` leaves the change as it is.
+        cap = self.dTdt_max_per_hour * self.time_step_seconds / 3600.0
+        magnitude = np.abs(change)
+        # Ratio of capped to uncapped change: 1.0 where the cap did not act.
+        # The inner ``xr.where`` avoids 0/0 where the change is zero.
         clip_ratio = xr.where(
-            abs_unclipped > cap,
-            cap / xr.where(abs_unclipped > 0.0, abs_unclipped, 1.0),
+            magnitude > cap,
+            cap / xr.where(magnitude > 0.0, magnitude, 1.0),
             1.0,
         )
+        return _HeatStep(
+            change=np.maximum(-cap, np.minimum(cap, change)),
+            ramp=ramp,
+            clip_ratio=clip_ratio,
+            components=components,
+            slopes=slopes,
+            mean_change=mean_change,
+        )
 
-        # Thin-water skip (added 2026-05-27 per Corvallis-Santiam Sept
-        # 2008 newly-wet-cell investigation). When
-        # ``q_net_depth_skip_threshold > 0``, cells thinner than the
-        # threshold get their kinetics-side delta zeroed AND their
-        # ``ramp`` factor zeroed so that ``Temperature.run`` propagates
-        # the skip to the sediment-side delta (energy pair-cancellation
-        # via ``ramp * clip_ratio``, audit F2). Components are NOT
-        # zeroed: they remain available as a registry-recorded
-        # diagnostic of what the kinetics would have applied absent the
-        # skip. Default ``q_net_depth_skip_threshold = 0.0`` makes this
-        # a no-op and preserves byte-identity with prior runs.
-        if self.q_net_depth_skip_threshold > 0.0:
-            thin_water_skip = depth < self.q_net_depth_skip_threshold
-            delta_clipped = xr.where(thin_water_skip, 0.0, delta_clipped)
-            # ``ramp`` is either an xr.DataArray (when ramp_ref > 0) or
-            # the scalar 1.0 (when ramp is disabled). Promote the
-            # scalar branch to an array first so the skip can apply.
-            if not isinstance(ramp, xr.DataArray):
-                ramp = xr.ones_like(depth) * ramp
-            ramp = xr.where(thin_water_skip, 0.0, ramp)
+    def _solve_heat_budget(
+        self,
+        water_temperature: ArrayLike,
+        change_per_flux: ArrayLike,
+        has_water: ArrayLike,
+        forcing: dict[str, ArrayLike],
+    ) -> tuple[ArrayLike, dict, dict, ArrayLike]:
+        """Solve the linearized heat budget of the class docstring over one
+        step.
 
-        return delta_clipped, ramp, clip_ratio, components
+        Where the net flux at the end has the opposite sign of the flux at the
+        start, the water has passed the temperature where the flux is zero.
+        The slopes are then replaced by the mean slopes between the start and
+        that end, and the step is solved again. Without the stability
+        function ``q_net`` is a concave function of temperature, and one
+        repetition is enough. The stability function has steps, where it may
+        not be, so further repetitions double the mean slopes, which shortens
+        the change by half or more each time.
+
+        The test needs the fluxes a second time, so it is made only where the
+        water can pass: for ``x > 0.5``, a change of more than 10 deg C or
+        ``K <= 0``, and with the stability function. In other cells the mean
+        slope over the step would have to be more than
+        ``1 / (1 - exp(-0.5)) = 2.5`` times the slope at the start, within a
+        change of 10 deg C.
+
+        Args:
+            water_temperature: Water temperature at the start (deg C).
+            change_per_flux: ``dt / (rho_w cp h)``, with the depth ramp
+                (deg C per W/m2).
+            has_water: True in cells with water and surface.
+            forcing: The other arguments of :py:meth:`flux_components`.
+
+        Returns:
+            ``(change, components, slopes, mean_change)`` as in
+            :py:class:`_HeatStep`, before the rate cap.
+        """
+        start = self.flux_components(water_temperature=water_temperature, **forcing)
+        slopes = self._flux_slopes(
+            water_temperature,
+            **{
+                name: forcing[name]
+                for name in (
+                    "air_temperature",
+                    "wind_speed",
+                    "atmospheric_pressure",
+                    "atmospheric_vapor_pressure",
+                    "sediment_thickness",
+                )
+            },
+        )
+        net = start["q_net"]
+
+        def solve(slope: ArrayLike) -> tuple[ArrayLike, ArrayLike, ArrayLike]:
+            """``x``, the mean net flux over the step divided by the flux at
+            the start, and the mean change of temperature (deg C)."""
+            x = -slope * change_per_flux
+            relaxes = x > 0.0
+            # ``expm1`` keeps its digits when x is small.
+            fraction = xr.where(
+                relaxes, -np.expm1(-x) / xr.where(relaxes, x, 1.0), 1.0
+            )
+            mean_change = xr.where(
+                relaxes,
+                net * (1.0 - fraction) / xr.where(relaxes, -slope, 1.0),
+                0.0,
+            )
+            return x, fraction, mean_change
+
+        x, fraction, mean_change = solve(slopes["q_net"])
+        change = net * fraction * change_per_flux
+
+        can_pass = has_water & (
+            (x > 0.5)
+            | (np.abs(change) > 10.0)
+            | (slopes["q_net"] >= 0.0)
+            | self.use_richardson_stability
+        )
+        low, high, _ = self.__INPUT_LIMITS["water_temperature"]
+        for repetition in range(self._MAX_REPETITIONS):
+            if not np.any(can_pass):
+                break
+            # The fluxes are evaluated only at temperatures that the formulas
+            # cover. At those limits the net flux has the sign of a cell that
+            # has passed the equilibrium temperature.
+            difference = (
+                np.minimum(high, np.maximum(low, water_temperature + change))
+                - water_temperature
+            )
+            end = self.flux_components(
+                water_temperature=water_temperature + difference, **forcing
+            )
+            # An end at the equilibrium temperature, to rounding error, has
+            # not passed it.
+            passed = (
+                can_pass
+                & (end["q_net"] * net < 0.0)
+                & (np.abs(end["q_net"]) > 1e-6 * np.abs(net))
+            )
+            if not np.any(passed):
+                break
+            divisor = xr.where(passed, difference, 1.0)
+            if repetition > 0:
+                divisor = 0.5 * divisor
+            slopes = {
+                name: xr.where(passed, (end[name] - start[name]) / divisor, slope)
+                for name, slope in slopes.items()
+            }
+            x, fraction, mean_change = solve(slopes["q_net"])
+            change = net * fraction * change_per_flux
+            can_pass = passed
+
+        components = {
+            name: flux + slopes[name] * mean_change if name in slopes else flux
+            for name, flux in start.items()
+        }
+        # Equal to the sum of the mean components, without the rounding error
+        # of a difference.
+        components["q_net"] = net * fraction
+        return change, components, slopes, mean_change
 
     def sediment_temperature_change(
         self,
@@ -1367,8 +1768,8 @@ class Temperature(Process):
     ) -> ArrayLike:
         """Per-substep change in sediment temperature (Celsius).
 
-        Mirrors the Fortran TSM update at
-        ``HEC-RAS-WQ/RAS-1D-WQ/Kinetics Libraries/Temperature*/Source files/modTemperature.f90``::
+        Equations 2.15 and 2.16 of ERDC/EL TR-16-1, as in the Fortran
+        ``modTemperature.f90``::
 
             if (use_SedTemp) dTsedCdt = alphas(r) / (0.5 * h2(r) * h2(r)) * (TwaterC - TsedC)
 
@@ -1381,13 +1782,7 @@ class Temperature(Process):
         substep is equal and opposite (energy conservation between the
         water and sediment heat reservoirs).
         """
-        # M2 fix (review-findings 2026-05-04): degenerate-layer guard.
-        # Mirrors the guard in ``flux_sediment``. Division by
-        # ``sediment_thickness ** 2`` is even more sensitive to zero or
-        # negative inputs; without the guard, a single bad cell can
-        # produce NaN/inf in ``sediment_temperature`` for the rest of the
-        # run. Returns 0.0 (no sediment temperature change) for cells
-        # whose active layer is degenerate.
+        # No change where there is no sediment layer (thickness <= 0).
         safe_thickness = xr.where(
             sediment_thickness > 0.0, sediment_thickness, 1.0
         )
@@ -1403,8 +1798,7 @@ class Temperature(Process):
     def water_density(self, temperature: ArrayLike) -> ArrayLike:
         """Fresh-water density (kg/m^3) as a function of T (Celsius).
 
-        Salt-water correction is out of scope for v3 1.0.0; revisit when
-        salinity-coupled chemistry is added.
+        No salinity correction is applied.
         """
         return 999.973 * (
             1.0
@@ -1414,18 +1808,31 @@ class Temperature(Process):
             )
         )
 
+    def _water_density_slope(self, temperature: ArrayLike) -> ArrayLike:
+        """Derivative of ``water_density`` (kg/m3/deg C)."""
+        difference = temperature - 3.9863
+        numerator = difference**2 * (temperature + 288.9414)
+        denominator = 508929.2 * (temperature + 68.12963)
+        numerator_slope = (
+            2.0 * difference * (temperature + 288.9414) + difference**2
+        )
+        return (
+            -999.973
+            * (numerator_slope - numerator * 508929.2 / denominator)
+            / denominator
+        )
+
+    # Derivative of ``latent_heat_vaporization`` (J/kg/deg C).
+    _LATENT_HEAT_SLOPE = -2385.74
+
     def latent_heat_vaporization(self, water_temperature: ArrayLike) -> ArrayLike:
         """Latent heat of vaporization (J/kg).
 
         The polynomial coefficients (2.499999e6 J/kg intercept, -2385.74
         J/kg/K slope) are calibrated for **water temperature in Celsius**
-        (Lv ~ 2.50 MJ/kg at 0 C, 2.45 MJ/kg at 20 C). v2's pre-merge form
-        applied the polynomial to Kelvin, biasing Lv ~26-27% low across the
-        typical surface-water range and underestimating evaporative
-        cooling. v3 follows v1: the input is Celsius, so no Kelvin
-        conversion is performed before the polynomial.
+        (Lv ~ 2.50 MJ/kg at 0 C, 2.45 MJ/kg at 20 C).
         """
-        return 2499999.0 - 2385.74 * water_temperature
+        return 2499999.0 + self._LATENT_HEAT_SLOPE * water_temperature
 
     def saturation_vapor_pressure(self, water_temperature: ArrayLike) -> ArrayLike:
         """Saturation vapor pressure (mb) at water temperature (Celsius).
@@ -1451,39 +1858,45 @@ class Temperature(Process):
             )
         )
 
-    def _compute_effective_wind(self, wind_speed: ArrayLike) -> ArrayLike:
-        """Apply wind shelter and log-law height correction to raw wind.
+    def _saturation_vapor_pressure_slope(
+        self, water_temperature: ArrayLike
+    ) -> ArrayLike:
+        """Derivative of ``saturation_vapor_pressure`` (mb/deg C)."""
+        kelvin = conversions.celsius_to_kelvin(water_temperature)
+        return (
+            self.__A1
+            + 2.0 * self.__A2 * kelvin
+            + 3.0 * self.__A3 * kelvin**2
+            + 4.0 * self.__A4 * kelvin**3
+            + 5.0 * self.__A5 * kelvin**4
+            + 6.0 * self.__A6 * kelvin**5
+        )
 
-        The composition ``raw_wind * shelter * height_factor`` mirrors
-        CE-QUAL-W2's pre-correction at ``w2_4_unix.f90:480``:
+    def _compute_effective_wind(
+        self, wind_speed: ArrayLike, height: float | None = None
+    ) -> ArrayLike:
+        """Wind at ``height`` (m), or at ``wind_function_height`` if None.
+
+        Returns ``wind_speed * shelter * log(height / surface_z0)
+        / log(wind_input_height / surface_z0)``. This is the conversion of
+        CE-QUAL-W2, whose height is 2 m (``w2_4_win.f90:438``):
         ``WIND2(I) = WIND(JW) * WSC(I) * log(2/Z0) / log(WINDH/Z0)``.
+        Equation 2.12 of ERDC/EL TR-16-1 prints the ratio of the logarithms
+        inverted, which would make the wind stronger closer to the water.
 
-        * ``shelter`` is ``self._cached_shelter`` (per-cell registry
-          forcing) when populated by :py:meth:`run`, else
-          ``self.wind_shelter`` (constructor scalar).
-        * ``height_factor = log(2 / surface_z0) / log(wind_input_height
-          / surface_z0)`` when ``self.wind_input_height != 2.0``,
-          else 1.0.
-
-        Default constructor values (``wind_input_height=2.0``,
-        ``wind_shelter=1.0``, no registry forcing) make this an
-        identity transform.
+        ``shelter`` is ``self._cached_shelter`` (per-cell registry forcing)
+        when set by :py:meth:`run`, else ``self.wind_shelter``.
         """
         if self._cached_shelter is not None:
             shelter = self._cached_shelter
         else:
             shelter = self.wind_shelter
 
-        # Phase H-7 (2026-05-21): always apply the log-law factor;
-        # at ``wind_input_height == 2.0`` exactly the factor reduces
-        # to ``log(2/z0) / log(2/z0) == 1.0`` by construction, so the
-        # previous exact-equality branch was dead optimization that
-        # introduced a float-drift hazard (a value of 2.0000001 from
-        # config-file round-tripping would silently bypass the
-        # correction). Always evaluating the log-law produces 1.0 at
-        # 2.0 and the correct factor at every other height.
+        if height is None:
+            height = self.wind_function_height
+        # Exactly 1.0 when the two heights are equal.
         height_factor = (
-            np.log(2.0 / self.surface_z0)
+            np.log(height / self.surface_z0)
             / np.log(self.wind_input_height / self.surface_z0)
         )
 
@@ -1496,21 +1909,14 @@ class Temperature(Process):
         speed to bulk transfer coefficients in the latent and sensible
         heat parameterizations.
 
-        The form is ``f(W) = Ri_function * (a + b * W^c) / 1e6``,
-        Edinger, Brady & Geyer (1974). The ``1e6`` divisor places the
-        coefficients in convenient O(1) magnitudes; ``a, b, c`` are
-        ``self.wind_a, self.wind_b, self.wind_c`` (defaults
-        ``0.3, 1.5, 2.0``; see :py:meth:`__init__` docstring for the
-        full reference and override path).
+        The form is ``f(W) = Ri_function * (a + b * W^c) / 1e6``, equation
+        2.11 of ERDC/EL TR-16-1. ``a, b, c`` are ``self.wind_a, self.wind_b,
+        self.wind_c`` (see :py:meth:`__init__` for the defaults and their
+        sources).
 
-        ``wind_speed`` is treated as the raw wind magnitude registered
-        by the application. Before evaluating the Edinger formula,
-        :py:meth:`_compute_effective_wind` applies the wind-shelter
-        coefficient and the log-law height correction, mirroring
-        W2's ``WIND2(I)`` pre-correction at
-        ``w2_4_unix.f90:480``. With default constructor values the
-        composition reduces to the identity transform and the formula
-        evaluates as ``Ri * (a + b * wind_speed^c) / 1e6`` exactly.
+        ``wind_speed`` is the wind as supplied, at ``wind_input_height``.
+        :py:meth:`_compute_effective_wind` converts it to W at
+        ``wind_function_height`` and applies the shelter coefficient.
         """
         effective_wind = self._compute_effective_wind(wind_speed)
         return richardson_function * (
@@ -1528,29 +1934,12 @@ class Temperature(Process):
             atmospheric_pressure: Atmospheric pressure (mb)
 
         Edge guard: when ``atmospheric_pressure <= atmospheric_vapor_pressure``
-        the denominator is zero or negative; we return 0.0 for those cells.
-        The exact-equality case matches upstream v2's posture; the
-        ``e_air > P_air`` (negative-denominator) case is the C4 fix
-        documented in ``design/clearwater_modules_v3_review_findings.md``.
-        Without this extension, a data-entry error, mis-scaled forcing, or
-        sensor noise near saturation that produces ``e_air > P_air`` would
-        yield a negative mixing ratio, which propagates through
-        ``density_air``'s ``(1 + r) / (1 + 1.61 r)`` factor and produces
-        sign-flipped or near-singular air densities, poisoning every flux
-        that depends on ``density_air``. Implemented via ``xr.where`` so
-        the guard works for both scalars and multi-cell DataArray inputs.
-        (Upstream v2's scalar ``if`` comparison raises ``ValueError`` for
-        arrays of length > 1.)
+        the denominator is zero or negative, from mis-scaled forcing or a
+        data-entry error, and 0.0 is returned for those cells. A negative
+        mixing ratio would give a wrong sign or a singularity in
+        ``density_air`` and in every flux that uses it.
         """
-        # m1 / m7 cleanup (review-findings 2026-05-04): compute a
-        # divide-safe denominator once rather than nesting an inverted
-        # ``xr.where`` inside the outer guard. Behavior is identical to
-        # the prior nested form -- the C4 fix (``denom <= 0`` returns
-        # 0.0) is preserved -- but the predicate is no longer repeated.
         denominator = atmospheric_pressure - atmospheric_vapor_pressure
-        # C4 fix: guard on ``> 0.0`` (rather than ``!= 0.0``) so the
-        # pathological ``e_air > P_air`` case also returns 0.0 rather
-        # than a negative mixing ratio. See review-findings C4.
         denominator_safe = xr.where(denominator > 0.0, denominator, 1.0)
         return xr.where(
             denominator > 0.0,
@@ -1584,21 +1973,11 @@ class Temperature(Process):
     ) -> ArrayLike:
         """Saturated-air density (kg/m^3) at the water-surface temperature.
 
-        Edge guard (Gemini review 2026-05-05, finding 2): when
-        ``atmospheric_pressure <= saturation_vapor_pressure`` the
-        denominator of the saturation mixing ratio is zero or
-        negative, producing a runaway negative mixing ratio that
-        propagates a sign-flipped or singular density through every
-        flux that depends on this quantity. This is the same C4 fix
-        already applied at :py:meth:`mixing_ratio_air`; restore
-        symmetric defense here. Trigger conditions are extreme water
-        temperatures (e.g., post-hotstart stabilization with
-        unphysically high T_water) or mis-scaled forcing (atm passed
-        in atm rather than mb). Returns a 0.0 mixing ratio for
-        degenerate cells, so the resulting density is still finite
-        (and equals ``0.348 * P_atm / T_K`` -- dry-air density at the
-        same pressure and temperature, which is the most defensible
-        fallback).
+        When ``atmospheric_pressure <= saturation_vapor_pressure``, at
+        extreme water temperatures or with mis-scaled pressure, the
+        saturation mixing ratio is taken as 0.0, as in
+        :py:meth:`mixing_ratio_air`. The result is then the density of dry
+        air at the same pressure and temperature.
         """
         water_temperature_kelvin = conversions.celsius_to_kelvin(water_temperature)
         saturation_vapor_pressure = self.saturation_vapor_pressure(water_temperature)
@@ -1615,6 +1994,130 @@ class Temperature(Process):
             * (1.0 + mixing_ratio_sat)
             / (1.0 + 1.61 * mixing_ratio_sat)
         )
+
+    def _stability_function(
+        self, wind_speed: ArrayLike, density_air_sat: ArrayLike, density_air: ArrayLike
+    ) -> ArrayLike:
+        """Stability multiplier on the latent and sensible heat terms.
+
+        The bulk Richardson number uses the wind at 2 m: ``wind_speed`` with
+        the shelter coefficient and the log-law conversion to 2 m applied
+        (:py:meth:`_compute_effective_wind`), whatever the height of the wind
+        function is. The height in :py:meth:`richardson_number` is that same
+        2 m. HEC-RAS also uses the wind at 2 m (HEC-RAS 4.1 User's
+        Manual, ch. 19, Anemometer Height), and the source of the
+        formulation takes the wind and the air density at 2 m (Orlob, 1983,
+        *Mathematical Modeling of Water Quality*, eq. A5.9, from Tennessee
+        Valley Authority, 1972, Report 14).
+
+        Returns 1 where the wind is zero or negative, where the Richardson
+        number is not defined, as the Fortran ``modTemperature.f90`` does
+        (``wind_speed > 0``). The function is therefore not continuous at
+        zero wind: with unstable air it is 12.3 in the lightest wind and 1
+        in no wind.
+
+        Returns 1 everywhere when ``use_richardson_stability`` is False, which
+        is the default. A NaN wind gives NaN in both cases.
+
+        Args:
+            wind_speed: Wind speed as registered (m/s), at
+                ``wind_input_height``.
+            density_air_sat: Density of saturated air at the water
+                temperature (kg/m3).
+            density_air: Density of the overlying moist air (kg/m3).
+
+        Returns:
+            The stability function (unitless).
+        """
+        effective_wind = self._compute_effective_wind(wind_speed, height=2.0)
+        if not self.use_richardson_stability:
+            return xr.where(np.isnan(effective_wind), np.nan, 1.0)
+        _, richardson_function = self.richardson_number(
+            effective_wind,
+            density_air_sat=density_air_sat,
+            density_air=density_air,
+        )
+        return xr.where(effective_wind <= 0.0, 1.0, richardson_function)
+
+    def _stability_function_and_slope(
+        self,
+        wind_speed: ArrayLike,
+        water_temperature: ArrayLike,
+        atmospheric_pressure: ArrayLike,
+        density_air: ArrayLike,
+    ) -> tuple[ArrayLike, ArrayLike]:
+        """``_stability_function`` (unitless) and its derivative with respect
+        to the water temperature (1/deg C).
+
+        The water temperature acts through the density of the saturated air at
+        the surface. The derivative is 0 where the function is constant: in
+        neutral air, at the limits of the Richardson number, without wind and
+        with ``use_richardson_stability=False``. The steps of the function at
+        a Richardson number of +/-0.01 have no derivative.
+        """
+        density_air_sat = self.density_air_sat(
+            water_temperature, atmospheric_pressure
+        )
+        function = self._stability_function(
+            wind_speed, density_air_sat=density_air_sat, density_air=density_air
+        )
+        if not self.use_richardson_stability:
+            return function, 0.0
+
+        # Saturated air density = 0.348 * P / T_K * g, with
+        # g = (1 + w) / (1 + 1.61 w) and the mixing ratio w = 0.622 e / (P - e).
+        kelvin = conversions.celsius_to_kelvin(water_temperature)
+        vapor_pressure = self.saturation_vapor_pressure(water_temperature)
+        dry = atmospheric_pressure - vapor_pressure
+        safe_dry = xr.where(dry > 0.0, dry, 1.0)
+        ratio = xr.where(dry > 0.0, 0.622 * vapor_pressure / safe_dry, 0.0)
+        ratio_slope = xr.where(
+            dry > 0.0,
+            0.622
+            * atmospheric_pressure
+            / safe_dry**2
+            * self._saturation_vapor_pressure_slope(water_temperature),
+            0.0,
+        )
+        density_slope = (
+            -density_air_sat / kelvin
+            - 0.348
+            * atmospheric_pressure
+            / kelvin
+            * 0.61
+            * ratio_slope
+            / (1.0 + 1.61 * ratio) ** 2
+        )
+
+        wind = self._compute_effective_wind(wind_speed, height=2.0)
+        has_wind = wind > 0.0
+        # Ri per unit of (density_air - density_air_sat), as in
+        # ``richardson_number``, with the height of 2 m.
+        number_per_density = (
+            constants.GRAVITY
+            * 2.0
+            / (density_air * xr.where(has_wind, wind, 1.0) ** 2)
+        )
+        number = number_per_density * (density_air - density_air_sat)
+        number_slope = -number_per_density * density_slope
+        unstable = has_wind & (number > -1.0) & (number < -0.01)
+        stable = has_wind & (number > 0.01) & (number < 2.0)
+        slope = xr.where(
+            unstable,
+            0.80
+            * (1.0 - 22.0 * xr.where(unstable, number, 0.0)) ** -0.20
+            * -22.0
+            * number_slope,
+            0.0,
+        ) + xr.where(
+            stable,
+            -0.80
+            * (1.0 + 34.0 * xr.where(stable, number, 0.0)) ** -1.80
+            * 34.0
+            * number_slope,
+            0.0,
+        )
+        return function, slope
 
     def richardson_number(
         self, wind_speed: ArrayLike, density_air_sat: ArrayLike, density_air: ArrayLike
@@ -1634,34 +2137,14 @@ class Temperature(Process):
         Returns:
             (richardson_number, richardson_function)
 
-        NaN handling (M3, review-findings 2026-05-04): a NaN
-        ``wind_speed``, ``density_air``, or ``density_air_sat`` (e.g.
-        from missing meteorology forcing) produces a NaN
-        ``richardson_number``, which propagates through the stability
-        function and the dependent latent and sensible fluxes. This is
-        intentional so the defect is visible at the output; silently
-        clamping NaN to a finite value would mask bad forcing data.
+        ``wind_speed`` is the wind at 2 m (m/s). NaN inputs give NaN outputs,
+        so missing meteorology is visible in the result.
         """
-        # Sign convention (audit 2026-05-05). v3 stores
-        # ``constants.GRAVITY = -9.806 m/s^2`` (negative) and uses it
-        # directly in the formula below: the formula has no explicit
-        # leading minus sign because the sign is carried by the
-        # constant. v1 (`tsm/processes.py:150`) follows the same
-        # convention. Fortran-A and Fortran-B store ``gravity = +9.806``
-        # (positive, SI sign) and apply an explicit ``-gravity`` in the
-        # formula. Both produce algebraically identical Richardson
-        # numbers. **Do NOT 'normalize' GRAVITY to +9.806 without also
-        # reintroducing the explicit ``-`` here**; doing so would
-        # silently flip every Richardson regime. The earlier v2 source
-        # carried a commented ``-1`` factor with a TODO that was
-        # resolved per Jason Rutyna's January 2026 diff investigation
-        # (commits ``8218962`` and ``7f4166a`` in the modules repo).
-        #
-        # M3 fix (review-findings 2026-05-04): suppress the
-        # ``RuntimeWarning: divide by zero`` emitted when ``wind_speed``
-        # is exactly zero. The resulting -inf is clamped to -1.0 below by
-        # ``np.maximum``. ``invalid='ignore'`` also silences the 0/0
-        # case which produces NaN. Matches v1's posture.
+        # ``constants.GRAVITY`` is negative (-9.806 m/s2), as in v1
+        # ``tsm/processes.py``, so the minus sign of the formula
+        # Ri = -g * (rho_air - rho_sat) * z / (rho_air * U^2) is in the
+        # constant. At zero wind the result is +/-inf, or NaN for 0/0, and
+        # the limits below apply.
         with np.errstate(divide="ignore", invalid="ignore"):
             richardson_number: ArrayLike = (
                 constants.GRAVITY
@@ -1670,20 +2153,10 @@ class Temperature(Process):
                 / (density_air * (wind_speed**2.0))
             )
 
-        # M3 fix: ``xr.where(NaN > 2.0, 2.0, NaN) -> NaN`` correctly
-        # propagates NaN, but the equivalent chained ``xr.where`` form
-        # below was rewritten to use ``np.minimum`` / ``np.maximum``
-        # because both are NaN-aware on both branches and avoid eager
-        # evaluation of the regime predicates. The clamp is a no-op for
-        # NaN inputs (NaN survives), which is the desired visible-defect
-        # behavior documented above.
         richardson_number = np.minimum(
             2.0, np.maximum(-1.0, richardson_number)
         )
 
-        # Stability function. v1 used ``np.select``; v2's chained
-        # ``xr.where`` is correct but slower. Performance optimization is
-        # tracked as a follow-up.
         richardson_function: ArrayLike = 1.0
         # Neutral, rn < 0.
         richardson_function = xr.where(
@@ -1710,15 +2183,7 @@ class Temperature(Process):
             richardson_function,
         )
 
-        # M3 fix (review-findings 2026-05-04): the chained ``xr.where``
-        # comparisons above all evaluate False against NaN, so a NaN
-        # ``richardson_number`` would silently leave ``richardson_function``
-        # at its initial 1.0. That hides upstream NaN (typically from a
-        # missing meteorology forcing) inside a finite stability function
-        # and propagates a wrong-but-finite result through the sensible
-        # and latent fluxes. Force NaN to survive: where ``richardson_number``
-        # is NaN, ``richardson_function`` is NaN too. The visible-defect
-        # contract from the M3 review fix.
+        # The comparisons above are all False for NaN.
         richardson_function = xr.where(
             np.isnan(richardson_number),
             np.nan,

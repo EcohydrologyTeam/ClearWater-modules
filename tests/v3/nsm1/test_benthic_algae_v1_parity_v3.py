@@ -1,7 +1,4 @@
-"""v3 BenthicAlgae kinetic regression against frozen v1 reference values.
-
-Migration from ``tests/test_5_benthic_algae_calculations_v2.py``.
-"""
+"""v3 BenthicAlgae rates compared with stored v1 reference values."""
 from datetime import timedelta
 
 import numpy as np
@@ -118,10 +115,9 @@ def test_rate_growth_multiplicative_matches_v1_mub_times_Ab(
     )
 
 
-def test_phase9e_bwa_harmonized_to_wasp7_canonical():
-    """Phase 9.E follow-up: BWa = 1000 gives rab = BWa/BWd = 10
-    mg-Chla/g-DW (WASP7 canonical benthic Chla:DW). Pin so any future
-    change requires explicit reconciliation against the WASP7 reference."""
+def test_bwa_matches_wasp7():
+    """BWa = 1000 gives rab = BWa/BWd = 10 mg-Chla/g-DW (WASP7 Benthic
+    Algae User's Guide, Table 1)."""
     from clearwater_modules_v3.parameters.balgae import (
         DEFAULTS as BALGAE_DEFAULTS,
     )
@@ -135,7 +131,7 @@ def test_phase9e_bwa_harmonized_to_wasp7_canonical():
     assert bwa == 1000.0
     assert bwd == 100.0
 
-    # WASP7 canonical Chla:DW = 10 mg/g.
+    # WASP7 Chla:DW = 10 mg/g.
     np.testing.assert_allclose(bwa / bwd, 10.0, rtol=1e-12)
 
     # v3 benthic and floating algae share Chla:DW basis.
@@ -143,6 +139,6 @@ def test_phase9e_bwa_harmonized_to_wasp7_canonical():
     awd = ALGAE_DEFAULTS["AWd"]
     np.testing.assert_allclose(awa / awd, bwa / bwd, rtol=1e-12)
 
-    # Confirm v3 deliberately differs from v1 (3500) and Fortran (5000).
+    # v1 uses 3500 and Fortran 5000.
     assert bwa < 3500.0
     assert bwa < 5000.0

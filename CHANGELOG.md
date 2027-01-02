@@ -6,6 +6,74 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 
 ---
 
+## [v0.5.0]
+
+This release adds `clearwater_modules_v3`, the Aquatic Processes Library (APL): water temperature (TSM) and the complete set of NSM1 processes, run from a YAML file, alone or coupled to ClearWater-riverine. Use it for new work. `clearwater_modules` (v1) and `clearwater_modules_v2` are unchanged and stay available.
+
+The APL needs ClearWater-data 0.2.0 or later. Coupled runs need ClearWater-riverine 0.9.0 or later.
+
+### Added: processes
+
+- `FloatingAlgae`, `BenthicAlgae`, `Nitrogen`, `Phosphorus`, `Carbon`, `DOX`, `CBOD`, `POM`, `N2`, `Pathogen` and `Alkalinity` (with pH), in addition to `Temperature` and `Riverine`. Each process can run alone or with the others.
+- Heat flux and kinetic rate diagnostics, and the equilibrium water temperature. They are saved when a variable of that name is registered. `balgae_chlorophyll` is the chlorophyll in benthic algae (mg-Chla/m2), and `total_dissolved_gas` is in percent of saturation and includes N2 and oxygen.
+- Exchange of oxygen, N2 and CO2 with the air is solved exactly over each time step, together with the other sources and sinks of the gas. It is stable in shallow cells at any time step, and steady concentrations do not depend on the time step.
+- Pathogen loss by death, light and settling is solved exactly over each time step. The concentration does not become negative, and a longer time step gives the same result while temperature, light and depth are constant. The three reported rates are means over the step.
+- One set of reaeration settings for oxygen, N2 and CO2. Set them on `dox`, `n2` or `carbon`. Different values on two of them raise an error, unless the process has `reaeration_override: True`.
+- `hydraulic_reaeration_option` 10, the default, is the complete QUAL2K rule of Covar (1976), which selects the formula by depth and velocity. Option 5 is the legacy NSM method, which selects by depth only and gives lower values in fast water deeper than 0.61 m: at 1 m and 1 m/s, option 10 is 28 percent higher.
+- `salinity` (ppt), as a variable or a parameter of `dox` and `n2`, lowers the gas saturation.
+- `lambdad` adds light extinction by dissolved organic carbon. It is 0 by default.
+- `f_nh4_mortality` and `f_tip_mortality`, the fractions of the N and P of dead algae released directly to ammonium and inorganic phosphorus. Both are 0 by default.
+- `minimum_water_temperature`, 0 deg C by default. The heat that the limit withholds is kept in `minimum_temperature_heat` (J in each cell). Ice is outside the scope of the module.
+- Water temperature is solved over each time step from the heat budget linearized at the start of the step. It is stable at any depth and time step, and does not pass the equilibrium temperature. For short steps in deep water it equals the explicit step of v2. The saved heat fluxes are means over the step.
+- Optional stability measures for very shallow water, off by default: `q_net_depth_ramp_ref` reduces the heat flux, and `dTdt_max_per_hour` limits the rate of temperature change.
+- `dic_clip_source_rate` on `Carbon` and `dox_clip_source_rate` on `DOX`, the carbon and oxygen added when a sink would take the concentration below zero.
+
+### Added: configuration and coupling
+
+- Two-way exchange of 14 NSM1 constituents and water temperature with ClearWater-riverine, in runs with and without chunks. Benthic algae and organic matter in the bed are not transported. Give their initial conditions as data sources.
+- Depth and velocity of each cell from ClearWater-riverine. HEC-RAS files in US customary units are converted to SI units for the processes.
+- Values for each cell from a CSV file, with `spatial_field` and `value_field`.
+- Start from a saved state (`hotstart`) and marking of dry cells (`wet_mask`) in the configuration file.
+- Cells without water keep their state.
+- These stop the run with an error that names the cause: an unknown configuration key; a variable name that is nearly that of an input; a missing input in a cell with water; weather or a temperature outside its possible range; an option number that does not exist; `riverine` not listed first, or with a time step that differs from that of the model; a process listed twice, or before one whose rates it uses; different time steps for two processes that exchange mass; different values of a shared parameter; a sediment layer too thin for the time step; and `use_SedFlux` on `carbon` without `JDIC`.
+
+### Differences from `clearwater_modules_v2`
+
+[Moving from v2 to v3](docs/migrating_from_v2.md) lists each change and the settings that restore v2 behavior.
+
+- `FloatingAlgae` reads the variable `algae_floating` instead of `floating_algae`, and `Nitrogen` also needs `organic_nitrogen`.
+- The first argument of `Nitrogen`, `FloatingAlgae` and `BenthicAlgae` is `parameters` instead of `time_step`. Use keyword arguments. Some arguments that have no term in the NSM1 equations are not accepted.
+- The same configuration gives different temperatures:
+  - The latent heat of vaporization uses the water temperature in deg C, so evaporation is about 36 percent larger at 20 deg C.
+  - The wind coefficients have defaults (4.59, 0.2295 and 2, from Brady, Graves and Geyer, 1969) and apply to wind at 7 m. The supplied wind is converted from `wind_input_height`, 2 m by default. `wind_function_height: 2.0` follows CE-QUAL-W2.
+  - The Richardson number stability function is off by default. Set `use_richardson_stability: true` to use it.
+  - `sediment_diffusivity` is 0.0432 m2/day (v2: 0.0061) and `sediment_specific_heat` is 1673 J/kg/C (v2: 1000), and the sediment temperature changes during the run.
+  - Water does not become colder than 0 deg C.
+- Coupled runs use the mean water depth.
+
+### Differences from v1 and the NSM1 Fortran
+
+[Parameter defaults and their sources](src/clearwater_modules_v3/parameter_defaults_corrections.md) lists each difference.
+
+- Benthic algae rates at 20 deg C are 1.0 (maximum growth), 0.1 (respiration) and 0.1 (death) 1/day, instead of 0.4, 0.2 and 0.3.
+- The background light extinction `lambda0` is 0.2 1/m instead of 0.02, for floating algae, benthic algae and pathogens.
+- The denitrification rate `kdnit_20` is 0.05 1/day (CE-QUAL-W2) instead of 0.002, and the pathogen loss by light `apx` is 0.086 1/day per W/m2 (Chapra, 1997) instead of 1.0.
+- `Carbon` calculates the fraction of dissolved inorganic carbon that is free CO2 from alkalinity, inorganic carbon and temperature, instead of the constant 0.2. Set `FCO2` to use a constant.
+- Growth of floating and benthic algae together uses no more than the dissolved inorganic carbon present at the start of each step. `algal_carbon_limitation` and `balgae_carbon_limitation` report the limit.
+- Hydrolysis of organic nitrogen to ammonium adds 1 equivalent of alkalinity per mole of nitrogen. Set `use_OrgN_alkalinity: false` in `alkalinity` to omit it. Denitrification adds 1 equivalent per mole instead of 4.
+- `use_OrgN=False` and `use_OrgP=False` send the N and P of dead algae to ammonium and inorganic phosphorus.
+
+### Packaging and tests
+
+- The wheel contains `clearwater_modules`, `clearwater_modules_v2` and `clearwater_modules_v3`. The distribution version is that of `clearwater_modules_v3`.
+- `pip install "clearwater_modules[pip-fallback]"` also installs ClearWater-data and ClearWater-riverine from GitHub.
+- xarray 2025.9.1 or later is needed.
+- The file `example_config.yml` in the root folder is removed. `python -m clearwater_modules_v3.config` writes an example configuration.
+- `pytest` runs `tests/v3` by default, and so does the workflow for pull requests, on Windows, Linux and macOS. Run the tests of the older packages with `pytest tests --ignore=tests/v3`.
+- `pixi.lock` uses format 7, which needs pixi 0.68.0 or later.
+
+---
+
 ## [v0.4.0] — 2026-05-22
 
 > 104 commits to `main` by @ptomasula, @jrutyna, @aufdenkampe, and @sjordan29

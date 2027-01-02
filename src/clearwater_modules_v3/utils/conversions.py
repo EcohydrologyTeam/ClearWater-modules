@@ -1,13 +1,9 @@
 """v3 unit and kinetics conversions.
 
-``celsius_to_kelvin`` is overridden locally in v3 to use the SI
-convention ``T_K = T_C + 273.15`` rather than v2's ``+273.16``
-(triple-point) value. See ``utils/constants.py:KELVIN_OFFSET`` and
-audit 2026-05-05 (open question 5) for the rationale.
+``celsius_to_kelvin`` uses the SI convention ``T_K = T_C + 273.15``. v1 and v2
+add 273.16, the triple point of water. See ``utils/constants.py:KELVIN_OFFSET``.
 
-``arrhenius_correction`` is defined in-place here (previously re-exported
-from v2). The function body matches v2's verbatim; severing the
-re-export is part of the v2 retirement plan.
+``arrhenius_correction`` is the same as in v2.
 """
 
 from clearwater_data.custom_types import ArrayLike
